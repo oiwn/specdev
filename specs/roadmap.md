@@ -9,6 +9,8 @@ Committed future direction, in rough priority order. The task pipeline ("Dark Fa
 - **Nix flake** (task 0011): `flake.nix` + lock at the repo root; `nix run github:oiwn/specdev`.
 - **Homebrew tap** (task 0012): release workflow builds and attaches per-target tarballs + checksums; formula drafted here for the user's `oiwn/homebrew-tap` repo; `brew install oiwn/tap/specdev`. Consumes the "Release binaries" idea.
 - **Parallel-tasks design** (#21 item 5): a design task in `ctx.md` extending `factory.md` — entity/component registry (`[entity.cli]`, future `[entity.server]`), non-overlapping in-progress tasks, `plan`/graph waves for an external orchestrator. Entity shape (first-class scope unit vs path alias) decided inside the design.
+- **Local decision model** (#24): Rust-native in-process decisions at task chokepoints — candle + TinyJev-0.6B behind an opt-in `decide` feature, off by default. Spike (task 0013) proves parity and latency; then priority ranking (0015) and complexity hints (0016).
+- **Rust code stats** (#25): `specdev stats` — per-function complexity from the AST via `syn` (task 0014), hotspot flags as the refactoring signal; later deterministic input for 0016.
 
 ## Later
 

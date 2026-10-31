@@ -5,6 +5,10 @@
 
 - **0011-nix-flake** — draft — nix flake (session 2026-10-27: install via nix)
 - **0012-homebrew-tap** — draft — homebrew tap (session 2026-10-27: install via homebrew)
+- **0013-local-decision-model-spike** — draft — local decision model spike (https://github.com/oiwn/specdev/issues/24)
+- **0014-rust-code-stats** — draft — rust code stats (https://github.com/oiwn/specdev/issues/25)
+- **0015-task-priority-ranking** — draft — task priority ranking (https://github.com/oiwn/specdev/issues/24)
+- **0016-task-complexity-hint** — draft — task complexity hint (https://github.com/oiwn/specdev/issues/24)
 
 ## Done
 
