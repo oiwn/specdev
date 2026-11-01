@@ -77,6 +77,12 @@ max_words = 1500
 [quality.changelog]
 max_lines = 400
 max_words = 3000
+
+[stats.rust]
+# Hotspot flags for `specdev stats` (signal only; never a gate).
+complexity_warn = 10
+nesting_warn = 4
+length_warn = 60
 "#;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -87,6 +93,36 @@ pub struct Config {
     pub acceptance: Acceptance,
     pub scope: ScopeConfig,
     pub quality: Quality,
+    pub stats: Stats,
+}
+
+/// `specdev stats` thresholds. Signal only: hotspots are flagged in output,
+/// never enforced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Stats {
+    pub rust: StatsRust,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatsRust {
+    /// Cyclomatic complexity at (and above) which a fn is a hotspot.
+    pub complexity_warn: u32,
+    /// Nesting depth at (and above) which a fn is a hotspot.
+    pub nesting_warn: u32,
+    /// Body length in lines at (and above) which a fn is a hotspot.
+    pub length_warn: u32,
+}
+
+impl Default for StatsRust {
+    fn default() -> Self {
+        Self {
+            complexity_warn: 10,
+            nesting_warn: 4,
+            length_warn: 60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

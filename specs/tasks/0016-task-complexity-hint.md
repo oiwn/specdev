@@ -12,15 +12,16 @@ depends: [0013-local-decision-model-spike]
 
 - [ ] Complexity state per task: prose (plan steps, scope) plus 0014's stats over scope files as deterministic input
 - [ ] Surface a grade suggestion as a note in `task show <id>` output, with the model's confidence; never write `grade` automatically — that stays a visible `task set` by the agent
-- [ ] Graceful degradation when disabled or unreachable, same path as 0015
-- [ ] Tests with a mocked transport
+- [ ] Same feature gate and graceful skip as 0015 (`decide` feature, off by default)
+- [ ] Tests replay golden fixtures through the decide path
 
 ## Acceptance
 
 - [ ] cargo fmt --check
 - [ ] cargo build
+- [ ] cargo build --features decide --examples
 - [ ] cargo test
-- [ ] cargo clippy --all-targets -- -D warnings
+- [ ] cargo clippy --all-features --all-targets -- -D warnings
 - [ ] specdev check
 
 ## Manual checks
@@ -29,7 +30,7 @@ depends: [0013-local-decision-model-spike]
 
 ## Context
 
-Issue #24, second chokepoint. Depends on 0013; pairs with 0014's stats as input (a hard `depends` on 0014 can be added at review if the coupling proves strict). Coarse until the spike lands.
+Issue #24, second chokepoint. Depends on 0013; pairs with 0014's stats as input (a hard `depends` on 0014 can be added at review if the coupling proves strict). Firmed 2026-10-31: in-process runtime behind the same `decide` feature as 0015, no server.
 
 ## Log
 

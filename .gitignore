@@ -4,3 +4,8 @@
 .claude/
 .codex/
 .opencode/
+
+# Python
+.venv/
+__pycache__/
+*.pyc

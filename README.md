@@ -139,6 +139,7 @@ specs/tasks/_index.md: error[index-stale]: out of date; run `specdev task index`
 - `specdev scan` — `^^^` remarks across `specs/` and open task files, resolved (with an adjacent `&&&` answer) or open.
 - `specdev status` — spec file health: line counts, last modified, marker counts, `ctx.md` plan progress, and warnings (archive nudge, forbidden content in `ctx.md`, missing root files).
 - `specdev list [--stats]` — spec files with their first header and line count; `--stats` adds headings by level, checkboxes, open remarks, words, lines, code blocks, and tables.
+- `specdev stats <paths...>` — per-function code stats for Rust sources (files or directories walked for `.rs`): cyclomatic complexity, max nesting depth, fn length. Hotspot functions are flagged against `[stats.rust]` thresholds — a refactoring signal; the command always exits 0 and gates nothing. `--format json|toon` gives the same data to agents.
 
 ```
 $ specdev status
@@ -208,6 +209,11 @@ max_words = 1500
 [quality.changelog]
 max_lines = 400
 max_words = 3000
+
+[stats.rust]
+complexity_warn = 10        # hotspot at (and above) this cyclomatic complexity
+nesting_warn = 4            # hotspot at (and above) this nesting depth
+length_warn = 60            # hotspot at (and above) this fn length in lines
 ```
 
 `specdev list --stats` shows words, lines, and the other metrics per file.

@@ -16,7 +16,7 @@ task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
 
 ## Design principles
 
-- **A tool for agents, not an orchestrator.** specdev never launches agents, never calls an LLM, never creates branches, commits, or PRs. Git is only ever read, by calling the `git` CLI — no `git2`/`gix` bindings.
+- **A tool for agents, not an orchestrator.** specdev never launches agents, never creates branches, commits, or PRs, and never generates text with a model: the opt-in `decide` cargo feature (off by default) runs a local decision model in-process and returns probabilities only. Git is only ever read, by calling the `git` CLI — no `git2`/`gix` bindings.
 - **Agent-agnostic.** No code or docs may assume a specific agent, harness, or CI.
 - **Runs no project commands.** specdev never executes tests, lints, or builds; the agent does and records the result (ticked Acceptance boxes).
 - **Platforms: macOS first, then Linux.** No Windows support; don't add Windows-specific code paths.

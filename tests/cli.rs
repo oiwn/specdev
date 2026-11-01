@@ -1775,3 +1775,55 @@ fn fmt_normalizes_specs_and_check_flags_unformatted() {
     assert_eq!(fs::read_to_string(&ideas).unwrap(), "# Ideas\n* one idea\n");
     run(dir, &["fmt"]);
 }
+
+#[test]
+fn stats_flags_hotspots_and_exits_zero() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    // cc = 1 + if + && + three arms = 6; nesting = if > match = 2; length = 5.
+    fs::write(
+        src.join("lib.rs"),
+        "fn hot(a: bool, b: bool) -> u32 {\n    if a && b {\n        match a {\n            true => 1,\n            false if b => 2,\n            _ => 3,\n        }\n    } else {\n        0\n    }\n}\n\nfn calm() {}\n",
+    )
+    .unwrap();
+    // A tight specdev.toml so the fixture actually trips thresholds.
+    fs::write(
+        tmp.path().join("specdev.toml"),
+        "[stats.rust]\ncomplexity_warn = 5\nnesting_warn = 2\nlength_warn = 5\n",
+    )
+    .unwrap();
+
+    let (out, _, code) = run(tmp.path(), &["stats", "src"]);
+    assert_eq!(code, 0, "stats is a signal, never a gate: {out}");
+    assert!(out.contains("src/lib.rs: 2 fns, max cc 6"), "got {out}");
+    assert!(out.contains("! hot  cc 6  nest 2  len 11"), "got {out}");
+    assert!(out.contains("1 hotspot(s)"), "got {out}");
+
+    let (json, _, code) = run(tmp.path(), &["stats", "src", "--format", "json"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let fns = v["files"][0]["functions"].as_array().unwrap();
+    let hot = fns.iter().find(|f| f["name"] == "hot").unwrap();
+    assert_eq!(hot["complexity"], 6);
+    assert_eq!(hot["nesting"], 2);
+    assert_eq!(hot["length"], 11);
+}
+
+#[test]
+fn stats_walks_this_repo_and_reports_parse_errors_gently() {
+    // Self-run over the crate's own sources.
+    let root = env!("CARGO_MANIFEST_DIR");
+    let (out, _, code) = run(Path::new(root), &["stats", "src"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("src/main.rs:"), "got {out}");
+    assert!(out.contains("fn(s)"), "got {out}");
+
+    // A file that does not parse is a finding, not a failure.
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("broken.rs"), "fn a( {").unwrap();
+    fs::write(tmp.path().join("notes.txt"), "not rust").unwrap();
+    let (out, _, code) = run(tmp.path(), &["stats", "."]);
+    assert_eq!(code, 0, "got {out}");
+    assert!(out.contains("parse error"), "got {out}");
+}

@@ -4,6 +4,10 @@ use clap::{Parser, Subcommand};
 
 mod check;
 mod config;
+#[cfg(feature = "decide")]
+#[allow(dead_code)]
+// exercised by golden tests until 0015/0016 wire the CLI chokepoints
+mod decide;
 mod diag;
 mod fmt;
 mod init;
@@ -13,6 +17,7 @@ mod output;
 mod quality;
 mod scan;
 mod skill;
+mod stats;
 mod status;
 mod task;
 mod vcs;
@@ -33,6 +38,9 @@ enum Error {
     Diagnostic(#[from] diag::Diagnostic),
     #[error("check failed: {0} error(s)")]
     CheckFailed(usize),
+    #[cfg(feature = "decide")]
+    #[error("{0}")]
+    Decide(String),
 }
 
 #[derive(Parser)]
@@ -80,6 +88,11 @@ enum Commands {
         /// Show per-file heading/checkbox/word stats instead of the simple list
         #[arg(long)]
         stats: bool,
+    },
+    /// Per-function code stats for Rust sources (complexity, nesting, length)
+    Stats {
+        /// Files or directories to analyze; directories are walked for .rs files
+        paths: Vec<PathBuf>,
     },
     /// Manage the specdev agent skill
     Skill {
@@ -210,6 +223,7 @@ fn main() {
             fmt::run(Path::new(""), &files, check, format)
         }
         Commands::List { stats } => list::run(stats, format),
+        Commands::Stats { paths } => stats::run(Path::new(""), &paths, format),
         Commands::Skill { command } => output::require_text("skill", format)
             .and_then(|()| match command {
                 SkillCommands::Install { local } => skill::install(local),

@@ -11,6 +11,21 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-01 — decide runtime
+
+- Decide runtime promoted into the crate: `src/decide.rs` behind the opt-in `decide` feature with a golden-parity test (~7.5 s, release), fixtures and the uv regeneration env under `tests/fixtures/decide/`, spike example removed.
+- Task `0018-decide-runtime`; source: session 2026-10-31: make decide production, move machinery into the codebase
+
+## 2026-10-31 — decide metal unlock
+
+- Metal GPU inference unlocked in-crate by one feature flag (`candle-nn/metal`): parity 15/15 at |dp| 0.0025, ~69 ms/case — MLX-class, no separate project needed.
+- Task `0017-decide-metal-unlock`; source: session 2026-10-31: try candle+Metal unlock in-crate before a separate GPU project
+
+## 2026-10-31 — local decision model spike
+
+- Rust-native TinyJev-0.6B decisions proven in-crate: the candle port matches the MLX reference at worst |dp| 0.0012 (~0.5 s/case CPU release), behind an opt-in `decide` feature that leaves the default tree untouched.
+- Task `0013-local-decision-model-spike`; source: https://github.com/oiwn/specdev/issues/24
+
 ## 2026-10-25 — skill stale
 
 - `check` and `status` now warn `skill-stale` when the project's local skill install (`.agents/skills/specdev/`) drifts from the bundled skill — stale, modified, or missing files — with the `specdev skill install --local` remedy.

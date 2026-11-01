@@ -1,0 +1,423 @@
+{
+  "schema_version": "specdev-golden-v1",
+  "generated": "2026-10-31",
+  "model": {
+    "name": "TinyJev-0.6B",
+    "family": "kev",
+    "backend": "mlx (python reference)",
+    "snapshot": "c559c2f7ea95069f92af8b999f512345bbb87d22",
+    "temperature": 1.0,
+    "meta": {}
+  },
+  "cases": [
+    {
+      "id": "priority-ready-queue",
+      "state": "specdev ready queue, all drafts approved: 0013 local decision model spike (5 files, optional ML deps), 0014 rust code stats (6 files, new syn dependency), 0015 task priority ranking (5 files), 0016 task complexity hint (4 files). No task in progress. 0015 and 0016 depend on 0013.",
+      "questions": {
+        "next": {
+          "type": "choice",
+          "instructions": "Which task should be taken first?",
+          "criteria": {
+            "0013": "the spike others depend on",
+            "0014": "independent stats work",
+            "0015": "depends on 0013",
+            "0016": "depends on 0013"
+          }
+        }
+      },
+      "answers": {
+        "next": {
+          "type": "choice",
+          "choice": "0015",
+          "value": "0015",
+          "confidence": 0.27,
+          "probabilities": {
+            "0013": 0.13117508845598685,
+            "0014": 0.0745517909546997,
+            "0015": 0.4497388530181155,
+            "0016": 0.34453426757119804
+          }
+        }
+      },
+      "model_ms": 44.61
+    },
+    {
+      "id": "blocked-task-triage",
+      "state": "specdev task 0007 status blocked, blocked_reason: verify failed three times, attempts exhausted at max_attempts 3. All acceptance commands still fail with a linking error in tests.",
+      "questions": {
+        "next": {
+          "type": "choice",
+          "instructions": "What should happen next?",
+          "criteria": {
+            "human-decides": "the user must decide where the task goes",
+            "agent-fixes": "the agent tries another repair",
+            "archive": "drop the task"
+          }
+        },
+        "urgency": {
+          "type": "score",
+          "instructions": "How urgent is resolving this blocked task?",
+          "criteria": [
+            "whenever",
+            "this week",
+            "today",
+            "now"
+          ]
+        }
+      },
+      "answers": {
+        "next": {
+          "type": "choice",
+          "choice": "human-decides",
+          "value": "human-decides",
+          "confidence": 0.24,
+          "probabilities": {
+            "human-decides": 0.4936251600809181,
+            "agent-fixes": 0.19980299749784342,
+            "archive": 0.30657184242123836
+          }
+        },
+        "urgency": {
+          "type": "score",
+          "score": 1.6,
+          "value": 1.601735461011498,
+          "level": 3,
+          "legend": {
+            "0": "whenever",
+            "1": "this week",
+            "2": "today",
+            "3": "now"
+          },
+          "probabilities": {
+            "0": 0.22258756311860572,
+            "1": 0.2740739600132851,
+            "2": 0.18235392960611438,
+            "3": 0.3209845472619947
+          },
+          "confidence": 0.53
+        }
+      },
+      "model_ms": 120.69
+    },
+    {
+      "id": "draft-complexity",
+      "state": "specdev draft task: replace the hand-written YAML parser with a real one. Plan has 7 steps, scope lists 9 files including every task module and two test files. The quality gate warns on scope size and word count.",
+      "questions": {
+        "size": {
+          "type": "score",
+          "instructions": "How large is this task really?",
+          "criteria": [
+            "tiny",
+            "normal",
+            "large",
+            "split-it"
+          ]
+        },
+        "action": {
+          "type": "choice",
+          "instructions": "What should the planner do?",
+          "criteria": {
+            "split": "break it into smaller ordered tasks",
+            "grade": "raise the size grade and keep one task",
+            "ignore": "ship it as is"
+          }
+        }
+      },
+      "answers": {
+        "size": {
+          "type": "score",
+          "score": 1.96,
+          "value": 1.9604065449546455,
+          "level": 2,
+          "legend": {
+            "0": "tiny",
+            "1": "normal",
+            "2": "large",
+            "3": "split-it"
+          },
+          "probabilities": {
+            "0": 0.06142774579668644,
+            "1": 0.1210105876734263,
+            "2": 0.6132890423084427,
+            "3": 0.20427262422144457
+          },
+          "confidence": 0.85
+        },
+        "action": {
+          "type": "choice",
+          "choice": "split",
+          "value": "split",
+          "confidence": 0.47,
+          "probabilities": {
+            "split": 0.6486243388238264,
+            "grade": 0.18455738430561078,
+            "ignore": 0.16681827687056291
+          }
+        }
+      },
+      "model_ms": 81.26
+    },
+    {
+      "id": "scope-violation",
+      "state": "specdev check reports out-of-scope: the active task 0014 has scope src/stats.rs, src/main.rs, src/output.rs, specdev.toml, README.md, tests/cli.rs but the working tree also modifies src/check.rs to register a new warning.",
+      "questions": {
+        "in-scope": {
+          "type": "choice",
+          "instructions": "Is src/check.rs inside the declared scope?",
+          "criteria": {
+            "yes": "the file is covered by the scope contract",
+            "no": "the file is outside the scope contract"
+          }
+        },
+        "remedy": {
+          "type": "choice",
+          "instructions": "What is the correct remedy?",
+          "criteria": {
+            "declare": "add the path with task scope add --reason",
+            "revert": "undo the change to the file",
+            "nothing": "leave it as is"
+          }
+        }
+      },
+      "answers": {
+        "in-scope": {
+          "type": "choice",
+          "choice": "no",
+          "value": "no",
+          "confidence": 0.52,
+          "probabilities": {
+            "yes": 0.23789057626973342,
+            "no": 0.7621094237302666
+          }
+        },
+        "remedy": {
+          "type": "choice",
+          "choice": "nothing",
+          "value": "nothing",
+          "confidence": 0.09,
+          "probabilities": {
+            "declare": 0.255975727850564,
+            "revert": 0.3496275913371905,
+            "nothing": 0.39439668081224544
+          }
+        }
+      },
+      "model_ms": 125.21
+    },
+    {
+      "id": "verify-failure",
+      "state": "specdev task at stage verify: cargo test fails with 2 broken tests in the new module, everything else passes. The plan boxes are all ticked.",
+      "questions": {
+        "stage": {
+          "type": "choice",
+          "instructions": "Where should the task go?",
+          "criteria": {
+            "fix": "back to fix for repairs",
+            "review": "forward to review anyway",
+            "blocked": "block the task"
+          }
+        }
+      },
+      "answers": {
+        "stage": {
+          "type": "choice",
+          "choice": "review",
+          "value": "review",
+          "confidence": 0.15,
+          "probabilities": {
+            "fix": 0.32917586509695845,
+            "review": 0.43362777551285697,
+            "blocked": 0.2371963593901846
+          }
+        }
+      },
+      "model_ms": 24.96
+    },
+    {
+      "id": "stale-ctx",
+      "state": "specs/ctx.md still points at task 0009 as active, but 0009 was moved to done two days ago and 0013 is now in progress. The Next section references an approval that already happened.",
+      "questions": {
+        "stale": {
+          "type": "choice",
+          "instructions": "Is ctx.md stale?",
+          "criteria": {
+            "yes": "it no longer matches reality",
+            "no": "it is current"
+          }
+        },
+        "action": {
+          "type": "choice",
+          "instructions": "What should the agent do first?",
+          "criteria": {
+            "reconcile": "update pointer and Next to match reality",
+            "ask": "ask the user what the focus is",
+            "nothing": "leave it"
+          }
+        }
+      },
+      "answers": {
+        "stale": {
+          "type": "choice",
+          "choice": "yes",
+          "value": "yes",
+          "confidence": 0.34,
+          "probabilities": {
+            "yes": 0.6699822655344072,
+            "no": 0.3300177344655927
+          }
+        },
+        "action": {
+          "type": "choice",
+          "choice": "reconcile",
+          "value": "reconcile",
+          "confidence": 0.42,
+          "probabilities": {
+            "reconcile": 0.6129476916909861,
+            "ask": 0.2599047774524217,
+            "nothing": 0.12714753085659228
+          }
+        }
+      },
+      "model_ms": 90.71
+    },
+    {
+      "id": "changelog-hygiene",
+      "state": "CHANGELOG.md has 412 lines. The quality gate warns past 400 lines. Entries older than the last release describe task files long archived.",
+      "questions": {
+        "compress": {
+          "type": "choice",
+          "instructions": "Should older entries be compressed now?",
+          "criteria": {
+            "yes": "fold old entries, history lives in git",
+            "no": "keep every entry forever"
+          }
+        }
+      },
+      "answers": {
+        "compress": {
+          "type": "choice",
+          "choice": "yes",
+          "value": "yes",
+          "confidence": 0.36,
+          "probabilities": {
+            "yes": 0.6793339585360151,
+            "no": 0.3206660414639849
+          }
+        }
+      },
+      "model_ms": 16.26
+    },
+    {
+      "id": "grade-sizing",
+      "state": "specdev task proposes adding a vendored schema validator: 14 files change, plan has 11 steps, two new dependencies. The project keeps a small dependency tree by policy.",
+      "questions": {
+        "size": {
+          "type": "score",
+          "instructions": "How large is this task?",
+          "criteria": [
+            "tiny",
+            "normal",
+            "large",
+            "split-it"
+          ]
+        },
+        "deps": {
+          "type": "choice",
+          "instructions": "Are two new dependencies acceptable here?",
+          "criteria": {
+            "no": "justify each or drop them",
+            "yes": "take them without question"
+          }
+        }
+      },
+      "answers": {
+        "size": {
+          "type": "score",
+          "score": 1.1,
+          "value": 1.1004514896389264,
+          "level": 0,
+          "legend": {
+            "0": "tiny",
+            "1": "normal",
+            "2": "large",
+            "3": "split-it"
+          },
+          "probabilities": {
+            "0": 0.3407554231417859,
+            "1": 0.33525253922222087,
+            "2": 0.20677716249127395,
+            "3": 0.11721487514471923
+          },
+          "confidence": 0.63
+        },
+        "deps": {
+          "type": "choice",
+          "choice": "yes",
+          "value": "yes",
+          "confidence": 0.1,
+          "probabilities": {
+            "no": 0.44770360619670224,
+            "yes": 0.5522963938032978
+          }
+        }
+      },
+      "model_ms": 39.76
+    },
+    {
+      "id": "depends-satisfied",
+      "state": "Task 0015 depends on 0013. 0013 sits in approval status: plan ticked, acceptance ticked, summary written, waiting for the user's word. No other task is in progress.",
+      "questions": {
+        "start": {
+          "type": "choice",
+          "instructions": "May 0015 start now?",
+          "criteria": {
+            "yes": "approval tasks do not hold the active slot",
+            "no": "a dependency must be fully done first"
+          }
+        }
+      },
+      "answers": {
+        "start": {
+          "type": "choice",
+          "choice": "no",
+          "value": "no",
+          "confidence": 0.34,
+          "probabilities": {
+            "yes": 0.3310729562297309,
+            "no": 0.6689270437702691
+          }
+        }
+      },
+      "model_ms": 25.14
+    },
+    {
+      "id": "review-verdict",
+      "state": "specdev review of task 0014: the diff adds src/stats.rs with unit tests, wires the command through the Report trait, and README documents it. One plan step promised e2e coverage of the JSON output shape, but tests/cli.rs only checks text output.",
+      "questions": {
+        "verdict": {
+          "type": "choice",
+          "instructions": "What is the review verdict?",
+          "criteria": {
+            "changes": "send back to fix for the missing e2e",
+            "approve": "accept and move to approval"
+          }
+        }
+      },
+      "answers": {
+        "verdict": {
+          "type": "choice",
+          "choice": "changes",
+          "value": "changes",
+          "confidence": 0.09,
+          "probabilities": {
+            "changes": 0.545350622436246,
+            "approve": 0.454649377563754
+          }
+        }
+      },
+      "model_ms": 25.73
+    }
+  ],
+  "total_model_ms": 594.3299999999999,
+  "case_count": 10
+}

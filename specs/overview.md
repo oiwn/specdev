@@ -4,9 +4,9 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Architecture
 
-- `src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `skill`, `task`; global `--format text|json|toon`; crate-level `Error`.
-- `src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, and `fmt_facts`. All Markdown analysis goes through it.
-- `src/diag.rs` — `Diagnostic` (file, line, severity, stable code, message).
+- `src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `stats`, `skill`, `task`; global `--format text|json|toon`; crate-level `Error`.
+- `src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
+- `src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
 - `src/output.rs` — `Format` and the `Report` trait; renders every migrated command as text, JSON, or TOON.
 - `src/config.rs` — `specdev.toml` (task contract, pipeline, acceptance, scope, quality) with built-in defaults.
 - `src/task.rs` — `Task`, `Status`, `Stage`; parse and `render()` (frontmatter + `## Log` regenerated, body byte-for-byte).
@@ -19,15 +19,17 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
   - `src/task/state.rs` — `task advance|block|set|scope`: frontmatter + `## Log` only, stage gates, and a before/after `check` safety net.
   - `src/task/done.rs` — `task done`: approval → done, archive to `done/`, CHANGELOG entry from `## Summary`, index.
 - `src/check.rs` — `specdev check [--staged]`: task contract, log consistency, one active task, index freshness, scope vs changed files, quality gate, `unformatted`, plus the spec warnings from `status`. Errors exit 1.
+- `src/stats.rs` — `specdev stats <paths...>`: per-fn complexity/nesting/length via `syn`; hotspots flagged against `[stats.rust]`, signal only. Errors exit 1.
 - `src/vcs.rs` — changed files from the `git` CLI (read-only, `-z`, `--relative`).
 - `src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
 - `src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
 - `src/init.rs` — scaffolds `specs/`, `specs/tasks/done/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md is append-aware, idempotent via `<!-- BEGIN/END specdev -->`).
-- `src/scan.rs` — parses `^^^`/`&&&` remark markers.
+- `src/scan.rs` — parses `^^^`/`&&&` markers.
 - `src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
 - `src/list.rs` — `list` and `list --stats`.
 - `src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
-- `skills/SKILL.md` — the shipped agent skill; `references/examples.md` — before/after examples bundled with it.
+- `skills/SKILL.md` — the shipped skill; `references/examples.md` — bundled examples.
+- `src/decide.rs` — decision-model inference behind the opt-in `decide` feature (0013–0018): TinyJev-0.6B via candle, probabilities only, Metal ~69 ms / CPU ~0.5 s per case; goldens in `tests/fixtures/decide/`.
 - `tests/cli.rs` — end-to-end binary tests.
 
 ## Build & test
@@ -55,14 +57,16 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Dependencies
 
-Keep the tree small; justify any addition in the change that adds it. Runtime: ~54 unique crates.
+Keep the tree small; justify any addition in the change that adds it.
 
 - `comrak` (defaults off) — Markdown AST with source positions; never used to re-render.
 - `serde` + `toml` (config), `serde_json` (JSON), `toon-format` (TOON, defaults off — its `cli` feature pulls clap, ratatui, syntect).
 - `chrono` (`clock`, `std`) — local dates.
 - `glob` 0.3 (zero deps) — scope matching with `require_literal_separator`; `globset` rejected (regex + aho-corasick).
 - `clap`, `thiserror`. Frontmatter is a hand-written flat-YAML parser; no YAML crate.
+- `syn` + `proc-macro2` (span-locations) (0014) — Rust AST parsing for `specdev stats`; pure-Rust. Rejected: tree-sitter (C toolchain), rustc crates (unstable), hand lexer (fragile). syn's `printing` is on for `Spanned` (span lines).
 - Git: the `git` CLI, read-only; no `git2`/`gix` (C build, large tree, can diverge from the user's git). Revisit only for bulk history access or no-git environments; then prefer `gix`.
+- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` (optional, `decide` feature) — in-process TinyJev-0.6B decisions. Metal ~69 ms/case (f16), CPU f32 ~538 ms fallback; `tokenizers` pulls onig (C) under the feature; default tree unchanged.
 
 ## Gotchas / Knowledge
 
@@ -73,6 +77,7 @@ Keep the tree small; justify any addition in the change that adds it. Runtime: ~
 - The git environment passes through unchanged so `--staged` inside a hook reads the hook's `GIT_INDEX_FILE`. E2e tests run every spawned command through `isolated()` (hook variables stripped, `GIT_CEILING_DIRECTORIES` set) and point `HOME` at a tempdir for skill tests.
 - Test fixtures needing trailing spaces (Markdown hard breaks) use `concat!` with escapes — editors strip them from multi-line literals.
 - comrak counts `1. [x]` as a task item (GFM); `md` counts only bullet-list task items.
+- `src/decide.rs` (0013/0017): candle's `qwen3::Model` has a private kv-cache reset — `predict` rebuilds the Model per call from a shared `VarBuilder` (cheap). The checkpoint is a bare `Qwen3Model` export; keys get a `model.` prefix. Feature tests want `--release`. `candle-core/metal` without `candle-nn/metal` fails at load (0017); the `#[allow(dead_code)]` goes when 0015/0016 wire the CLI.
 - Log diagnostics have no line numbers (`LogEntry` doesn't keep its source line).
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
 - `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.
