@@ -18,7 +18,7 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::qwen3::{
     Config as Qwen3Config, Model as Qwen3Model,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::Error;
@@ -292,6 +292,85 @@ fn e(err: impl std::fmt::Display) -> Error {
     Error::Decide(err.to_string())
 }
 
+/// `specdev decide` (task 0019): a System One-shaped request on stdin
+/// (`{"state": "...", "questions": {...}}`), answers with probabilities on
+/// stdout. Exit 0 on answered decisions; 1 only on usage/load/parse errors.
+pub fn cli(device: &str) -> Result<(), Error> {
+    use std::io::Read;
+    let device = match device {
+        "cpu" => DecideDevice::Cpu,
+        "metal" => DecideDevice::Metal,
+        other => {
+            return Err(Error::Usage(format!(
+                "--device {other}: expected cpu or metal"
+            )));
+        }
+    };
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|err| Error::Usage(format!("reading stdin: {err}")))?;
+    let request: Value = serde_json::from_str(&input).map_err(|err| {
+        Error::Usage(format!("stdin is not a JSON request: {err}"))
+    })?;
+    let state = request
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Usage("request needs a string \"state\"".into()))?;
+    let questions = request
+        .get("questions")
+        .filter(|q| q.is_object())
+        .ok_or_else(|| {
+            Error::Usage("request needs a \"questions\" object".into())
+        })?;
+
+    let decide = Decide::load(device)?;
+    let answers = decide.predict(state, questions)?;
+    let answers: serde_json::Map<String, Value> = answers
+        .into_iter()
+        .map(|(qid, probs)| (qid, answer_json(&probs)))
+        .collect();
+    let out = json!({ "answers": Value::Object(answers) });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out)
+            .map_err(|err| Error::Output(err.to_string()))?
+    );
+    Ok(())
+}
+
+/// One question's answer shape: per-option probabilities, the top option,
+/// confidence (TypeSafe choice formula), and the expectation when all option
+/// keys are numeric (score questions use "0".."n").
+fn answer_json(probs: &[(String, f64)]) -> Value {
+    let probabilities: serde_json::Map<String, Value> =
+        probs.iter().map(|(k, p)| (k.clone(), json!(p))).collect();
+    let (top, top_p) = probs
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(k, p)| (k.clone(), *p))
+        .unwrap_or_default();
+    let k = probs.len();
+    let confidence = if k <= 1 {
+        1.0
+    } else {
+        (top_p - 1.0 / k as f64) / (1.0 - 1.0 / k as f64)
+    };
+    let mut answer = json!({
+        "probabilities": Value::Object(probabilities),
+        "top": top,
+        "confidence": confidence,
+    });
+    if probs.iter().all(|(k, _)| k.parse::<f64>().is_ok()) {
+        let expectation: f64 = probs
+            .iter()
+            .map(|(k, p)| k.parse::<f64>().unwrap() * p)
+            .sum();
+        answer["score"] = json!(expectation);
+    }
+    answer
+}
+
 /// h @ W.T + b in f64, mirroring the fp32-head + fp64-softmax reference.
 fn project(w: &Tensor, b: &Tensor, h: &[f32]) -> Result<Vec<f64>, Error> {
     let w = w
@@ -380,74 +459,30 @@ fn defuse_delimiters(text: &str) -> String {
 
 #[cfg(all(test, feature = "decide"))]
 mod tests {
-    use super::*;
+    use super::answer_json;
 
-    const GOLDEN: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/decide/golden.json"
-    );
-    const TOLERANCE: f64 = 0.05;
-
-    /// Replay the MLX-generated goldens through the in-process runtime and
-    /// require probability parity plus matching top answers. CPU/f32; the
-    /// same fixtures passed at 0.0025 on Metal (0017). Requires the local HF
-    /// cache (first run downloads 1.2 GB) — that is why this test only
-    /// exists under `cargo test --features decide`. Prefer `--release`:
-    /// debug runs this in minutes, release in seconds.
     #[test]
-    fn golden_parity() {
-        let decide = Decide::load(DecideDevice::Cpu).expect("load model");
-        let golden: Value = serde_json::from_str(
-            &std::fs::read_to_string(GOLDEN).expect("golden fixture"),
-        )
-        .expect("golden json");
-        let cases = golden["cases"].as_array().expect("cases");
+    fn answer_json_shapes_choice_and_score() {
+        let choice = answer_json(&[
+            ("billing".to_string(), 0.8),
+            ("technical".to_string(), 0.2),
+        ]);
+        assert_eq!(choice["top"], "billing");
+        let conf = choice["confidence"].as_f64().unwrap();
+        assert!((conf - 0.6).abs() < 1e-9, "(0.8 - 0.5) / 0.5, got {conf}");
+        assert!(choice.get("score").is_none());
 
-        // Warmup covers lazy init so per-case parity reflects steady state.
-        let warm = &cases[0];
-        decide
-            .predict(warm["state"].as_str().unwrap(), &warm["questions"])
-            .expect("warmup predict");
-
-        let mut worst = 0.0f64;
-        let mut questions = 0usize;
-        for case in cases {
-            let results = decide
-                .predict(case["state"].as_str().unwrap(), &case["questions"])
-                .expect("predict");
-            for (qid, probs) in results {
-                questions += 1;
-                let gold = case["answers"][&qid]["probabilities"]
-                    .as_object()
-                    .expect("golden probabilities");
-                let gold_top = gold
-                    .iter()
-                    .max_by(|a, b| {
-                        a.1.as_f64()
-                            .unwrap_or(0.0)
-                            .total_cmp(&b.1.as_f64().unwrap_or(0.0))
-                    })
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_default();
-                let my_top = probs
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_default();
-                assert_eq!(my_top, gold_top, "case {} question {qid}", case["id"]);
-                for (key, mine) in &probs {
-                    let gold_p = gold[key].as_f64().unwrap_or(0.0);
-                    worst = worst.max((*mine - gold_p).abs());
-                }
-            }
-        }
-        assert!(
-            questions >= 15,
-            "expected the full golden set, got {questions}"
-        );
-        assert!(
-            worst <= TOLERANCE,
-            "worst |dp| {worst:.4} exceeds {TOLERANCE}"
-        );
+        let score = answer_json(&[
+            ("0".to_string(), 0.25),
+            ("1".to_string(), 0.5),
+            ("2".to_string(), 0.25),
+        ]);
+        assert_eq!(score["score"], 1.0, "expectation 0*.25 + 1*.5 + 2*.25");
+        assert_eq!(score["confidence"], 0.25);
     }
+
+    // Golden parity is NOT a test: it loads the 1.2 GB model and crawls in
+    // debug builds, stalling every hook or CI run that enables features. It
+    // lives in `examples/parity`, driving the real CLI end to end:
+    // `cargo run --release --features decide --example parity`.
 }

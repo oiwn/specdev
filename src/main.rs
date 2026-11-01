@@ -94,6 +94,12 @@ enum Commands {
         /// Files or directories to analyze; directories are walked for .rs files
         paths: Vec<PathBuf>,
     },
+    /// Ask the local decision model (experimental; JSON request on stdin)
+    Decide {
+        /// Device to run on: cpu, or metal (needs a decide-metal build)
+        #[arg(long, default_value = "cpu")]
+        device: String,
+    },
     /// Manage the specdev agent skill
     Skill {
         #[command(subcommand)]
@@ -224,6 +230,22 @@ fn main() {
         }
         Commands::List { stats } => list::run(stats, format),
         Commands::Stats { paths } => stats::run(Path::new(""), &paths, format),
+        Commands::Decide { device } => {
+            #[cfg(feature = "decide")]
+            {
+                let _ = format;
+                decide::cli(&device)
+            }
+            #[cfg(not(feature = "decide"))]
+            {
+                let _ = (&device, format);
+                Err(Error::Usage(
+                    "specdev was built without the decide feature; rebuild with \
+                     `cargo install --path . --features decide-metal`"
+                        .into(),
+                ))
+            }
+        }
         Commands::Skill { command } => output::require_text("skill", format)
             .and_then(|()| match command {
                 SkillCommands::Install { local } => skill::install(local),

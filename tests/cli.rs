@@ -1827,3 +1827,24 @@ fn stats_walks_this_repo_and_reports_parse_errors_gently() {
     assert_eq!(code, 0, "got {out}");
     assert!(out.contains("parse error"), "got {out}");
 }
+
+/// `specdev decide` exists and behaves sanely on empty stdin in both builds:
+/// without the feature it hints how to rebuild; with it, the handler parses
+/// stdin before any model load, so EOF is a usage error, not a hang.
+#[cfg(not(feature = "decide"))]
+#[test]
+fn decide_without_feature_prints_rebuild_hint() {
+    let tmp = init_tmp();
+    let (_, err, code) = run(tmp.path(), &["decide"]);
+    assert_eq!(code, 1, "usage error, not a crash");
+    assert!(err.contains("decide feature"), "got {err}");
+}
+
+#[cfg(feature = "decide")]
+#[test]
+fn decide_with_feature_rejects_empty_stdin_before_loading() {
+    let tmp = init_tmp();
+    let (_, err, code) = run(tmp.path(), &["decide"]);
+    assert_eq!(code, 1, "usage error, not a crash");
+    assert!(err.contains("stdin is not a JSON request"), "got {err}");
+}

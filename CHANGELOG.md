@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-01 — rust code stats
+
+- `specdev stats <paths...>`: per-fn cyclomatic complexity, nesting, and length from the Rust AST via syn, hotspot flags against `[stats.rust]` thresholds — a refactoring signal that always exits 0, with json/toon output for agents.
+- Task `0014-rust-code-stats`; source: https://github.com/oiwn/specdev/issues/25
+
 ## 2026-11-01 — decide runtime
 
 - Decide runtime promoted into the crate: `src/decide.rs` behind the opt-in `decide` feature with a golden-parity test (~7.5 s, release), fixtures and the uv regeneration env under `tests/fixtures/decide/`, spike example removed.

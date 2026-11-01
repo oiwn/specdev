@@ -1,6 +1,6 @@
 ---
 id: 0014-rust-code-stats
-status: approval
+status: done
 scope: [src/stats.rs, src/main.rs, README.md, tests/cli.rs, src/config.rs, Cargo.toml, Cargo.lock]
 created: 2026-10-31
 source: https://github.com/oiwn/specdev/issues/25
@@ -25,7 +25,7 @@ source: https://github.com/oiwn/specdev/issues/25
 
 ## Manual checks
 
-- [ ] `specdev stats src/` output on this repo reads sane to the user — user: "…"
+- [x] `specdev stats src/` output on this repo reads sane to the user — user: "looks good to me, we'll test it on a real project"
 
 ## Context
 
@@ -68,3 +68,5 @@ Diff vs Plan and scope, judged 2026-11-01:
 - 2026-11-01 advance in-progress/implement → in-progress/verify
 - 2026-11-01 advance in-progress/verify → in-progress/review
 - 2026-11-01 advance in-progress/review → approval
+- 2026-11-01 approved: looks good to me, we'll test it on a real project
+- 2026-11-01 advance approval → done

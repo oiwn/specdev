@@ -3,7 +3,8 @@
 
 ## Active
 
-- **0014-rust-code-stats** — approval — rust code stats (https://github.com/oiwn/specdev/issues/25)
+- **0019-decide-cli** — approval — decide cli (session 2026-11-01: portable interface for the decide skill (0020))
+- **0020-experimental-skills** — approval — experimental skills (session 2026-11-01: experimental agent skills — decide usage discovery, code-health rules discovery)
 
 ## Draft
 
@@ -25,5 +26,6 @@
 - **0009-config-skill** — done — config skill (https://github.com/oiwn/specdev/issues/21)
 - **0010-skill-stale** — done — skill stale (session 2026-10-25: silent skill/version drift until skill check is run manually)
 - **0013-local-decision-model-spike** — done — local decision model spike (https://github.com/oiwn/specdev/issues/24)
+- **0014-rust-code-stats** — done — rust code stats (https://github.com/oiwn/specdev/issues/25)
 - **0017-decide-metal-unlock** — done — decide metal unlock (session 2026-10-31: try candle+Metal unlock in-crate before a separate GPU project)
 - **0018-decide-runtime** — done — decide runtime (session 2026-10-31: make decide production, move machinery into the codebase)

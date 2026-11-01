@@ -7,7 +7,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - `src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `stats`, `skill`, `task`; global `--format text|json|toon`; crate-level `Error`.
 - `src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
 - `src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
-- `src/output.rs` — `Format` and the `Report` trait; renders every migrated command as text, JSON, or TOON.
+- `src/output.rs` — `Format` and the `Report` trait; renders commands as text, JSON, or TOON.
 - `src/config.rs` — `specdev.toml` (task contract, pipeline, acceptance, scope, quality) with built-in defaults.
 - `src/task.rs` — `Task`, `Status`, `Stage`; parse and `render()` (frontmatter + `## Log` regenerated, body byte-for-byte).
   - `src/task/id.rs` — `TaskId` (`0007-slug`).
@@ -20,10 +20,10 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
   - `src/task/done.rs` — `task done`: approval → done, archive to `done/`, CHANGELOG entry from `## Summary`, index.
 - `src/check.rs` — `specdev check [--staged]`: task contract, log consistency, one active task, index freshness, scope vs changed files, quality gate, `unformatted`, plus the spec warnings from `status`. Errors exit 1.
 - `src/stats.rs` — `specdev stats <paths...>`: per-fn complexity/nesting/length via `syn`; hotspots flagged against `[stats.rust]`, signal only. Errors exit 1.
-- `src/vcs.rs` — changed files from the `git` CLI (read-only, `-z`, `--relative`).
+- `src/vcs.rs` — changed files from the `git` CLI (read-only).
 - `src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
 - `src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
-- `src/init.rs` — scaffolds `specs/`, `specs/tasks/done/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md is append-aware, idempotent via `<!-- BEGIN/END specdev -->`).
+- `src/init.rs` — scaffolds `specs/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md append-aware, idempotent).
 - `src/scan.rs` — parses `^^^`/`&&&` markers.
 - `src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
 - `src/list.rs` — `list` and `list --stats`.
@@ -34,7 +34,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Build & test
 
-`cargo fmt --check && cargo build && cargo test && cargo clippy --all-targets -- -D warnings`. `prek.toml` runs the same plus `specdev check --staged`, `typos`, `gitleaks`.
+`cargo fmt --check && cargo build && cargo test && cargo clippy --all-targets -- -D warnings`. `prek.toml` runs `cargo test --all-features` plus `specdev check --staged`, `typos`, `gitleaks` — so keep tests model-free (see the decide gotcha).
 
 ## Public surfaces
 
@@ -49,7 +49,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - **Gates**: no open `^^^` and a recorded `task approve` for draft → ready; all Plan boxes ticked for implement → verify; all Acceptance boxes for verify → review; one active task (in-progress or approval). Entering fix past `max_attempts` blocks the task instead, exit 0 with a note.
 - **Safety net**: every state command runs `check::task_diagnostics` before and after on a copy and refuses if the change adds errors (exact diagnostic match). Any `log-*` error beforehand refuses outright.
 - **`set`**: empty value clears and logs `set <field> ""`; `depends` values resolve through `TaskStore::find`. Scope paths can't contain `, ` or ` — ` (log separators).
-- **`task done`**: only from approval; refuses while `## Manual checks` has unticked boxes or `## Summary` is missing (first prose line becomes the CHANGELOG entry). Write order: archived file → remove old → CHANGELOG → index, all computed and checked first. The entry goes above the newest dated `##` entry (`[YYYY-MM-DD]` brackets tolerated); with no dated entries, above the first level-2 heading of any kind.
+- **`task done`**: only from approval; refuses while `## Manual checks` has unticked boxes or `## Summary` is missing (first prose line becomes the CHANGELOG entry). Write order: archived file → remove old → CHANGELOG → index, computed and checked first; the entry goes above the newest dated `##` heading.
 - **Completeness** (`scope-empty`, `plan-empty`, `acceptance-empty`) is a warning in draft and blocked, an error otherwise. A missing `_index.md` is fine while there are no tasks.
 - **Scope check**: only with exactly one active task. Exempt: anything under `specs/`, `[scope] always_allowed` globs; a plain entry covers its subtree. `--staged` → warnings; working tree → errors, unless `[task] explicit_only = true` (the default) — then warnings too, so small direct fixes don't force task creation (#19). No git → one `scope-skipped` warning. Changed files = `git diff HEAD` + untracked, so earlier commits of a multi-commit task aren't re-checked; before the first commit every file counts.
 - **Quality gate**: kinds task (open task files), ctx, overview, changelog; other `specs/*.md` get only the table rule. Defaults: task 150 lines / 8 plan steps / 6 scope, ctx 120, overview 200, changelog 400. Warnings unless `[quality] errors = true`. Omitted keys in a kind's table keep their defaults; `0` turns a limit off. Diagrams = plain/`text` code blocks with box-drawing characters or `+--`/`--+`; arrows alone don't count.
@@ -77,7 +77,7 @@ Keep the tree small; justify any addition in the change that adds it.
 - The git environment passes through unchanged so `--staged` inside a hook reads the hook's `GIT_INDEX_FILE`. E2e tests run every spawned command through `isolated()` (hook variables stripped, `GIT_CEILING_DIRECTORIES` set) and point `HOME` at a tempdir for skill tests.
 - Test fixtures needing trailing spaces (Markdown hard breaks) use `concat!` with escapes — editors strip them from multi-line literals.
 - comrak counts `1. [x]` as a task item (GFM); `md` counts only bullet-list task items.
-- `src/decide.rs` (0013/0017): candle's `qwen3::Model` has a private kv-cache reset — `predict` rebuilds the Model per call from a shared `VarBuilder` (cheap). The checkpoint is a bare `Qwen3Model` export; keys get a `model.` prefix. Feature tests want `--release`. `candle-core/metal` without `candle-nn/metal` fails at load (0017); the `#[allow(dead_code)]` goes when 0015/0016 wire the CLI.
+- `src/decide.rs` (0013/0017): candle's `qwen3::Model` has a private kv-cache reset — `predict` rebuilds the Model per call from a shared `VarBuilder`. The checkpoint is a bare `Qwen3Model` export; keys get a `model.` prefix. Golden parity is NOT a test (prek's `cargo test --all-features` would stall minutes in debug): run `cargo run --release --features decide --example parity`, which drives the real CLI. `candle-nn/metal` is required alongside `candle-core/metal` (0017).
 - Log diagnostics have no line numbers (`LogEntry` doesn't keep its source line).
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
 - `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.

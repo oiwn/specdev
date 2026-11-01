@@ -42,3 +42,9 @@ tempfile = "3"
 # `--device metal` fails with "no metal implementation for rms-norm".
 decide = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:hf-hub"]
 decide-metal = ["decide", "candle-core/metal", "candle-nn/metal"]
+
+# Golden parity for the decide runtime: explicit, model-loading, deliberately
+# NOT part of `cargo test` (debug builds would stall hooks for minutes).
+[[example]]
+name = "parity"
+required-features = ["decide"]

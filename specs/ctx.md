@@ -7,8 +7,9 @@ State: in progress
 - [x] Tasks 0001–0010: the 0.4.0 batch + skill-stale — all closed and committed by the user
 - [ ] Task 0011: nix flake — drafted, awaiting user approve
 - [ ] Task 0012: homebrew tap (build matrix + release tarballs + formula) — drafted, awaiting user approve
-- [x] Tasks 0013–0018: decision-model spike → metal unlock → decide runtime, all closed and CHANGELOG'd
-- [ ] Task 0014: rust code stats — at approval (`specdev stats` live: 39 hotspots/438 fns on the dogfood run), awaiting user
+- [x] Tasks 0013–0018: decision-model spike → metal unlock → decide runtime + 0014 rust code stats, all closed and CHANGELOG'd
+- [ ] Task 0019: decide cli — at approval (`specdev decide` works end to end, unblock 0.86 probe), awaiting user
+- [ ] Task 0020: experimental skills (decide, code-health) — at approval, awaiting user install + pickup check
 - [ ] Task 0018: decide runtime — at approval (src/decide.rs + golden parity test, example removed), awaiting user
 - [ ] Parallel-tasks design (#21.5 + entity registry) — next, in ctx, after the distribution tasks
 
@@ -18,4 +19,4 @@ Release commits ac0b179 and 5efb3a2 are in; the user runs the release PR/merge h
 
 ## Next
 
-User approves 0011 and 0012 (`task approve 11|12 --note "…"`), then implement both; the tap task needs the user to create the `oiwn/homebrew-tap` repo before its Manual checks can close. Task 0014 is at approval: run `cargo run --quiet -- stats src/` to eyeball the signal, then accept or send back. 0015/0016 await `^^^` review and approve — they build on `src/decide.rs` and 0014's JSON output.
+User approves 0011 and 0012 (`task approve 11|12 --note "…"`), then implement both; the tap task needs the user to create the `oiwn/homebrew-tap` repo before its Manual checks can close. Tasks 0019 and 0020 are at approval: reinstall (`cargo install --path . --features decide-metal`) to get `stats` + `decide` in the installed binary, install both skills (`cp -r skills/decide skills/code-health ~/.agents/skills/`), confirm the agent picks them up, then accept. 0015/0016 await `^^^` review and approve — they build on `src/decide.rs` and 0014's JSON output.
