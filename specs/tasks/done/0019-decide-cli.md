@@ -1,6 +1,6 @@
 ---
 id: 0019-decide-cli
-status: approval
+status: done
 scope: [src/main.rs, src/decide.rs, README.md, tests/cli.rs, examples/parity/main.rs, Cargo.toml]
 created: 2026-11-01
 source: session 2026-11-01: portable interface for the decide skill (0020)
@@ -28,6 +28,8 @@ source: session 2026-11-01: portable interface for the decide skill (0020)
 ## Context
 
 Portable interface for the experimental `decide` skill (0020): agents on any project call `specdev decide`, not the Python reference. Exit semantics mirror `stats`: answered decisions are never failures. Probabilities and confidence are always in the output — the skill's "never decide silently" rule starts here.
+
+The CLI interface was delivered and verified. The subsequent decision to move inference into a separate MCP binary is tracked in 0023/0024 and `specs/binaries.md`; that migration is future work, not unfinished scope in this task.
 
 ## Review
 
@@ -70,3 +72,5 @@ Diff vs Plan and scope, judged 2026-11-01, two fix rounds:
 - 2026-11-01 advance in-progress/fix → in-progress/verify
 - 2026-11-01 advance in-progress/verify → in-progress/review
 - 2026-11-01 advance in-progress/review → approval
+- 2026-11-04 approved: btw i think it's time to close specs/tasks/0019-decide-cli.md we did it, tests but picking different direction
+- 2026-11-04 advance approval → done

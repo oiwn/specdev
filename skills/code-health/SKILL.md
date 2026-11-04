@@ -24,7 +24,9 @@ and what sticks.
 - **Whenever a file feels heavy** — measure before judging.
 
 The command walks directories for `.rs` files, always exits 0, and gates
-nothing. `--format json` gives the same data raw.
+nothing. Prefer `specdev stats --format toon` when reading the numbers
+yourself: the same data in far fewer tokens — context is the budget. JSON
+(`--format json`) is there for tooling that needs it.
 
 ## Reading the output
 
@@ -69,11 +71,7 @@ For each project:
   the decide skill (`date | proposed rule for X | accepted/rejected`).
   These lines decide whether this skill graduates.
 
-## Install (manual, while experimental)
+## Install
 
-```bash
-cp -r skills/code-health ~/.agents/skills/        # global
-cp -r skills/code-health .agents/skills/          # per project
-```
-
+Installed with every other skill by `specdev skill install [--local]`.
 Works with any specdev build (stats ships by default).

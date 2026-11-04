@@ -403,6 +403,11 @@ fn skill_install_local_and_global() {
     for f in files {
         assert!(local.join(f).exists(), "local {f} missing");
     }
+    for extra in ["decide", "code-health"] {
+        let dir = project.path().join(".agents/skills").join(extra);
+        assert!(dir.join("SKILL.md").exists(), "local {extra} missing");
+        assert!(dir.join("specdev.meta").exists(), "local {extra} meta");
+    }
     let meta = fs::read_to_string(local.join("specdev.meta")).unwrap();
     assert!(meta.contains(&format!("specdev_version={version}")));
     assert!(
@@ -415,6 +420,10 @@ fn skill_install_local_and_global() {
     let global = home.path().join(".agents/skills/specdev");
     for f in files {
         assert!(global.join(f).exists(), "global {f} missing");
+    }
+    for extra in ["decide", "code-health"] {
+        let dir = home.path().join(".agents/skills").join(extra);
+        assert!(dir.join("SKILL.md").exists(), "global {extra} missing");
     }
 }
 
@@ -430,8 +439,12 @@ fn skill_check_reports_states() {
         out
     };
 
-    let out = check("Global (~/.agents/skills/specdev):\n  not installed");
-    assert!(out.contains("Local (.agents/skills/specdev):\n  not installed"));
+    let out =
+        check("specdev @ Global (~/.agents/skills/specdev):\n  not installed");
+    assert!(
+        out.contains("specdev @ Local (.agents/skills/specdev):\n  not installed")
+    );
+    assert!(out.contains("decide @ Local"), "extras listed: {out}");
 
     run_env(project.path(), &["skill", "install", "--local"], &env);
     let version = env!("CARGO_PKG_VERSION");

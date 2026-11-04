@@ -4,7 +4,7 @@ status: draft
 scope: [src/main.rs, src/decide.rs, src/config.rs, specdev.toml, tests/cli.rs, src/task/cmd.rs]
 created: 2026-10-31
 source: https://github.com/oiwn/specdev/issues/24
-depends: [0013-local-decision-model-spike]
+depends: [0013-local-decision-model-spike, 0026-tinyjev-application-research, 0024-mcp-server-bootstrap]
 ---
 # Task: task priority ranking
 
@@ -32,6 +32,8 @@ depends: [0013-local-decision-model-spike]
 
 Issue #24, first of the two chokepoints (priority + complexity, both decided). Firmed 2026-10-31 against 0013: in-process runtime, no server, no HTTP. Zero-shot ranking is advisory signal with probabilities, never a silent decision; the fine-tuning lever is noted in 0013 Findings.
 
+2026-11-04 architecture update supersedes the CLI/in-process placement above: TinyJev/Candle moves into the separate MCP binary (0024). This remains a candidate feature, gated on application research 0026; revise this Plan, Acceptance, and scope before approval rather than implementing the old `task list --rank` feature-gate plan. Ranking needs roadmap/dependency context and a comparison with deterministic queue order; the `justfile` loop currently scores each task independently and does not sort. Preserve existing runtime parity evidence from 0013/0018 without treating it as ranking-quality evidence. See `specs/binaries.md` and 0022.
+
 ## Log
 
 - 2026-10-31 created: task priority ranking
@@ -43,3 +45,4 @@ Issue #24, first of the two chokepoints (priority + complexity, both decided). F
 - 2026-10-31 scope add specdev.toml — decide module + config, task list --rank wiring, mocked e2e tests; firm up after the spike
 - 2026-10-31 scope add tests/cli.rs — decide module + config, task list --rank wiring, mocked e2e tests; firm up after the spike
 - 2026-10-31 scope add src/task/cmd.rs — task list lives in task/cmd.rs; --rank wiring lands there
+- 2026-11-04 set depends 0013-local-decision-model-spike, 0026-tinyjev-application-research, 0024-mcp-server-bootstrap

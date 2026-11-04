@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-04 — decide cli
+
+- `specdev decide [--device cpu|metal]`: stdin JSON request in, answers with probabilities, top, and confidence out — the portable, feature-gated interface the decide skill (0020) calls.
+- Task `0019-decide-cli`; source: session 2026-11-01: portable interface for the decide skill (0020)
+
 ## 2026-11-01 — rust code stats
 
 - `specdev stats <paths...>`: per-fn cyclomatic complexity, nesting, and length from the Rust AST via syn, hotspot flags against `[stats.rust]` thresholds — a refactoring signal that always exits 0, with json/toon output for agents.

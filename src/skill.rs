@@ -8,55 +8,100 @@ use crate::diag::Diagnostic;
 const SKILL_MD: &str = include_str!("../skills/SKILL.md");
 const EXAMPLES_MD: &str = include_str!("../references/examples.md");
 const CONFIG_MD: &str = include_str!("../references/config.md");
+const DECIDE_MD: &str = include_str!("../skills/decide/SKILL.md");
+const CODE_HEALTH_MD: &str = include_str!("../skills/code-health/SKILL.md");
 const META_FILENAME: &str = "specdev.meta";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Every file the skill ships besides `SKILL.md`, as `(file name under
-/// `references/`, bundled content)`. A new reference drops in here; both
-/// `install` and `check` pick it up.
-const REFERENCES: &[(&str, &str)] =
-    &[("examples.md", EXAMPLES_MD), ("config.md", CONFIG_MD)];
+const SPECDEV_FILES: &[(&str, &str)] = &[
+    ("SKILL.md", SKILL_MD),
+    ("references/examples.md", EXAMPLES_MD),
+    ("references/config.md", CONFIG_MD),
+];
+
+/// One bundled skill: its directory name under `.agents/skills/` and its
+/// files as `(relative path, bundled content)`.
+pub struct BundledSkill {
+    pub name: &'static str,
+    files: &'static [(&'static str, &'static str)],
+}
+
+/// Every bundled skill — the core specdev skill plus the experimental ones
+/// (0020). `install`, `check`, and `local_drift` all iterate this table;
+/// a new skill drops in here and everywhere picks it up.
+pub const SKILLS: &[BundledSkill] = &[
+    BundledSkill {
+        name: "specdev",
+        files: SPECDEV_FILES,
+    },
+    BundledSkill {
+        name: "decide",
+        files: &[("SKILL.md", DECIDE_MD)],
+    },
+    BundledSkill {
+        name: "code-health",
+        files: &[("SKILL.md", CODE_HEALTH_MD)],
+    },
+];
+
+#[cfg(test)]
+fn core_skill() -> &'static BundledSkill {
+    SKILLS
+        .iter()
+        .find(|s| s.name == "specdev")
+        .expect("core skill bundled")
+}
 
 pub fn install(local: bool) -> Result<(), Error> {
     let base = if local {
-        PathBuf::from(".agents/skills/specdev")
+        PathBuf::from(".agents/skills")
     } else {
-        home_dir().join(".agents/skills/specdev")
+        home_dir().join(".agents/skills")
     };
-
-    install_to(&base)
+    for skill in SKILLS {
+        install_skill_to(&base.join(skill.name), skill)?;
+    }
+    Ok(())
 }
 
+/// The core specdev skill at an exact directory (tests).
+#[cfg(test)]
 pub fn install_to(target: &Path) -> Result<(), Error> {
-    let refs_dir = target.join("references");
-    fs::create_dir_all(&refs_dir)?;
+    install_skill_to(target, core_skill())
+}
 
-    fs::write(target.join("SKILL.md"), SKILL_MD)?;
-    for (name, content) in REFERENCES {
-        fs::write(refs_dir.join(name), content)?;
+fn install_skill_to(target: &Path, skill: &BundledSkill) -> Result<(), Error> {
+    for (rel, content) in skill.files {
+        let path = target.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, content)?;
     }
     write_manifest(target)?;
 
-    println!("Installed specdev skill to {}", target.display());
+    println!("Installed {} skill to {}", skill.name, target.display());
     Ok(())
 }
 
 pub fn check() -> Result<(), Error> {
-    let global = home_dir().join(".agents/skills/specdev");
-    let local = PathBuf::from(".agents/skills/specdev");
+    let global_base = home_dir().join(".agents/skills");
+    let local_base = PathBuf::from(".agents/skills");
 
-    for (label, target) in
-        [("Global", global.as_path()), ("Local", local.as_path())]
-    {
-        let display = format_target(label, target);
-        let report = check_at(target, CURRENT_VERSION)?;
-        if !report.installed {
-            println!("{display}:\n  not installed");
-            continue;
-        }
-        println!("{display}:");
-        for f in &report.files {
-            println!("  {:<24} {}", f.path, render_state(f, CURRENT_VERSION));
+    for (label, base) in [("Global", global_base), ("Local", local_base)] {
+        for skill in SKILLS {
+            let target = base.join(skill.name);
+            let display =
+                format!("{} @ {}", skill.name, format_target(label, &target));
+            let report = check_skill_at(&target, CURRENT_VERSION, skill)?;
+            if !report.installed {
+                println!("{display}:\n  not installed");
+                continue;
+            }
+            println!("{display}:");
+            for f in &report.files {
+                println!("  {:<24} {}", f.path, render_state(f, CURRENT_VERSION));
+            }
         }
     }
     Ok(())
@@ -86,21 +131,21 @@ pub struct TargetReport {
     pub files: Vec<FileReport>,
 }
 
+#[cfg(test)]
 fn check_at(target: &Path, current_version: &str) -> Result<TargetReport, Error> {
+    check_skill_at(target, current_version, core_skill())
+}
+
+fn check_skill_at(
+    target: &Path,
+    current_version: &str,
+    skill: &BundledSkill,
+) -> Result<TargetReport, Error> {
     let manifest_version = read_manifest_version(target);
     let installed = target.join("SKILL.md").exists();
 
-    // Install paths carry the `references/` prefix.
-    let entries: Vec<(String, &str)> =
-        std::iter::once(("SKILL.md".to_string(), SKILL_MD))
-            .chain(
-                REFERENCES.iter().map(|(name, content)| {
-                    (format!("references/{name}"), *content)
-                }),
-            )
-            .collect();
     let mut files = Vec::new();
-    for (rel, bundled) in &entries {
+    for (rel, bundled) in skill.files {
         let path = target.join(rel);
         let state = if !path.exists() {
             FileState::Missing
@@ -212,31 +257,35 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| Path::new(".").to_path_buf())
 }
 
-/// `skill-stale` warnings for a drifted local install (`.agents/skills/
-/// specdev/`), surfaced by `check` and `status` through
-/// `status::spec_diagnostics`. No local install, or an unreadable one,
-/// stays silent: the drift only matters where agents load the skill.
+/// `skill-stale` warnings for a drifted local install (`.agents/skills/<name>`),
+/// surfaced by `check` and `status` through `status::spec_diagnostics`. No
+/// local install, or an unreadable one, stays silent: the drift only matters
+/// where agents load the skill.
 pub fn local_drift(root: &Path) -> Vec<Diagnostic> {
-    let target = root.join(".agents/skills/specdev");
-    if !target.join("SKILL.md").exists() {
-        return Vec::new();
-    }
-    let Ok(report) = check_at(&target, CURRENT_VERSION) else {
-        return Vec::new();
-    };
-    let reinstall = "run `specdev skill install --local`";
-    report
-        .files
-        .iter()
-        .filter(|f| f.state != FileState::UpToDate)
-        .map(|f| {
+    let mut out = Vec::new();
+    for skill in SKILLS {
+        let target = root.join(".agents/skills").join(skill.name);
+        if !target.join("SKILL.md").exists() {
+            continue;
+        }
+        let Ok(report) = check_skill_at(&target, CURRENT_VERSION, skill) else {
+            continue;
+        };
+        let reinstall = "run `specdev skill install --local`";
+        for f in report
+            .files
+            .iter()
+            .filter(|f| f.state != FileState::UpToDate)
+        {
             let by = f.installed_by.as_deref().unwrap_or("?");
             let what = match f.state {
                 FileState::Stale => format!(
                     "is stale (installed by specdev {by}, current is {CURRENT_VERSION}); {reinstall}"
                 ),
                 FileState::LocallyModified => {
-                    format!("differs from the bundled skill; {reinstall} to overwrite")
+                    format!(
+                        "differs from the bundled skill; {reinstall} to overwrite"
+                    )
                 }
                 FileState::NewerThanCurrent => format!(
                     "was installed by a newer specdev ({by}); reinstall the matching version after upgrading"
@@ -244,17 +293,20 @@ pub fn local_drift(root: &Path) -> Vec<Diagnostic> {
                 FileState::UnknownOrigin => {
                     format!("has no version stamp; {reinstall}")
                 }
-                FileState::Missing => format!("is missing from the local skill; {reinstall}"),
+                FileState::Missing => {
+                    format!("is missing from the local skill; {reinstall}")
+                }
                 FileState::UpToDate => unreachable!("filtered above"),
             };
-            Diagnostic::warning(
+            out.push(Diagnostic::warning(
                 target.join(&f.path),
                 None,
                 "skill-stale",
                 format!("local skill file {what}"),
-            )
-        })
-        .collect()
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -298,17 +350,42 @@ mod tests {
 
         install_to(&target).unwrap();
 
-        // Whatever joins `REFERENCES` ships; the list and the bundle agree.
-        for (name, bundled) in REFERENCES {
-            let path = target.join("references").join(name);
+        // Whatever joins the core skill's file list ships verbatim.
+        for (name, bundled) in SPECDEV_FILES {
+            let path = target.join(name);
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(&content, bundled, "{name} installed verbatim");
         }
         let config =
-            std::fs::read_to_string(target.join("references").join("config.md"))
-                .unwrap();
+            std::fs::read_to_string(target.join("references/config.md")).unwrap();
         assert!(config.contains("[quality.grade."), "got {config:?}");
+    }
+
+    #[test]
+    fn bundled_extras_carry_frontmatter() {
+        assert!(DECIDE_MD.contains("name: decide"));
+        assert!(DECIDE_MD.contains("specdev decide"));
+        assert!(CODE_HEALTH_MD.contains("name: code-health"));
+        assert!(CODE_HEALTH_MD.contains("specdev stats"));
+    }
+
+    #[test]
+    fn installs_every_bundled_skill_under_its_own_dir() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("skills");
+        for skill in SKILLS {
+            install_skill_to(&base.join(skill.name), skill).unwrap();
+        }
+        for skill in SKILLS {
+            let target = base.join(skill.name);
+            for (rel, bundled) in skill.files {
+                let content = std::fs::read_to_string(target.join(rel))
+                    .unwrap_or_else(|e| panic!("{}:{rel}: {e}", skill.name));
+                assert_eq!(&content, bundled, "{}:{rel}", skill.name);
+            }
+            assert!(target.join(META_FILENAME).exists(), "{} meta", skill.name);
+        }
     }
 
     #[test]

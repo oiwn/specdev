@@ -40,7 +40,7 @@ forward pass; it does not think out loud and cannot look anything up.
 3. Call it — a JSON request on stdin, answers on stdout:
 
    ```bash
-   specdev decide <<'EOF'
+   specdev decide --format toon <<'EOF'
    {
      "state": "issue #42: crash on startup when config file is missing",
      "questions": {
@@ -64,7 +64,10 @@ forward pass; it does not think out loud and cannot look anything up.
    ```
 
    Add `--device metal` on a `decide-metal` build. First call downloads the
-   model (1.2 GB, once); after that it runs offline.
+   model (1.2 GB, once); after that it runs offline. Prefer `--format toon`
+   (as above): it carries the same probabilities in far fewer tokens —
+   context is the budget. `--format text` gives one human-readable line per
+   question.
 
 4. Read the answer: per question, `probabilities` per option, `top`, and
    `confidence`; `score` is the expectation when options are levels.
@@ -76,11 +79,39 @@ forward pass; it does not think out loud and cannot look anything up.
   model said.
 - **Gate on confidence.** Below roughly 0.6, treat it as "no signal" and
   decide yourself.
+- **Prose in, numbers out.** Send text, not counts. Keep line math and
+  checkbox tallies in deterministic tools, and describe the outcome in words
+  ("this draft has 11 plan steps across 9 files, past every limit") — on raw
+  numeric state the model's answer barely moves.
 - **Know the weak spots (zero-shot).** Coarse signals work well —
   stale-or-not, big-or-small, angry-or-calm. Rule nuances go wrong:
   project-specific semantics, multi-step policies, approval-versus-done
   distinctions. Distrust it on this project's own conventions.
-- **Batch.** Related questions about the same state go in one request.
+- **Batch.** Related questions about the same state go in one request —
+  every question is scored in the same forward pass, so batching is free.
+- **Options can be dynamic.** `choice` takes up to 255 named options — build
+  the list from the project's own items (task titles, file names, section
+  names) when that is the natural shape of the question.
+
+## Candidate decision points (the experiment menu)
+
+Unproven candidates worth trying as they come up naturally. Any of them may
+become a real check in specdev if the logs prove it — until then they are
+just things to try and record:
+
+- reading an approval quote: accept / conditional / reject / not_an_approval
+- acceptance items: runnable_command / observable_behavior / vague
+- content routing: does this bullet belong in ctx, overview, roadmap,
+  ideas, or changelog?
+- review text: approve / request_changes — compared with the transition
+  actually taken
+- block reasons: external_dependency / needs_human_decision /
+  technical_obstacle / waiting (waiting is not blocked)
+- an out-of-scope file: which open task's plan does it most plausibly
+  belong to?
+
+Log every result like any other use; note which candidates kept being
+right. Those are the ones worth wiring into the tool.
 
 ## Log every use (the experiment)
 
@@ -98,11 +129,7 @@ the state or the options were at fault (fixable prompting) versus the model
 simply being wrong there (a real limit). These lines decide whether this
 skill graduates from experimental, and where fine-tuning would pay.
 
-## Install (manual, while experimental)
+## Install
 
-```bash
-cp -r skills/decide ~/.agents/skills/        # global
-cp -r skills/decide .agents/skills/          # per project
-```
-
+Installed with every other skill by `specdev skill install [--local]`.
 Requires a specdev build with the feature: `cargo install --path . --features decide-metal`.

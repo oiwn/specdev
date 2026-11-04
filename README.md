@@ -84,12 +84,12 @@ All commands run from the project root. The global `--format json|toon` flag giv
 - `specdev skill install [--local]` — install the agent skill globally (`~/.agents/skills/specdev/`) or into the project (`.agents/skills/specdev/`).
 - `specdev skill check` — report whether installed skills are up to date, stale, or locally modified.
 
-### Experimental skills (manual install)
+### Experimental skills (installed with the rest)
 
-Two experimental skills live in `skills/` and install by copy, until the experiments prove them:
+`specdev skill install [--local]` installs the core skill plus the two experimental ones; `specdev skill check` covers all three:
 
-- **decide** (`cp -r skills/decide ~/.agents/skills/`) — consult the local decision model (`specdev decide`) for small judgments: triage, priority, routing, urgency. Probabilities and confidence always shown; every use logged with its outcome. Needs a `--features decide-metal` build.
-- **code-health** (`cp -r skills/code-health ~/.agents/skills/`) — run `specdev stats`, read hotspots as candidates, and derive which rules this project actually needs from its own distribution. Rules are adopted because data argues for them.
+- **decide** — consult the local decision model (`specdev decide`) for small judgments: triage, priority, routing, urgency. Probabilities and confidence always shown; every use logged with its outcome. Needs a `--features decide-metal` build.
+- **code-health** — run `specdev stats`, read hotspots as candidates, and derive which rules this project actually needs from its own distribution. Rules are adopted because data argues for them.
 
 ### Tasks
 
@@ -147,7 +147,7 @@ specs/tasks/_index.md: error[index-stale]: out of date; run `specdev task index`
 - `specdev status` — spec file health: line counts, last modified, marker counts, `ctx.md` plan progress, and warnings (archive nudge, forbidden content in `ctx.md`, missing root files).
 - `specdev list [--stats]` — spec files with their first header and line count; `--stats` adds headings by level, checkboxes, open remarks, words, lines, code blocks, and tables.
 - `specdev stats <paths...>` — per-function code stats for Rust sources (files or directories walked for `.rs`): cyclomatic complexity, max nesting depth, fn length. Hotspot functions are flagged against `[stats.rust]` thresholds — a refactoring signal; the command always exits 0 and gates nothing. `--format json|toon` gives the same data to agents.
-- `specdev decide [--device cpu|metal]` (experimental; needs a build with the `decide` feature) — ask the local decision model: a JSON request on stdin (`{"state": …, "questions": …}`), answers with per-option probabilities, top, and confidence on stdout. Advisory only; probabilities are always in the output.
+- `specdev decide [--device cpu|metal]` (experimental; needs a build with the `decide` feature) — ask the local decision model: a JSON request on stdin (`{"state": …, "questions": …}`), answers with per-option probabilities, top, and confidence on stdout. Advisory only; probabilities are always in the output. Honors the global `--format`: `toon` is the compact agent form, `text` one line per question.
 
 ```
 $ specdev status

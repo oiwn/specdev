@@ -3,8 +3,9 @@
 
 ## Active
 
-- **0019-decide-cli** — approval — decide cli (session 2026-11-01: portable interface for the decide skill (0020))
 - **0020-experimental-skills** — approval — experimental skills (session 2026-11-01: experimental agent skills — decide usage discovery, code-health rules discovery)
+- **0021-decide-formats** — approval — decide formats (session 2026-11-02: prefer toon for agent context; decide ignores --format today)
+- **0022-mcp-memory-research** — in-progress/implement — mcp memory research (User discussion 2026-11-03: shared Rust MCP, embedded SurrealDB, TinyJev, graphs/indexes, and agentic memory research)
 
 ## Draft
 
@@ -12,6 +13,14 @@
 - **0012-homebrew-tap** — draft — homebrew tap (session 2026-10-27: install via homebrew)
 - **0015-task-priority-ranking** — draft — task priority ranking (https://github.com/oiwn/specdev/issues/24)
 - **0016-task-complexity-hint** — draft — task complexity hint (https://github.com/oiwn/specdev/issues/24)
+- **0023-slim-cli-binary** — draft — slim cli binary (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0024-mcp-server-bootstrap** — draft — mcp server bootstrap (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0025-dual-binary-workflow** — draft — dual binary workflow (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0026-tinyjev-application-research** — draft — tinyjev application research (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0027-ast-stats-application-research** — draft — ast stats application research (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0028-mcp-project-storage** — draft — mcp project storage (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0029-mcp-code-spec-indexes** — draft — mcp code spec indexes (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0030-mcp-evidence-memory** — draft — mcp evidence memory (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 
 ## Done
 
@@ -29,3 +38,4 @@
 - **0014-rust-code-stats** — done — rust code stats (https://github.com/oiwn/specdev/issues/25)
 - **0017-decide-metal-unlock** — done — decide metal unlock (session 2026-10-31: try candle+Metal unlock in-crate before a separate GPU project)
 - **0018-decide-runtime** — done — decide runtime (session 2026-10-31: make decide production, move machinery into the codebase)
+- **0019-decide-cli** — done — decide cli (session 2026-11-01: portable interface for the decide skill (0020))

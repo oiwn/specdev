@@ -4,7 +4,7 @@ status: draft
 scope: [src/decide.rs, src/task/cmd.rs, src/main.rs, tests/cli.rs]
 created: 2026-10-31
 source: https://github.com/oiwn/specdev/issues/24
-depends: [0013-local-decision-model-spike]
+depends: [0013-local-decision-model-spike, 0026-tinyjev-application-research, 0027-ast-stats-application-research, 0024-mcp-server-bootstrap]
 ---
 # Task: task complexity hint
 
@@ -32,6 +32,8 @@ depends: [0013-local-decision-model-spike]
 
 Issue #24, second chokepoint. Depends on 0013; pairs with 0014's stats as input (a hard `depends` on 0014 can be added at review if the coupling proves strict). Firmed 2026-10-31: in-process runtime behind the same `decide` feature as 0015, no server.
 
+2026-11-04 architecture update supersedes the CLI feature/no-server placement above: inference belongs to MCP (0024). Application research 0026 and AST/stats research 0027 must justify whether task grading benefits from the model and which source/context signals help. Revise this Plan, Acceptance, and scope before approval; 0014's metrics engine is delivered, not evidence that complexity hints are accurate. In particular, the current hotspot recipe selects a source-order function and lacks code context. Keep grade changes explicit and operator-visible. See `specs/binaries.md` and 0022.
+
 ## Log
 
 - 2026-10-31 created: task complexity hint
@@ -41,3 +43,4 @@ Issue #24, second chokepoint. Depends on 0013; pairs with 0014's stats as input 
 - 2026-10-31 scope add src/task/cmd.rs — complexity question through the decide module, task show hint; firm up after the spike
 - 2026-10-31 scope add src/main.rs — complexity question through the decide module, task show hint; firm up after the spike
 - 2026-10-31 scope add tests/cli.rs — complexity question through the decide module, task show hint; firm up after the spike
+- 2026-11-04 set depends 0013-local-decision-model-spike, 0026-tinyjev-application-research, 0027-ast-stats-application-research, 0024-mcp-server-bootstrap

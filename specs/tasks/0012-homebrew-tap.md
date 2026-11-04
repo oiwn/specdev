@@ -29,6 +29,8 @@ source: session 2026-10-27: install via homebrew
 
 ## Context
 
+2026-11-04 follow-up: the agreed CLI/MCP split is in `specs/binaries.md`, with dual-binary packaging/setup in 0025. Reconcile workspace build/install paths and per-binary release artifacts before implementing this draft; keep CLI installation lightweight and MCP/model setup opt-in.
+
 Source: user request 2026-10-27 ("install via homebrew or nix"); consumes the "Release binaries" idea from `specs/ideas.md`. The tap must be a separate repo — the user creates it; this repo ships the build pipeline and the formula source. Tarballs make install possible without a Rust toolchain, which is the point of both channels.
 
 ## Log

@@ -233,8 +233,7 @@ fn main() {
         Commands::Decide { device } => {
             #[cfg(feature = "decide")]
             {
-                let _ = format;
-                decide::cli(&device)
+                decide::cli(&device, format)
             }
             #[cfg(not(feature = "decide"))]
             {

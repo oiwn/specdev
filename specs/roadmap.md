@@ -9,8 +9,17 @@ Committed future direction, in rough priority order. The task pipeline ("Dark Fa
 - **Nix flake** (task 0011): `flake.nix` + lock at the repo root; `nix run github:oiwn/specdev`.
 - **Homebrew tap** (task 0012): release workflow builds and attaches per-target tarballs + checksums; formula drafted here for the user's `oiwn/homebrew-tap` repo; `brew install oiwn/tap/specdev`. Consumes the "Release binaries" idea.
 - **Parallel-tasks design** (#21 item 5): a design task in `ctx.md` extending `factory.md` — entity/component registry (`[entity.cli]`, future `[entity.server]`), non-overlapping in-progress tasks, `plan`/graph waves for an external orchestrator. Entity shape (first-class scope unit vs path alias) decided inside the design.
-- **Local decision model** (#24): Rust-native in-process decisions at task chokepoints — candle + TinyJev-0.6B behind an opt-in `decide` feature, off by default. Spike (task 0013) proves parity and latency; then priority ranking (0015) and complexity hints (0016).
-- **Rust code stats** (#25): `specdev stats` — per-function complexity from the AST via `syn` (task 0014), hotspot flags as the refactoring signal; later deterministic input for 0016.
+- **Local decision model** (#24): runtime proven by 0013/0017/0018; move Candle/TinyJev out of the CLI into the separate MCP binary. Application research 0026 must justify ranking (0015) and complexity hints (0016) before their plans are rewritten for the new boundary.
+- **Rust code stats** (#25): engine delivered in 0014; application research 0027 evaluates actual review/refactoring and symbol-index value, including CLI/MCP placement and useful inputs for 0016.
+
+## Small CLI and persistent MCP
+
+Agreed 2026-11-04; contract and development sequence: `specs/binaries.md`. CLI and MCP are separate binaries with independent build/install/release workflows. Markdown remains authoritative; MCP owns heavy optional capabilities. Initial measurements and qualifications remain in research 0022.
+
+- 0023 slim CLI/workspace and shared deterministic core, then 0024 MCP bootstrap with persistent inference and protocol/status checks.
+- 0025 independent build, artifact rendering, setup, and release workflow; reconcile distribution tasks 0011/0012.
+- 0026 TinyJev and 0027 AST applications research; operator-reviewed usage evidence determines which candidate features graduate.
+- 0028 embedded SurrealDB project storage; 0029 task/file/symbol/spec indexes; 0030 evidence memory, checkpoints, outcomes, and usage skill.
 
 ## Later
 

@@ -44,6 +44,7 @@ task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
 - Edit files with patch/edit tools, not ad-hoc scripts (python, sed) — edits must be reviewable.
 - Don't rename the `specs/ctx.md` task title, archive it, or edit `CHANGELOG.md` without explicit user intent.
 - If an edit is limited to named files, record follow-ups in `specs/ctx.md` instead of touching other files.
+- When actual workflows reveal useful insights about specdev, TinyJev, code stats, or memory, discuss the candidate insight and evidence with the operator first. After agreement, record it in `specs/ideas.md` with the workflow, observed result, limitations, and possible follow-up. Keep hypotheses distinct from measured facts; recording an idea does not authorize a new rule, task, or implementation.
 
 ## Gotchas
 

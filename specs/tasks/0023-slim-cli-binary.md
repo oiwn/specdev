@@ -1,0 +1,52 @@
+---
+id: 0023-slim-cli-binary
+status: draft
+scope: [Cargo.toml, Cargo.lock, src/**, tests/**, crates, README.md]
+created: 2026-11-04
+source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
+grade: huge
+---
+# Task: slim cli binary
+
+## Plan
+
+- [ ] Finalize the workspace/package boundary in `specs/binaries.md`; extract shared deterministic operations and migrate the CLI with its behavior/tests intact. Refine the provisional `crates` scope to selected paths before coding.
+- [ ] Make the CLI package independently buildable/installable; its normal dependency tree must exclude MCP dependencies, and default workspace builds compile only CLI/core. The shared lockfile may still resolve other workspace members. Preserve working-directory handling, task gates, machine-readable reports, and skill installation.
+- [ ] Remove Candle, tokenizers/model downloads, MCP, embedded DB, and service-runtime dependencies from the CLI. Move inference source into the server package boundary; agree the compatibility treatment of `specdev decide` before removing it. Keep current stats behavior until 0027 recommends its placement.
+- [ ] Apply the measured size-oriented release profile, inspect normal dependencies, record artifact bytes and basic command timings on macOS first, then Linux; target the roughly 2.5 MB reference without claiming identical sizes across platforms.
+- [ ] Run package-specific regression checks and update CLI installation/migration instructions; identify shared-core publishing/version requirements for independent CLI/MCP releases.
+
+## Acceptance
+
+- [ ] `cargo fmt --all -- --check`
+- [ ] `cargo build -p specdev --release --no-default-features`
+- [ ] `cargo test -p specdev-core -p specdev --all-features`
+- [ ] `cargo clippy -p specdev-core -p specdev --all-targets --all-features -- -D warnings`
+- [ ] `cargo tree -p specdev -e normal`
+- [ ] `specdev check`
+
+## Manual checks
+
+- [ ] CLI works without an MCP installation; operator accepts the measured size and compatibility changes.
+
+## Context
+
+User 2026-11-04 adopted the split after 0022 measured a 2,521,184-byte CLI and a 105,953,192-byte stripped SurrealDB/MCP probe excluding TinyJev. The CLI reference still includes current AST stats. Keep useful deterministic commands independent of a service; do not move components merely to make this binary look smaller while breaking its role.
+
+This is the requested CLI-wide migration, hence huge grade and provisional broad source scopes. Proposed package names/layout are in `specs/binaries.md`; review them before moves. Follow-up 0024 consumes the boundary, and 0025 owns the complete dual-binary developer/release workflow. This task does not approve the queued new application features in 0015/0016.
+
+## Summary
+
+Split the lightweight specdev CLI and deterministic core from the heavy MCP runtime, with reproducible size and dependency measurements.
+
+## Log
+
+- 2026-11-04 created: slim cli binary
+- 2026-11-04 scope add Cargo.toml — Draft scope for the requested independently developed CLI/MCP task set; refine crate paths before implementation
+- 2026-11-04 scope add Cargo.lock — Draft scope for the requested independently developed CLI/MCP task set; refine crate paths before implementation
+- 2026-11-04 scope add src/** — Draft scope for the requested independently developed CLI/MCP task set; refine crate paths before implementation
+- 2026-11-04 scope add tests/** — Draft scope for the requested independently developed CLI/MCP task set; refine crate paths before implementation
+- 2026-11-04 scope add crates — Draft scope for the requested independently developed CLI/MCP task set; refine crate paths before implementation
+- 2026-11-04 scope add README.md — Draft scope for the requested independently developed CLI/MCP task set; refine crate paths before implementation
+- 2026-11-04 set source User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
+- 2026-11-04 set grade huge
