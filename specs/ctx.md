@@ -8,9 +8,9 @@ State: in progress
 - [ ] Task 0011: nix flake — drafted, awaiting user approve
 - [ ] Task 0012: homebrew tap (build matrix + release tarballs + formula) — drafted, awaiting user approve
 - [x] Tasks 0013–0018: decision-model spike → metal unlock → decide runtime + 0014 rust code stats, all closed and CHANGELOG'd
-- [ ] Task 0020: experimental skills (decide, code-health) — at approval, awaiting user install + pickup check
-- [ ] Task 0021: decide formats — at approval (`--format text|json|toon` wired, skills prefer toon), awaiting user
-- [ ] Task 0018: decide runtime — at approval (src/decide.rs + golden parity test, example removed), awaiting user
+- [x] Task 0020: experimental skills (decide, code-health) — accepted; global installation and agent pickup verified
+- [x] Task 0021: decide formats — accepted
+- [x] Task 0022: MCP/memory research — accepted and closed; follow-up drafts ready for review
 - [ ] Parallel-tasks design (#21.5 + entity registry) — next, in ctx, after the distribution tasks
 
 ## Context
@@ -19,6 +19,6 @@ Release commits ac0b179 and 5efb3a2 are in; the user runs the release PR/merge h
 
 ## Next
 
-Active research: `specs/tasks/0022-mcp-memory-research.md` — initial findings and agreed split recorded in `specs/binaries.md`; draft follow-ups 0023–0030 await review. Next: review CLI/MCP ownership and draft scopes; application research is 0026/0027. No product implementation started.
+No task is in progress. Start the next session by reviewing draft 0023 (slim CLI binary) against `specs/binaries.md`. User settled full MCP ownership of inference and supporting machinery; remove CLI decide/features without a thin client. Broader evaluation is handed to 0026/0027/0029. Generic protocol clients verify shared access; app-specific testing is optional. This supersedes the earlier CLI-only/no-server direction above.
 
-User approves 0011 and 0012 (`task approve 11|12 --note "…"`), then implement both; the tap task needs the user to create the `oiwn/homebrew-tap` repo before its Manual checks can close. Task 0020 awaits user installation/pickup checks: reinstall (`cargo install --path . --features decide-metal`) and install the bundled skills with `specdev skill install`, then confirm agent pickup. Candidate tasks 0015/0016 need application evidence from 0026/0027 and revised MCP-based plans before approval.
+Recommended implementation next: review draft 0023 against `specs/binaries.md`, finalize crate paths and asset/parity migration scope, then obtain draft approval. Sequence: 0023 CLI/core split → 0024 MCP bootstrap → 0025 independent delivery workflow. Reconcile distribution drafts 0011/0012 with that layout before implementing packaging; the tap still needs the user's `oiwn/homebrew-tap` repo. Research drafts 0026/0027 can use existing tools once approved; 0015/0016 await their evidence and revised MCP-based plans. No product implementation is approved.

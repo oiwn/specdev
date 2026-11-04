@@ -35,6 +35,14 @@ Foundation for usable MCP features: task/file graphs and indexes (0029), provena
 
 SurrealDB core uses BSL terms; embedded SDK licensing does not cover engine redistribution by itself. Markdown task state remains command-owned. Database transactions do not make file changes atomic: later task mutation exposure needs common CLI/server locking and source-hash revalidation.
 
+## Implementation handoff
+
+- Proposed initial tools: `project_register(root)`, `project_list`, `project_open(project_id, root)`, and `project_status(project_id, worktree_id)`. Registration checks the operator-configured root allowlist; caller-supplied paths do not grant access. Reopening the same canonical root returns stable IDs; relocation and linking another worktree are explicit operations.
+- Test canonicalization/symlink escape, non-Git roots, linked Git worktrees, separate repositories with identical relative paths, removed roots, and concurrent callers. IDs and authorization are distinct: a valid worktree ID cannot bypass its registered project/root relationship.
+- One owner opens one datastore with fixed project database sessions. Reject a second process owner; test concurrent project reads/writes without shared `use_db` mutation. Start with explicit 64 MiB cache/16 MiB memtable settings and record multi-project RSS/disk growth; model memory is separate.
+- Version the registry and each project's schema. Before migration, create a recoverable backup; unknown newer schemas refuse writes. Test interrupted migration/reopen, export/import round trip, project removal, and corrupt/unavailable storage while status remains responsive. Define export/removal service operations without exposing unrestricted queries.
+- Persist durable evidence separately from rebuildable indexes. No automatic task writes or common CLI/server filesystem lock in this slice; that lock becomes a prerequisite if task mutation is later proposed. Record exact engine version, notices, and redistribution review before shipping.
+
 ## Summary
 
 Add bounded embedded project/worktree storage to MCP with explicit identity, persistence, and recovery contracts.

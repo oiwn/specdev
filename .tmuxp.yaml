@@ -1,5 +1,9 @@
 session_name: specdev
-shell_command_before: "set RUST_LOG info; clear"
+environment:
+  RUST_LOG: info
+  SPECDEV_ENV: dev
+  EDITOR: hx
+shell_command_before: "clear"
 windows:
   - window_name: code
     focus: true

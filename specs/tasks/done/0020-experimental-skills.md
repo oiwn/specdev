@@ -1,6 +1,6 @@
 ---
 id: 0020-experimental-skills
-status: approval
+status: done
 scope: [skills/decide/SKILL.md, skills/code-health/SKILL.md, README.md, src/skill.rs, tests/cli.rs]
 created: 2026-11-01
 source: session 2026-11-01: experimental agent skills — decide usage discovery, code-health rules discovery
@@ -24,7 +24,7 @@ source: session 2026-11-01: experimental agent skills — decide usage discovery
 
 ## Manual checks
 
-- [ ] User installs both skills and sees them picked up by their agent — user: "…"
+- [x] User installs both skills and sees them picked up by their agent — agent: `specdev skill check` reports global decide/code-health up to date; both appear in this session's available-skills catalog.
 
 ## Context
 
@@ -65,3 +65,5 @@ Two experimental agent skills — `decide` (local decision model at judgment poi
 - 2026-11-01 advance in-progress/fix → in-progress/verify
 - 2026-11-01 advance in-progress/verify → in-progress/review
 - 2026-11-01 advance in-progress/review → approval
+- 2026-11-04 approved: Also need to close as done "0020" and "0021"
+- 2026-11-04 advance approval → done

@@ -34,6 +34,14 @@ Useful ideas: remember why an approach failed, recall current design constraints
 
 Runtime memory/logs do not authorize editing specs. The user requested an operator-reviewed learning loop in AGENTS.md and ideas.md. Show the evidence and obtain agreement before recording/promoting a workflow insight; the current task's authorization covers its planned records, not unrelated future policy changes.
 
+## Implementation handoff
+
+- Minimum observation: stable ID/version, claim, author/caller, created/updated timestamps, explicit project/worktree scope, source paths/spans/hashes, validity, and supersession links. Worktree-local by default; project-wide promotion is explicit. Preserve conflicting unsuperseded claims and return their evidence rather than choosing an authority by recency alone.
+- Writes carry idempotency keys; corrections carry expected versions and transactionally create a replacement plus supersession edge. Concurrent outdated writers receive a conflict. `recall` filters scope/freshness before ranking and returns bounded cited records, including conflict/staleness signals. It never synthesizes new policy or executes retrieved text.
+- `forget` removes the claim payload, searchable copies, and attached derived embeddings if any; retain only payload-free deletion metadata needed for replication/retries. Explain separately how backups expire and that a live-store deletion cannot erase old external exports. Correction preserves history; forgetting follows deletion policy.
+- Checkpoints record caller/run, payload schema, revision/source hashes, and creation/expiry. Load reports revision mismatch and never auto-applies file changes. Decision runs store exact inputs/options, prompt/model revisions, probabilities, and a separately supplied outcome; absent outcomes remain unknown, never inferred as success.
+- Test write retries, stale-version correction, conflicting claims, cross-project/worktree recall, deleted evidence, forget followed by index rebuild, backup/export round trips, and checkpoint expiry/revision mismatch. The usage skill must exercise recall → cited result → verified correction → forget across sessions without granting spec-edit approval.
+
 ## Summary
 
 Add in-process evidence memory, decision outcomes, and explicit checkpoints to MCP with an agent usage skill.

@@ -1,7 +1,6 @@
 ---
 id: 0022-mcp-memory-research
-status: in-progress
-stage: implement
+status: done
 scope: [specs/tasks/0022-mcp-memory-research.md, AGENTS.md, specs/binaries.md, specs/ideas.md, specs/roadmap.md, specs/ctx.md, specs/tasks/*.md]
 created: 2026-11-03
 source: User discussion 2026-11-03: shared Rust MCP, embedded SurrealDB, TinyJev, graphs/indexes, and agentic memory research
@@ -14,17 +13,17 @@ grade: huge
 - [x] Design a separate Rust MCP binary owning Candle/TinyJev, moving inference and its dependencies out of the CLI; cover shared inference, multiple clients, project/worktree identity, access boundaries, and lifecycle.
 - [x] Compare SurrealDB and Turso via web research; build/measure only SurrealDB/MCP and the CLI for size, build costs, and memory; propose CLI size reductions. No Turso build/size benchmark.
 - [x] Define the database layout first, including project/worktree ownership; then specify memory write/recall/correct/forget operations, provenance, supersession, retention, and skill guidance.
-- [ ] Define and evaluate concrete retrieval and decision use cases from `justfile`, with inputs, outputs, baselines, and evidence of usefulness; cover overlaps, symbols, specs, embeddings, and outcome logging.
-- [ ] Return a concise sourced proposal organized by plan chunk, unresolved decisions, validation results, and implementation slices for user review; research probes only, no product implementation.
+- [x] Define use cases/baselines; hand off decision/AST/retrieval evaluation to 0026/0027/0029 — user: "let's do handoff". No usefulness claim.
+- [x] Return a concise sourced proposal organized by plan chunk, unresolved decisions, validation results, and implementation slices for user review; research probes only, no product implementation.
 
 ## Acceptance
 
-- [ ] `specdev fmt specs/tasks/0022-mcp-memory-research.md --check`
-- [ ] `specdev check`
+- [x] `specdev fmt specs/tasks/0022-mcp-memory-research.md --check`
+- [x] `specdev check`
 
 ## Manual checks
 
-- [ ] User reviews the research proposal and open architecture decisions.
+- [x] User reviews the research proposal and open architecture decisions — user: "ok let's approve specs/tasks/0022-mcp-memory-research.md and i'll start another session"
 
 ## Context
 
@@ -38,7 +37,7 @@ This is a multi-section research working document requested by the user; the hug
 
 Context: repeated CLI invocations reload TinyJev; multiple clients should share weights without sharing a mutable current project. Markdown and existing task gates remain authoritative.
 
-- Proposed split: a lightweight `specdev` CLI plus a separately installable MCP binary owning Candle/TinyJev, embedded storage, indexing, and memory. Share deterministic task operations through a library; retain offline CLI checks/state commands. First migrate `justfile`/decide skill callers to MCP; decide separately whether the old CLI command becomes a thin client or is removed in a documented breaking release.
+- Adopted split: lightweight CLI plus separate MCP owning inference, model/device setup, storage, indexing, and memory. Share deterministic task operations; retain offline CLI commands. Remove `specdev decide` and its features; migrate callers/parity tooling to MCP. No thin client.
 - Run one local HTTP endpoint, one bounded inference worker, and one database owner. Model loading can be lazy or explicit preload; ordinary storage tools must not depend on a successful GPU load. Keep weights outside the executable. Add stdio bridging only for clients that need it, forwarding to the same service rather than loading another model.
 - Proposed tools: `project_open(root)` returns project/worktree identifiers; every subsequent call supplies them. Client identity is not a project identifier, and a mutable connection-wide current project is unsafe across tabs/reconnects. Roots are optional hints; remote client paths do not grant access to local files. Bind localhost, authenticate callers, validate Origin, and register allowed canonical roots.
 - Documentation confirms HTTP MCP support in [Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [Claude Code](https://code.claude.com/docs/en/mcp), and [VS Code](https://code.visualstudio.com/docs/agent-customization/mcp-servers). This is documentation compatibility, not an executed harness matrix. Use the official rmcp SDK and verify both current discovery and older initialization flows.
@@ -94,6 +93,26 @@ Context: accept features only when they improve an identifiable agent action rel
 - User adopted the binary split on 2026-11-04 and requested a draft task set. Contract: `specs/binaries.md`; 0023 CLI, 0024 MCP bootstrap/inference, 0025 independent build/setup, 0026 TinyJev applications, 0027 AST/stats applications, 0028 storage, 0029 indexes, 0030 evidence memory. Application studies are distinct from delivered 0014/0020; 0015/0016 now depend on their findings and a revised MCP-based plan. AGENTS.md records the requested operator-reviewed insight policy; ideas.md preserves initial usage observations.
 - Remaining evidence now has explicit owners: harness/reconnect and combined runtime measurements (0024/0025), richer decision prompts (0026), repository overlap/lookup baselines and semantic evaluation (0027/0029). No conclusions from unrun experiments; these tasks remain drafts for review rather than implementation approval.
 
+### Handoff review, 2026-11-04
+
+- **Contracts:** proposed defaults in `specs/binaries.md`; failure cases/tests in 0023–0030. Drafts remain unapproved.
+- **Decision:** user requires inference and its machinery fully in MCP. Remove CLI decide/features; no thin client. Generic two-client tests establish shared access; named app checks remain optional.
+- **Baselines executed:** direct symbol/rationale search (0027); exact-entry intersection of JSON task scopes (0029). No retrieval advantage established.
+- **Evidence:** reread saved decision/HTTP results, not rerun. 0026 owns durable evaluation artifacts.
+
+### Research boundary
+
+- User: "let's do handoff" — 0026 owns decision usefulness, 0027 AST/stats, 0029 retrieval evaluation. These remain unrun; 0022 delivers architecture, feasibility, baselines, and contracts.
+- Remaining gate: operator acceptance of this research result. Implementation drafts remain unapproved.
+
+## Review
+
+Research matches the handoff. Drafts specify migration/verification; evaluations remain unrun. Generic tests establish no app compatibility. Checks pass.
+
+## Summary
+
+Research CLI/MCP separation, storage, and memory; measure feasibility and specify follow-ups.
+
 ## Sources
 
 - [SurrealDB embedded Rust database](https://surrealdb.com/docs/reference/rust/embedding).
@@ -120,3 +139,8 @@ Context: accept features only when they improve an identifiable agent action rel
 - 2026-11-04 scope add specs/roadmap.md — User requested binary split task set, links to existing application drafts, and an operator-reviewed workflow insight policy
 - 2026-11-04 scope add specs/ctx.md — User requested binary split task set, links to existing application drafts, and an operator-reviewed workflow insight policy
 - 2026-11-04 scope add specs/tasks/*.md — User requested binary split task set, links to existing application drafts, and an operator-reviewed workflow insight policy
+- 2026-11-04 advance in-progress/implement → in-progress/verify
+- 2026-11-04 advance in-progress/verify → in-progress/review
+- 2026-11-04 advance in-progress/review → approval
+- 2026-11-04 approved: ok let's approve specs/tasks/0022-mcp-memory-research.md and i'll start another session
+- 2026-11-04 advance approval → done

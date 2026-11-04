@@ -1,6 +1,6 @@
 ---
 id: 0021-decide-formats
-status: approval
+status: done
 scope: [src/decide.rs, src/main.rs, skills/decide/SKILL.md, skills/code-health/SKILL.md, README.md]
 created: 2026-11-02
 source: session 2026-11-02: prefer toon for agent context; decide ignores --format today
@@ -57,3 +57,5 @@ Diff vs Plan and scope, judged 2026-11-02:
 - 2026-11-02 advance in-progress/implement → in-progress/verify
 - 2026-11-02 advance in-progress/verify → in-progress/review
 - 2026-11-02 advance in-progress/review → approval
+- 2026-11-04 approved: Also need to close as done "0020" and "0021"
+- 2026-11-04 advance approval → done

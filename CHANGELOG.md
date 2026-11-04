@@ -11,6 +11,21 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-04 — mcp memory research
+
+- Research CLI/MCP separation, storage, and memory; measure feasibility and specify follow-ups.
+- Task `0022-mcp-memory-research`; source: User discussion 2026-11-03: shared Rust MCP, embedded SurrealDB, TinyJev, graphs/indexes, and agentic memory research
+
+## 2026-11-04 — decide formats
+
+- `specdev decide` honors `--format text|json|toon` — one compact text line per question, or the compact TOON form for agents — and both experimental skills now prefer TOON to save context.
+- Task `0021-decide-formats`; source: session 2026-11-02: prefer toon for agent context; decide ignores --format today
+
+## 2026-11-04 — experimental skills
+
+- Two experimental agent skills — `decide` (local decision model at judgment points, every use logged) and `code-health` (stats-driven rules from each project's own evidence) — bundled into `specdev skill install`/`check` with an experiment loop built in.
+- Task `0020-experimental-skills`; source: session 2026-11-01: experimental agent skills — decide usage discovery, code-health rules discovery
+
 ## 2026-11-04 — decide cli
 
 - `specdev decide [--device cpu|metal]`: stdin JSON request in, answers with probabilities, top, and confidence out — the portable, feature-gated interface the decide skill (0020) calls.

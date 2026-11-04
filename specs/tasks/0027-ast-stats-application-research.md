@@ -32,6 +32,14 @@ Observed recipe flaw: `jev-hotspot` selects `.files[0].functions[0]`, which is s
 
 Start read-only using current tools; test benefit before modifying thresholds or parser behavior. Scope new persistent evaluation artifacts explicitly before creating them. Findings should identify the agent action improved, baseline, returned source locations, invalidation requirements, and what remains uncertain. No automatic code-health gate or model dependency in this research.
 
+## Evaluation handoff
+
+- Operator accepted the 0022 handoff on 2026-11-04: broader AST/stats usefulness evaluation belongs here; 0022's baseline anchors do not establish an index benefit.
+- Seed real lookup questions with `gates` in `src/task/state.rs`, `is_legal` in `src/task/transition.rs`, `task_diagnostics` in `src/check.rs`, and the git-binding rationale in `specs/overview.md`. Direct `rg` found these on 2026-11-04; these are baseline anchors, not a demonstrated index benefit. Add at least 10 independently labeled queries including misses, ambiguous names, and docstring/paraphrase questions.
+- Compare direct search, qualified symbol/signature/doc extraction, and metrics-assisted inspection by correct source span, irrelevant hits, omitted context, and total agent steps/time. Sort hotspot candidates explicitly; inspect source before interpreting complexity. Do not change project thresholds based on a convenient example.
+- Exercise same relative path in two worktrees, edited unsaved-on-index disk content, branch switch, deletion, malformed Rust, and repeated names in modules/impls. Distinguish parser failure from no match; report incomplete results. Record which source hash and parser configuration produced each answer.
+- Deliver a recommended symbol record and minimal parser API for 0029, useful grade inputs for 0016, and a CLI/MCP placement recommendation. The roughly 2.5 MB reference already includes stats, so retaining offline metrics is the default unless measured evidence justifies a change.
+
 ## Summary
 
 Evaluate practical AST/stats and symbol-index applications, their evidence limits, and CLI/MCP placement.

@@ -26,13 +26,20 @@ depends: [0023-slim-cli-binary, 0024-mcp-server-bootstrap]
 
 ## Manual checks
 
-- [ ] Operator can build/install each binary separately and configure/start/reconnect to the shared MCP service using the documented workflow.
+- [ ] Operator can build/install each binary separately and start/reconnect two independent protocol clients using the documented MCP workflow.
 
 ## Context
 
 User explicitly requested setup/rendering and independent development workflows for both binaries. Here artifact rendering means building/package-producing distributables, not image/UI rendering. Layout and ownership are in `specs/binaries.md`; 0023/0024 deliver binaries first. Release/publish actions remain operator-owned; this task prepares and verifies the workflow.
 
 Nix/Homebrew tasks already exist as drafts. Coordinate their package paths rather than create competing installation mechanisms; they need not ship MCP by default. Research probes used 64 MiB block-cache and 16 MiB memtable bounds to avoid server-sized defaults; setup must carry explicit product budgets when 0028 adds storage.
+
+## Implementation handoff
+
+- Build from a clean checkout with separate CLI/MCP package commands and artifacts. Record core revision/version in each release; initial delivery uses tagged-source builds and binary archives. Publishing core/crates.io is a separate explicit decision, not an assumed consequence of the workspace move.
+- Migration inventory: `justfile` decide callers, both experimental skills, skill installer assets, parity invocation, hooks, release workflow, Nix/Homebrew package paths, and README. Add missing exact paths to scope before edits. Full MCP ownership is settled: remove CLI inference commands/features from setup instructions and migrate decision callers to MCP; no thin-client recipe.
+- Document foreground start/shutdown first, endpoint/token configuration without embedding credentials in tracked files, explicit model preparation, and clean uninstall. Test CLI with MCP absent and MCP with weights absent; neither install path should silently fetch a model. Storage setup is versioned as unavailable until 0028 lands.
+- Record protocol-client SDK/version, transport/protocol, setup steps, concurrency, disconnect/reconnect, service restart, and failure reporting. Initial verification uses two generic clients; optional named-app smoke checks record app/version without making app selection a gate. Support claims cover tested configurations only. Cross-platform CI can cover Linux where no local Linux machine is available.
 
 ## Summary
 
