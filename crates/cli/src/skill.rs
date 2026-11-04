@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use crate::Error;
 use crate::diag::Diagnostic;
 
-const SKILL_MD: &str = include_str!("../skills/SKILL.md");
-const EXAMPLES_MD: &str = include_str!("../references/examples.md");
-const CONFIG_MD: &str = include_str!("../references/config.md");
-const DECIDE_MD: &str = include_str!("../skills/decide/SKILL.md");
-const CODE_HEALTH_MD: &str = include_str!("../skills/code-health/SKILL.md");
+const SKILL_MD: &str = include_str!("../../../skills/SKILL.md");
+const EXAMPLES_MD: &str = include_str!("../../../references/examples.md");
+const CONFIG_MD: &str = include_str!("../../../references/config.md");
+const DECIDE_MD: &str = include_str!("../../../skills/decide/SKILL.md");
+const CODE_HEALTH_MD: &str = include_str!("../../../skills/code-health/SKILL.md");
 const META_FILENAME: &str = "specdev.meta";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn bundled_extras_carry_frontmatter() {
         assert!(DECIDE_MD.contains("name: decide"));
-        assert!(DECIDE_MD.contains("specdev decide"));
+        assert!(DECIDE_MD.contains("specdev-mcp"));
         assert!(CODE_HEALTH_MD.contains("name: code-health"));
         assert!(CODE_HEALTH_MD.contains("specdev stats"));
     }

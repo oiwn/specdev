@@ -4,12 +4,11 @@
 //! builds, which stalled every hook that enabled features. Run explicitly:
 //!
 //! ```text
-//! cargo run --release --features decide --example parity [-- --device metal]
+//! cargo run -p specdev-mcp --release --example parity
 //! ```
 //!
-//! Each golden case is piped through the real `specdev decide` CLI (so the
-//! check covers the public surface end to end, stdin/JSON included — one
-//! model load per case, ~2 s each), every probability is compared against
+//! Each golden case calls the running MCP endpoint through curl; weights
+//! stay shared in the server. Every probability is compared against
 //! the MLX-generated goldens, and the process exits non-zero on any argmax
 //! mismatch or |dp| beyond the tolerance.
 
@@ -36,34 +35,16 @@ fn top_of(map: &serde_json::Map<String, Value>) -> String {
 }
 
 fn main() {
-    let mut device = "cpu".to_string();
-    let mut bin = std::env::var("CARGO_BIN_EXE_specdev")
-        .ok()
-        .filter(|value| std::path::Path::new(value).exists())
-        .unwrap_or_else(|| "specdev".to_string());
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--device" => device = args.next().unwrap_or_default(),
-            "--bin" => bin = args.next().unwrap_or_default(),
-            other => panic!("unknown arg {other:?} (use --device, --bin)"),
-        }
-    }
-    if !bin.contains('/') {
-        println!(
-            "note: driving the installed `{bin}` — it must be a decide-feature build"
-        );
-    }
+    let url = std::env::var("SPECDEV_MCP_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:3847/mcp".into());
+    let token = std::env::var("SPECDEV_MCP_TOKEN").expect("SPECDEV_MCP_TOKEN");
 
     let golden: Value = serde_json::from_str(
         &std::fs::read_to_string(GOLDEN).expect("golden fixture"),
     )
     .expect("golden json");
     let cases = golden["cases"].as_array().expect("cases");
-    println!(
-        "goldens: {} cases via {bin} decide --device {device}",
-        cases.len()
-    );
+    println!("goldens: {} cases via {url}", cases.len());
 
     let mut worst = 0.0f64;
     let mut questions = 0usize;
@@ -71,9 +52,30 @@ fn main() {
     let start = std::time::Instant::now();
     for case in cases {
         let id = case["id"].as_str().unwrap_or("?");
-        let request = serde_json::json!({"state": case["state"], "questions": case["questions"]});
-        let output = Command::new(&bin)
-            .args(["decide", "--device", &device])
+        let request = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"decide", "arguments":{"state": case["state"], "questions": case["questions"]}, "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}}}});
+        let output = Command::new("curl")
+            .args([
+                "--silent",
+                "--show-error",
+                "--fail-with-body",
+                "--max-time",
+                "120",
+                &url,
+                "-H",
+                &format!("Authorization: Bearer {token}"),
+                "-H",
+                "Content-Type: application/json",
+                "-H",
+                "Accept: application/json, text/event-stream",
+                "-H",
+                "MCP-Protocol-Version: 2026-07-28",
+                "-H",
+                "Mcp-Method: tools/call",
+                "-H",
+                "Mcp-Name: decide",
+                "--data-binary",
+                "@-",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -84,13 +86,20 @@ fn main() {
                 drop(stdin);
                 child.wait_with_output()
             })
-            .expect("spawn specdev decide");
+            .expect("spawn curl for MCP parity");
         if !output.status.success() {
-            eprintln!("case {id}: specdev decide exited with failure");
+            eprintln!("case {id}: MCP call failed");
             std::process::exit(1);
         }
-        let answers: Value =
-            serde_json::from_slice(&output.stdout).expect("answers json");
+        let response: Value =
+            serde_json::from_slice(&output.stdout).expect("MCP response JSON");
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let answers: Value = serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool result text"),
+        )
+        .expect("answers JSON");
         for (qid, answer) in answers["answers"].as_object().expect("answers") {
             questions += 1;
             let gold = case["answers"][qid]["probabilities"]

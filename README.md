@@ -88,7 +88,7 @@ All commands run from the project root. The global `--format json|toon` flag giv
 
 `specdev skill install [--local]` installs the core skill plus the two experimental ones; `specdev skill check` covers all three:
 
-- **decide** — consult the local decision model (`specdev decide`) for small judgments: triage, priority, routing, urgency. Probabilities and confidence always shown; every use logged with its outcome. Needs a `--features decide-metal` build.
+- **decide** — consult the local decision model through the separate `specdev-mcp` service for small judgments. Probabilities and confidence are always shown; every use is logged with its outcome.
 - **code-health** — run `specdev stats`, read hotspots as candidates, and derive which rules this project actually needs from its own distribution. Rules are adopted because data argues for them.
 
 ### Tasks
@@ -147,7 +147,19 @@ specs/tasks/_index.md: error[index-stale]: out of date; run `specdev task index`
 - `specdev status` — spec file health: line counts, last modified, marker counts, `ctx.md` plan progress, and warnings (archive nudge, forbidden content in `ctx.md`, missing root files).
 - `specdev list [--stats]` — spec files with their first header and line count; `--stats` adds headings by level, checkboxes, open remarks, words, lines, code blocks, and tables.
 - `specdev stats <paths...>` — per-function code stats for Rust sources (files or directories walked for `.rs`): cyclomatic complexity, max nesting depth, fn length. Hotspot functions are flagged against `[stats.rust]` thresholds — a refactoring signal; the command always exits 0 and gates nothing. `--format json|toon` gives the same data to agents.
-- `specdev decide [--device cpu|metal]` (experimental; needs a build with the `decide` feature) — ask the local decision model: a JSON request on stdin (`{"state": …, "questions": …}`), answers with per-option probabilities, top, and confidence on stdout. Advisory only; probabilities are always in the output. Honors the global `--format`: `toon` is the compact agent form, `text` one line per question.
+- Inference is owned by `specdev-mcp`. The CLI no longer provides `decide` or inference features. The MCP `decide` tool accepts state/questions and returns complete probabilities, top choice, confidence, and scores. Decisions remain advisory.
+
+### Separate CLI and MCP installation
+
+Install the CLI with `cargo install --path crates/cli`. It works without a service or model. Default workspace builds select only this package.
+
+Install inference with `cargo install --path crates/mcp --features decide-metal`. Run `specdev-mcp prepare` explicitly to download model assets. Set `SPECDEV_MCP_TOKEN` to a local secret and run `specdev-mcp`; set `SPECDEV_MCP_DEVICE=metal` to use the GPU (CPU is the default). The service listens on loopback port 3847; override with `SPECDEV_MCP_PORT`. Stop with Ctrl-C. Tool calls never download models.
+
+The root `.mcp.json` connects Pi to `/mcp` and selects protocol 2026-07-28 explicitly. Export the same token before starting Pi. Tools are `server_status` and `decide`. Legacy protocol clients are unsupported.
+
+Optional server settings: `SPECDEV_MCP_PRELOAD=1` loads cached weights at startup, `SPECDEV_MCP_QUEUE_CAPACITY` bounds waiting requests (default 8), and `SPECDEV_MCP_TIMEOUT_SECONDS` sets the request deadline (default 30). Status remains responsive during loading/inference and reports device, load count, active/waiting work, and separate load/queue/inference timings. Expired or cancelled queued requests are skipped; running device operations finish before shutdown and are not forcibly interrupted.
+
+For explicit golden parity, start the release MCP service, then run `cargo run -p specdev-mcp --release --example parity` with the same token and optional `SPECDEV_MCP_URL`. This uses curl to compare every probability through HTTP without reloading weights per case. Normal tests are model-free.
 
 ```
 $ specdev status

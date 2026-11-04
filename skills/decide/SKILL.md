@@ -3,7 +3,7 @@ name: decide
 description: >
   Consult a local Jev-like decision model for small judgments — triage,
   priority, classification, routing, urgency or staleness checks — via
-  `specdev decide`. Probabilities and confidence are always shown and
+  `specdev-mcp --parity-stdin`. Probabilities and confidence are always shown and
   decisions stay advisory. Experimental: log every use with its outcome to
   learn where the model genuinely helps.
 ---
@@ -40,7 +40,7 @@ forward pass; it does not think out loud and cannot look anything up.
 3. Call it — a JSON request on stdin, answers on stdout:
 
    ```bash
-   specdev decide --format toon <<'EOF'
+   SPECDEV_PARITY_FORMAT=toon specdev-mcp --parity-stdin <<'EOF'
    {
      "state": "issue #42: crash on startup when config file is missing",
      "questions": {
@@ -132,4 +132,4 @@ skill graduates from experimental, and where fine-tuning would pay.
 ## Install
 
 Installed with every other skill by `specdev skill install [--local]`.
-Requires a specdev build with the feature: `cargo install --path . --features decide-metal`.
+Requires the separate inference binary: `cargo install --path crates/mcp --features decide-metal`. Run `specdev-mcp prepare` explicitly once. These examples use its offline test runner, loading cached weights for each invocation. Set `SPECDEV_MCP_DEVICE=metal` for Metal. For persistent shared inference, connect to the MCP service and call `decide` with the same state/questions request; use `server_status` for readiness. Never treat a probability as task approval.

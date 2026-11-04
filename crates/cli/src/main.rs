@@ -4,10 +4,6 @@ use clap::{Parser, Subcommand};
 
 mod check;
 mod config;
-#[cfg(feature = "decide")]
-#[allow(dead_code)]
-// exercised by golden tests until 0015/0016 wire the CLI chokepoints
-mod decide;
 mod diag;
 mod fmt;
 mod init;
@@ -38,9 +34,6 @@ enum Error {
     Diagnostic(#[from] diag::Diagnostic),
     #[error("check failed: {0} error(s)")]
     CheckFailed(usize),
-    #[cfg(feature = "decide")]
-    #[error("{0}")]
-    Decide(String),
 }
 
 #[derive(Parser)]
@@ -93,12 +86,6 @@ enum Commands {
     Stats {
         /// Files or directories to analyze; directories are walked for .rs files
         paths: Vec<PathBuf>,
-    },
-    /// Ask the local decision model (experimental; JSON request on stdin)
-    Decide {
-        /// Device to run on: cpu, or metal (needs a decide-metal build)
-        #[arg(long, default_value = "cpu")]
-        device: String,
     },
     /// Manage the specdev agent skill
     Skill {
@@ -230,21 +217,6 @@ fn main() {
         }
         Commands::List { stats } => list::run(stats, format),
         Commands::Stats { paths } => stats::run(Path::new(""), &paths, format),
-        Commands::Decide { device } => {
-            #[cfg(feature = "decide")]
-            {
-                decide::cli(&device, format)
-            }
-            #[cfg(not(feature = "decide"))]
-            {
-                let _ = (&device, format);
-                Err(Error::Usage(
-                    "specdev was built without the decide feature; rebuild with \
-                     `cargo install --path . --features decide-metal`"
-                        .into(),
-                ))
-            }
-        }
         Commands::Skill { command } => output::require_text("skill", format)
             .and_then(|()| match command {
                 SkillCommands::Install { local } => skill::install(local),

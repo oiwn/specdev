@@ -19,6 +19,4 @@ Release commits ac0b179 and 5efb3a2 are in; the user runs the release PR/merge h
 
 ## Next
 
-No task is in progress. Start the next session by reviewing draft 0023 (slim CLI binary) against `specs/binaries.md`. User settled full MCP ownership of inference and supporting machinery; remove CLI decide/features without a thin client. Broader evaluation is handed to 0026/0027/0029. Generic protocol clients verify shared access; app-specific testing is optional. This supersedes the earlier CLI-only/no-server direction above.
-
-Recommended implementation next: review draft 0023 against `specs/binaries.md`, finalize crate paths and asset/parity migration scope, then obtain draft approval. Sequence: 0023 CLI/core split → 0024 MCP bootstrap → 0025 independent delivery workflow. Reconcile distribution drafts 0011/0012 with that layout before implementing packaging; the tap still needs the user's `oiwn/homebrew-tap` repo. Research drafts 0026/0027 can use existing tools once approved; 0015/0016 await their evidence and revised MCP-based plans. No product implementation is approved.
+Active task: specs/tasks/0024-mcp-server-bootstrap.md is awaiting approval after implementation, verification and agent review. Next: user checks Pi using .mcp.json and accepts compatibility/resource results. 0023 stays a reference draft; 0025 owns release/distribution automation. Application evaluation remains 0026/0027; project registration/storage remains 0028.

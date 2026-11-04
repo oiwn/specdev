@@ -1,50 +1,14 @@
-[package]
-name = "specdev"
-version = "0.4.1"
-edition = "2024"
-license = "MIT"
-description = "Specification-driven development toolkit: a CLI and agent skill for working with project specs."
-repository = "https://github.com/oiwn/specdev"
-readme = "README.md"
-keywords = ["specs", "agent", "cli", "workflow", "checklist"]
-categories = ["command-line-utilities", "development-tools"]
+[workspace]
+members = ["crates/cli", "crates/mcp"]
+default-members = ["crates/cli"]
+resolver = "3"
 
-[dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-clap = { version = "4", features = ["derive"] }
-comrak = { version = "0.55", default-features = false }
-glob = "0.3"
-proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-syn = { version = "2", default-features = false, features = ["parsing", "full", "visit", "printing"] }
-thiserror = "2"
-toml = "1"
-toon-format = { version = "0.5", default-features = false }
-# decide feature (task 0013): in-process TinyJev-0.6B inference via candle.
-# Optional so the default build, CI (no --features), and the dependency audit
-# stay free of ML crates.
-candle-core = { version = "0.11", optional = true }
-candle-nn = { version = "0.11", optional = true }
-candle-transformers = { version = "0.11", optional = true }
-tokenizers = { version = "0.21", optional = true }
-hf-hub = { version = "0.4", optional = true, default-features = false, features = ["ureq"] }
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
-[dev-dependencies]
-tempfile = "3"
-
-[features]
-# In-process decision-model inference (src/decide.rs, tasks 0013/0017/0018),
-# off by default so the default build, CI (no --features), and the dependency
-# audit stay free of ML crates. decide-metal runs it on the macOS GPU; needs
-# candle-core/metal AND candle-nn/metal — candle-nn's fused ops (rms-norm
-# etc.) compile their Metal paths behind its own feature, and without it
-# `--device metal` fails with "no metal implementation for rms-norm".
-decide = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:hf-hub"]
-decide-metal = ["decide", "candle-core/metal", "candle-nn/metal"]
-
-# Golden parity for the decide runtime: explicit, model-loading, deliberately
-# NOT part of `cargo test` (debug builds would stall hooks for minutes).
-[[example]]
-name = "parity"
-required-features = ["decide"]
+[profile.mcp-release]
+inherits = "release"
+opt-level = 3

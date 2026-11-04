@@ -1841,23 +1841,38 @@ fn stats_walks_this_repo_and_reports_parse_errors_gently() {
     assert!(out.contains("parse error"), "got {out}");
 }
 
-/// `specdev decide` exists and behaves sanely on empty stdin in both builds:
-/// without the feature it hints how to rebuild; with it, the handler parses
-/// stdin before any model load, so EOF is a usage error, not a hang.
-#[cfg(not(feature = "decide"))]
 #[test]
-fn decide_without_feature_prints_rebuild_hint() {
+fn decide_is_removed_from_cli() {
     let tmp = init_tmp();
     let (_, err, code) = run(tmp.path(), &["decide"]);
-    assert_eq!(code, 1, "usage error, not a crash");
-    assert!(err.contains("decide feature"), "got {err}");
+    assert_eq!(code, 2, "clap rejects the removed subcommand");
+    assert!(err.contains("unrecognized subcommand"), "got {err}");
 }
 
-#[cfg(feature = "decide")]
 #[test]
-fn decide_with_feature_rejects_empty_stdin_before_loading() {
-    let tmp = init_tmp();
-    let (_, err, code) = run(tmp.path(), &["decide"]);
-    assert_eq!(code, 1, "usage error, not a crash");
-    assert!(err.contains("stdin is not a JSON request"), "got {err}");
+fn sample_project_commands_work_with_mcp_unavailable() {
+    let project = init_tmp();
+    // Each process runs in the disposable project rather than this repository.
+    for args in [
+        vec!["check", "--format", "json"],
+        vec!["status", "--format", "json"],
+        vec!["task", "list", "--format", "json"],
+        vec!["stats", ".", "--format", "json"],
+    ] {
+        let output = isolated(BIN, project.path())
+            .args(args)
+            .env("SPECDEV_MCP_URL", "http://127.0.0.1:1/mcp")
+            .env_remove("SPECDEV_MCP_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    }
+    let (_, err, code) = run(project.path(), &["decide"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("unrecognized subcommand"));
 }

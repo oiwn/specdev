@@ -4,7 +4,7 @@ status: draft
 scope: [justfile, .github/workflows/**, packaging, README.md, flake.nix, flake.lock]
 created: 2026-11-04
 source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
-depends: [0023-slim-cli-binary, 0024-mcp-server-bootstrap]
+depends: [0024-mcp-server-bootstrap]
 ---
 # Task: dual binary workflow
 
@@ -56,3 +56,4 @@ Provide independent build, installation, setup, and artifact/release workflows f
 - 2026-11-04 scope add flake.lock — Draft scope for the requested independently developed CLI/MCP task set; refine crate paths before implementation
 - 2026-11-04 set source User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
 - 2026-11-04 set depends 0023-slim-cli-binary, 0024-mcp-server-bootstrap
+- 2026-11-04 set depends 0024-mcp-server-bootstrap

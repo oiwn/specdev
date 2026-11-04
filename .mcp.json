@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "specdev": {
+      "type": "http",
+      "url": "http://127.0.0.1:3847/mcp",
+      "protocolVersion": "2026-07-28",
+      "headers": { "Authorization": "Bearer ${SPECDEV_MCP_TOKEN}" }
+    }
+  }
+}

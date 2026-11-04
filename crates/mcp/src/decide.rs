@@ -1,13 +1,13 @@
-//! In-process decision-model inference, behind the opt-in `decide` feature
+//! In-process decision-model inference owned by specdev-mcp
 //! (tasks 0013/0017/0018). Runs TinyJev-0.6B — a Qwen3-0.6B backbone plus a
-//! pointer head — locally and returns probabilities only. Off by default, no
+//! pointer head — locally and returns probabilities only. No
 //! hosted APIs, no text generation; nothing here runs unless a caller asks.
 //!
 //! The request shape mirrors the tinyjev "pointer" family: a state string
 //! plus questions (`{"type": "choice"|"score"|"boolean", "instructions",
-//! "criteria"}`), one probability per option out. The checkpoint downloads
-//! to the HF cache on first use (shared with the Python reference env in
-//! `tests/fixtures/decide/reference/`) and runs offline afterwards.
+//! "criteria"}`), one probability per option out. Explicit `prepare` downloads
+//! assets to the HF cache shared with the reference environment. Loading
+//! and inference use only cached assets.
 //!
 //! Known shape: zero-shot answers are advisory — coarse signals (stale
 //! specs, sizing, triage) work well, pipeline-rule nuances less so (0013
@@ -64,7 +64,7 @@ pub struct Decide {
 }
 
 impl Decide {
-    /// Resolve the checkpoint from the HF cache (downloading on first use),
+    /// Resolve the checkpoint from the HF cache without downloading,
     /// load tokenizer, head, and backbone vars.
     pub fn load(device: DecideDevice) -> Result<Self, Error> {
         let device = match device {
@@ -77,9 +77,10 @@ impl Decide {
             DType::F32
         };
 
-        let api = hf_hub::api::sync::Api::new().map_err(e)?;
-        let repo = api.model(MODEL_REPO.to_string());
-        let manifest_file = repo.get("tinyjev.json").map_err(e)?;
+        let repo = hf_hub::Cache::from_env().model(MODEL_REPO.to_string());
+        let manifest_file = repo.get("tinyjev.json").ok_or_else(|| {
+            Error::Decide("model absent; run specdev-mcp prepare".into())
+        })?;
         let root = manifest_file
             .parent()
             .ok_or_else(|| Error::Decide("snapshot dir has no parent".into()))?;
@@ -233,6 +234,11 @@ impl Decide {
             .map(|q| [prefix.as_slice(), q.row.as_slice()].concat())
             .collect();
         let width = rows.iter().map(Vec::len).max().unwrap_or(1);
+        if width > 2048 || rows.len().saturating_mul(width) > 8192 {
+            return Err(Error::Usage(
+                "tokenized batch exceeds inference budget".into(),
+            ));
+        }
         let flat: Vec<u32> = rows
             .iter()
             .flat_map(|r| {
@@ -294,7 +300,7 @@ fn e(err: impl std::fmt::Display) -> Error {
     Error::Decide(err.to_string())
 }
 
-/// `specdev decide` (task 0019): a System One-shaped request on stdin
+/// Server-owned offline test runner: a System One-shaped request on stdin
 /// (`{"state": "...", "questions": {...}}`), answers with probabilities on
 /// stdout. Exit 0 on answered decisions; 1 only on usage/load/parse errors.
 pub fn cli(device: &str, format: Format) -> Result<(), Error> {
@@ -335,7 +341,7 @@ pub fn cli(device: &str, format: Format) -> Result<(), Error> {
     output::emit(&DecideReport { answers }, format)
 }
 
-/// `specdev decide` output: per-question answers. JSON keeps the full shape
+/// Offline runner output: per-question answers. JSON keeps the full shape
 /// (`{"answers": {qid: {probabilities, top, confidence, score?}}}`); text
 /// compresses to one line per question; toon is the compact agent format.
 #[derive(Serialize)]
@@ -368,7 +374,7 @@ impl Report for DecideReport {
 /// One question's answer shape: per-option probabilities, the top option,
 /// confidence (TypeSafe choice formula), and the expectation when all option
 /// keys are numeric (score questions use "0".."n").
-fn answer_json(probs: &[(String, f64)]) -> Value {
+pub fn answer_json(probs: &[(String, f64)]) -> Value {
     let probabilities: serde_json::Map<String, Value> =
         probs.iter().map(|(k, p)| (k.clone(), json!(p))).collect();
     let (top, top_p) = probs

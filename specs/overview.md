@@ -4,33 +4,33 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Architecture
 
-- `src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `stats`, `skill`, `task`; global `--format text|json|toon`; crate-level `Error`.
-- `src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
-- `src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
-- `src/output.rs` — `Format` and the `Report` trait; renders commands as text, JSON, or TOON.
-- `src/config.rs` — `specdev.toml` (task contract, pipeline, acceptance, scope, quality) with built-in defaults.
-- `src/task.rs` — `Task`, `Status`, `Stage`; parse and `render()` (frontmatter + `## Log` regenerated, body byte-for-byte).
-  - `src/task/id.rs` — `TaskId` (`0007-slug`).
-  - `src/task/frontmatter.rs` — hand-written flat-YAML subset parser.
-  - `src/task/log.rs` — `## Log` line format.
-  - `src/task/store.rs` — `TaskStore`: loads `specs/tasks/` and `done/`, lookup, queue order, `_index.md`.
-  - `src/task/transition.rs` — the legal status/stage moves (`is_legal`, `targets`, `next`) and `## Log` replay.
-  - `src/task/cmd.rs` — `task new|list|show|index`.
-  - `src/task/state.rs` — `task advance|block|set|scope`: frontmatter + `## Log` only, stage gates, and a before/after `check` safety net.
-  - `src/task/done.rs` — `task done`: approval → done, archive to `done/`, CHANGELOG entry from `## Summary`, index.
-- `src/check.rs` — `specdev check [--staged]`: task contract, log consistency, one active task, index freshness, scope vs changed files, quality gate, `unformatted`, plus the spec warnings from `status`. Errors exit 1.
-- `src/stats.rs` — `specdev stats <paths...>`: per-fn complexity/nesting/length via `syn`; hotspots flagged against `[stats.rust]`, signal only. Errors exit 1.
-- `src/vcs.rs` — changed files from the `git` CLI (read-only).
-- `src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
-- `src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
-- `src/init.rs` — scaffolds `specs/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md append-aware, idempotent).
-- `src/scan.rs` — parses `^^^`/`&&&` markers.
-- `src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
-- `src/list.rs` — `list` and `list --stats`.
-- `src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
+- `crates/cli/src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `stats`, `skill`, `task`; global `--format text|json|toon`; crate-level `Error`.
+- `crates/cli/src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
+- `crates/cli/src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
+- `crates/cli/src/output.rs` — `Format` and the `Report` trait; renders commands as text, JSON, or TOON.
+- `crates/cli/src/config.rs` — `specdev.toml` (task contract, pipeline, acceptance, scope, quality) with built-in defaults.
+- `crates/cli/src/task.rs` — `Task`, `Status`, `Stage`; parse and `render()` (frontmatter + `## Log` regenerated, body byte-for-byte).
+  - `crates/cli/src/task/id.rs` — `TaskId` (`0007-slug`).
+  - `crates/cli/src/task/frontmatter.rs` — hand-written flat-YAML subset parser.
+  - `crates/cli/src/task/log.rs` — `## Log` line format.
+  - `crates/cli/src/task/store.rs` — `TaskStore`: loads `specs/tasks/` and `done/`, lookup, queue order, `_index.md`.
+  - `crates/cli/src/task/transition.rs` — the legal status/stage moves (`is_legal`, `targets`, `next`) and `## Log` replay.
+  - `crates/cli/src/task/cmd.rs` — `task new|list|show|index`.
+  - `crates/cli/src/task/state.rs` — `task advance|block|set|scope`: frontmatter + `## Log` only, stage gates, and a before/after `check` safety net.
+  - `crates/cli/src/task/done.rs` — `task done`: approval → done, archive to `done/`, CHANGELOG entry from `## Summary`, index.
+- `crates/cli/src/check.rs` — `specdev check [--staged]`: task contract, log consistency, one active task, index freshness, scope vs changed files, quality gate, `unformatted`, plus the spec warnings from `status`. Errors exit 1.
+- `crates/cli/src/stats.rs` — `specdev stats <paths...>`: per-fn complexity/nesting/length via `syn`; hotspots flagged against `[stats.rust]`, signal only. Errors exit 1.
+- `crates/cli/src/vcs.rs` — changed files from the `git` CLI (read-only).
+- `crates/cli/src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
+- `crates/cli/src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
+- `crates/cli/src/init.rs` — scaffolds `specs/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md append-aware, idempotent).
+- `crates/cli/src/scan.rs` — parses `^^^`/`&&&` markers.
+- `crates/cli/src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
+- `crates/cli/src/list.rs` — `list` and `list --stats`.
+- `crates/cli/src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
 - `skills/SKILL.md` — the shipped skill; `references/examples.md` — bundled examples.
-- `src/decide.rs` — decision-model inference behind the opt-in `decide` feature (0013–0018): TinyJev-0.6B via candle, probabilities only, Metal ~69 ms / CPU ~0.5 s per case; goldens in `tests/fixtures/decide/`.
-- `tests/cli.rs` — end-to-end binary tests.
+- `crates/mcp/src/decide.rs` — TinyJev/Candle inference in the independently versioned MCP binary; HTTP service and bounded shared worker in `crates/mcp/src/server.rs`. CPU always available; Metal is a package feature. Golden fixtures and parity example live under `crates/mcp/`.
+- `crates/cli/tests/cli.rs` — end-to-end binary tests.
 
 ## Build & test
 
@@ -66,18 +66,18 @@ Keep the tree small; justify any addition in the change that adds it.
 - `clap`, `thiserror`. Frontmatter is a hand-written flat-YAML parser; no YAML crate.
 - `syn` + `proc-macro2` (span-locations) (0014) — Rust AST parsing for `specdev stats`; pure-Rust. Rejected: tree-sitter (C toolchain), rustc crates (unstable), hand lexer (fragile). syn's `printing` is on for `Spanned` (span lines).
 - Git: the `git` CLI, read-only; no `git2`/`gix` (C build, large tree, can diverge from the user's git). Revisit only for bulk history access or no-git environments; then prefer `gix`.
-- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` (optional, `decide` feature) — in-process TinyJev-0.6B decisions. Metal ~69 ms/case (f16), CPU f32 ~538 ms fallback; `tokenizers` pulls onig (C) under the feature; default tree unchanged.
+- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` — MCP-only in-process TinyJev inference and explicit preparation. `rmcp` 3.8.0, `axum`, `tokio` provide authenticated local modern MCP transport and bounded work. CLI has none of these dependencies.
 
 ## Gotchas / Knowledge
 
-- `skills/SKILL.md` and `references/examples.md` are embedded via `include_str!` (`src/skill.rs`); editing them changes the installed skill on reinstall. `skill check` compares versions, so without a version bump an updated bundle shows as "LOCALLY MODIFIED".
+- `skills/SKILL.md` and `references/examples.md` are embedded via `include_str!` (`crates/cli/src/skill.rs`); editing them changes the installed skill on reinstall. `skill check` compares versions, so without a version bump an updated bundle shows as "LOCALLY MODIFIED".
 - `AGENTS.md` injection is the only append-aware path in `init`; all other files are write-if-missing.
 - `init` and `skill` are still text-only; `--format json|toon` on them errors (`output::require_text`).
 - `check::task_diagnostics` decides "archived" from the file's location, so the safety net checks `task done`'s moved file as archived.
 - The git environment passes through unchanged so `--staged` inside a hook reads the hook's `GIT_INDEX_FILE`. E2e tests run every spawned command through `isolated()` (hook variables stripped, `GIT_CEILING_DIRECTORIES` set) and point `HOME` at a tempdir for skill tests.
 - Test fixtures needing trailing spaces (Markdown hard breaks) use `concat!` with escapes — editors strip them from multi-line literals.
 - comrak counts `1. [x]` as a task item (GFM); `md` counts only bullet-list task items.
-- `src/decide.rs` (0013/0017): candle's `qwen3::Model` has a private kv-cache reset — `predict` rebuilds the Model per call from a shared `VarBuilder`. The checkpoint is a bare `Qwen3Model` export; keys get a `model.` prefix. Golden parity is NOT a test (prek's `cargo test --all-features` would stall minutes in debug): run `cargo run --release --features decide --example parity`, which drives the real CLI. `candle-nn/metal` is required alongside `candle-core/metal` (0017).
+- MCP golden parity is explicit and model-loading: run the release service, then `cargo run -p specdev-mcp --release --example parity` against its endpoint with a token. Ordinary workspace tests remain model-free. Inference rebuilds Qwen3 model state per call from shared weights because its cache reset is private. Metal requires both candle-core/metal and candle-nn/metal.
 - Log diagnostics have no line numbers (`LogEntry` doesn't keep its source line).
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
 - `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.

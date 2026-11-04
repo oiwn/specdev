@@ -8,13 +8,21 @@ grade: huge
 ---
 # Task: slim cli binary
 
+Implementation is absorbed into 0024-mcp-server-bootstrap as one coordinated batch. This file remains a reference draft, not a separate implementation prerequisite. User approved the combined plan with “Implement the plan.”
+
 ## Plan
 
 - [ ] Finalize the workspace/package boundary in `specs/binaries.md`; extract shared deterministic operations and migrate the CLI with its behavior/tests intact. Refine the provisional `crates` scope to selected paths before coding.
 - [ ] Make the CLI package independently buildable/installable; its normal dependency tree must exclude MCP dependencies, and default workspace builds compile only CLI/core. The shared lockfile may still resolve other workspace members. Preserve working-directory handling, task gates, machine-readable reports, and skill installation.
+^^^ it's also need to be versioning independently. If possible
+&&& Yes. Each package declares its own version; CLI keeps 0.4.1 during extraction and MCP/core start at 0.1.0. Core stays unpublished initially.
 - [ ] Remove `specdev decide`, inference features, Candle, tokenizers/model downloads, MCP, embedded DB, and service-runtime dependencies from CLI. Relocate inference, decision types, device/cache setup, and parity tooling into MCP; document the breaking change. Keep current stats behavior until 0027 recommends its placement.
 - [ ] Apply the measured size-oriented release profile, inspect normal dependencies, record artifact bytes and basic command timings on macOS first, then Linux; target the roughly 2.5 MB reference without claiming identical sizes across platforms.
+^^^ no need linux, it's my personal tool and i use osx
+&&& Agreed. This batch verifies and measures macOS only; Linux verification is removed from the combined implementation plan.
 - [ ] Run package-specific regression checks and update CLI installation/migration instructions; identify shared-core publishing/version requirements for independent CLI/MCP releases.
+^^^ would be nice to have e2e tests suite for some kind of test project, but will need to think about it first, this deserve separate section
+&&& Agreed. Preserve the existing CLI suite and add a small disposable sample-project workflow under the separate E2E section in 0024.
 
 ## Acceptance
 
