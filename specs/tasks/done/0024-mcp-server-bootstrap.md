@@ -1,6 +1,6 @@
 ---
 id: 0024-mcp-server-bootstrap
-status: approval
+status: done
 scope: [Cargo.toml, Cargo.lock, README.md, crates/cli, crates/mcp, justfile, prek.toml, .mcp.json, src, tests, examples, skills]
 created: 2026-11-04
 source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
@@ -16,16 +16,16 @@ grade: huge
 
 - [x] Virtual workspace, resolver 3, crates/cli and crates/mcp; default member CLI only. Independent versions: CLI 0.4.1, MCP 0.1.0.
 - [x] Keep deterministic commands, rendering, skill installation, formats, gates, task-body bytes, and offline stats in CLI. Preserve regression coverage and add a disposable sample-project check with MCP unavailable.
-- [x] Remove CLI decide and inference features. Move inference, fixtures, device/cache setup, parity, and recipes into MCP; no CLI transport client. Offline recipes explicitly use server-owned test tooling.
+- [x] Remove CLI decide and inference features. Move inference, device/cache setup and recipes into MCP; no CLI transport client. One-shot recipes use specdev-mcp decide. Remove golden vectors, parity runners and Python tooling after establishing parity, per operator correction on 2026-11-05.
 - [x] Apply measured CLI release profile and a separate speed-oriented MCP profile. Record executable bytes, dependency isolation, timings and memory on macOS only.
-- [x] Pin rmcp 3.8.0, modern 2026-07-28 Streamable HTTP only. Foreground loopback service defaults to port 3847, with configurable port, environment bearer token, SIGINT/SIGTERM shutdown and worker join. No storage or task-mutation tools.
+- [x] Pin rmcp 3.8.0, modern 2026-07-28 Streamable HTTP only. Foreground service binds only to 127.0.0.1, default port 3847, without tokens per operator request. SIGINT/SIGTERM shutdown joins the worker. No storage/task-mutation tools.
 - [x] Expose server_status and validated decide with generated question schema. Explicit preparation, optional preload, cached-only calls, CPU/Metal startup selection, one shared worker, bounded queue and configurable deadlines. Skip closed/expired queued jobs; running GPU operations finish normally.
 - [x] Preserve complete probabilities, top choice, confidence and score semantics. Bound HTTP input and tokenized batch size. Status reports package/protocol/device/model state, active/waiting work, load count, separate timings and component errors independently of inference.
-- [x] Supply .mcp.json with explicit modern selection and environment authorization; document build/install/start/prepare/connect/stop and migrate hooks/assets. Release automation stays 0025.
+- [x] Supply credential-free .mcp.json with explicit modern selection; document fish-compatible build/install/start/prepare/connect/stop. Release automation stays 0025.
 
 ## E2E testing
 
-Preserve the disposable CLI lifecycle fixtures and add service-independence coverage. Model-free tests cover HTTP/auth, concurrent clients, missing cache, queue/deadline/cancellation, reconnect and shutdown. Explicit HTTP parity checks cached CPU/Metal weights with matching top choices and probability difference at most 0.05. User verifies Pi manually; independent clients prove shared inference.
+Preserve disposable CLI lifecycle fixtures and service-independence coverage. Model-free Rust tests cover HTTP, concurrent clients, missing cache, queue/deadline/cancellation, reconnect and shutdown. Numerical parity is already established; no retained golden dataset or Python reference environment. User verifies Pi manually; independent clients prove shared inference.
 
 ## Automatic project naming
 
@@ -59,8 +59,8 @@ Investigate now; implement registration with storage in 0028. Suggest repository
 
 ## Manual checks
 
-- [ ] Operator connects through Pi using .mcp.json, discovers both tools, and calls status and inference.
-- [ ] Operator accepts CLI compatibility changes and measured size/resource results; two independent automated clients demonstrate shared real inference.
+- [x] Operator connects through Pi using .mcp.json, discovers both tools, and calls status and inference. — user: "specdev_decide succeeded on first call"; reported both tools, P(true)=0.902, model ready, model_loads=1, Metal load_ms=911 and inference_ms=68.8.
+- [x] Operator accepts CLI compatibility changes and measured size/resource results; two independent automated clients demonstrate shared real inference. — agent: concurrent independent SDK clients completed inference with model_loads=1; user requested "ok let's close the tasks we done." and confirmed healthy Metal inference in Pi.
 
 ## Context
 
@@ -73,9 +73,9 @@ SDK handles modern discovery/tools. Only 2026-07-28 is supported. Two clients ex
 - Only server_status/decide ship here. Stored runs later require explicit project/worktree IDs; bootstrap has no database or task mutations.
 - MCP owns all inference machinery. CLI has no transport wrapper. Prior callers use MCP tools or explicitly documented offline test tooling.
 - Preserve choice/score validation, criteria ordering, complete probabilities, confidence definition, and model/tokenizer revisions. Reject invalid/oversized input before inference; record queue wait separately from load and forward-pass timing. Device selection belongs to server setup, not competing per-client worker reconfiguration.
-- Test two simultaneous clients, busy queue, deadline expiry, queued cancellation, disconnect/retry, missing weights, load failure, and shutdown with work in flight. Status and malformed-request responses must not wait behind model execution. A timeout cannot promise running GPU work stopped.
+- Test concurrent clients, overload, deadlines/cancellation, reconnect, missing/failed model and in-flight shutdown. Keep status/validation responsive; timeouts do not interrupt GPU kernels.
 - Pin the SDK and advertise only the exercised modern revision; legacy support was explicitly excluded. Source: [rmcp transport/features](https://docs.rs/rmcp/3.8.0/rmcp/) and protocol links in `specs/binaries.md`.
-- Ordinary tests stay model-free; explicit HTTP parity and independent clients verify real shared inference. Pi manual smoke is required, as specified above.
+- Tests stay model-free and Rust-only. Historical parity evidence is recorded below; no parity tooling is retained. Pi manual smoke remains required.
 
 ## Summary
 
@@ -83,14 +83,14 @@ Bootstrap the separate MCP binary with protocol/status support and shared, bound
 
 ## Review
 
-Agent review: deterministic CLI modules moved byte-for-byte; CLI inference is removed and dependency isolation confirmed. 242 model-free tests, strict clippy, formatting, typos and gitleaks pass. Both packages install separately offline. CPU/Metal HTTP parity and shared inference passed. Pi manual smoke and operator acceptance remain open.
+Review: 242 Rust tests and clippy pass after cleanup. Recipes use specdev-mcp decide; CLI isolation holds. Pi discovery, status and Metal inference are user-verified; closure requested and manual evidence recorded above.
 
 ## Findings
 
 - macOS arm64, rustc 1.99.0; release profile opt-level s, thin LTO, one codegen unit, stripped symbols. CLI 2,521,184 bytes; MCP CPU about 9.72 MB, Metal about 10.60 MB. Cached snapshot c559c2f7ea95069f92af8b999f512345bbb87d22: 1,177,432 KiB. No database.
 - Final-runtime Metal preload: 463.6 ms; three pairs of concurrent client calls took 164.2/121.8/121.8 ms wall, with warm forward passes about 59.5 ms. Status confirmed one successful model load. Sampled process RSS 1,345,696 KiB, including model; this is not a peak or memory cap. CLI check sample: 0.53 s wall, 9,453,568 bytes maximum RSS; not a controlled cold/warm benchmark.
-- Endpoint parity: 10 cases, 15 questions, zero top-choice mismatches. Worst probability difference Metal 0.0025, CPU 0.0012, both below 0.05. Goldens are explicit HTTP tooling, excluded from ordinary tests.
-- Added MCP-only rmcp for protocol handling, axum for HTTP/auth routing, tokio for asynchronous transport, bounded channels, deadlines and signals. No added dependency reaches CLI. Existing ML dependencies moved to MCP; no new model or database dependency.
+- Established parity: 15 questions, zero top-choice mismatches; worst difference Metal 0.0025, CPU 0.0012. Validation scaffolding removed at operator request.
+- Added MCP-only rmcp for protocol handling, axum for HTTP routing, tokio for asynchronous transport, bounded channels, deadlines and signals. No added dependency reaches CLI. Existing ML dependencies moved to MCP; no new model or database dependency.
 - Model-free tests cover validation, busy queue, deadline/cancellation, responsive status, executable HTTP auth/discovery, concurrent clients, reconnect, isolated missing cache and graceful SIGTERM. The missing-cache test caught and fixed Cache::default ignoring HF_HOME; loading now uses Cache::from_env.
 
 ## Log
@@ -173,3 +173,13 @@ Agent review: deterministic CLI modules moved byte-for-byte; CLI inference is re
 - 2026-11-04 advance in-progress/implement → in-progress/verify
 - 2026-11-04 advance in-progress/verify → in-progress/review
 - 2026-11-04 advance in-progress/review → approval
+- 2026-11-05 advance approval → in-progress/fix (revision)
+- 2026-11-05 advance in-progress/fix → in-progress/verify
+- 2026-11-05 advance in-progress/verify → in-progress/review
+- 2026-11-05 advance in-progress/review → approval
+- 2026-11-05 advance approval → in-progress/fix (revision)
+- 2026-11-05 advance in-progress/fix → in-progress/verify
+- 2026-11-05 advance in-progress/verify → in-progress/review
+- 2026-11-05 advance in-progress/review → approval
+- 2026-11-05 approved: ok let's close the tasks we done.
+- 2026-11-05 advance approval → done

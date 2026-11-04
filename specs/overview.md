@@ -29,7 +29,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - `crates/cli/src/list.rs` — `list` and `list --stats`.
 - `crates/cli/src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
 - `skills/SKILL.md` — the shipped skill; `references/examples.md` — bundled examples.
-- `crates/mcp/src/decide.rs` — TinyJev/Candle inference in the independently versioned MCP binary; HTTP service and bounded shared worker in `crates/mcp/src/server.rs`. CPU always available; Metal is a package feature. Golden fixtures and parity example live under `crates/mcp/`.
+- `crates/mcp/src/decide.rs` — TinyJev/Candle inference in the independently versioned MCP binary; HTTP service and bounded shared worker in `crates/mcp/src/server.rs`. CPU always available; Metal is a package feature.
 - `crates/cli/tests/cli.rs` — end-to-end binary tests.
 
 ## Build & test
@@ -77,7 +77,8 @@ Keep the tree small; justify any addition in the change that adds it.
 - The git environment passes through unchanged so `--staged` inside a hook reads the hook's `GIT_INDEX_FILE`. E2e tests run every spawned command through `isolated()` (hook variables stripped, `GIT_CEILING_DIRECTORIES` set) and point `HOME` at a tempdir for skill tests.
 - Test fixtures needing trailing spaces (Markdown hard breaks) use `concat!` with escapes — editors strip them from multi-line literals.
 - comrak counts `1. [x]` as a task item (GFM); `md` counts only bullet-list task items.
-- MCP golden parity is explicit and model-loading: run the release service, then `cargo run -p specdev-mcp --release --example parity` against its endpoint with a token. Ordinary workspace tests remain model-free. Inference rebuilds Qwen3 model state per call from shared weights because its cache reset is private. Metal requires both candle-core/metal and candle-nn/metal.
+- Workspace tests remain model-free. Inference rebuilds Qwen3 model state per call from shared weights because its cache reset is private. Metal requires both candle-core/metal and candle-nn/metal. Numerical parity was established; golden fixtures, parity runners and Python reference tooling were removed at the operator's request.
+- MCP status model=absent initially means unloaded, not necessarily missing cache; first decide loads weights. Pi/Metal verified this; details in `binaries.md`.
 - Log diagnostics have no line numbers (`LogEntry` doesn't keep its source line).
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
 - `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.

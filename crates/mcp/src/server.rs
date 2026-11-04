@@ -211,7 +211,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
             println!(
-                "specdev-mcp [serve|prepare|--parity-stdin|--version]\n\nserve (default): authenticated local MCP HTTP service\nprepare: explicitly download model assets\n--parity-stdin: offline inference test runner\n\nEnvironment: SPECDEV_MCP_TOKEN, SPECDEV_MCP_PORT, SPECDEV_MCP_DEVICE, SPECDEV_MCP_PRELOAD, SPECDEV_MCP_QUEUE_CAPACITY, SPECDEV_MCP_TIMEOUT_SECONDS, HF_HOME"
+                "specdev-mcp [serve|prepare|decide|--version]\n\nserve (default): local loopback MCP HTTP service\nprepare: explicitly download model assets\ndecide: one-shot cached inference on stdin\n\nEnvironment: SPECDEV_MCP_PORT, SPECDEV_MCP_DEVICE, SPECDEV_MCP_PRELOAD, SPECDEV_MCP_QUEUE_CAPACITY, SPECDEV_MCP_TIMEOUT_SECONDS, HF_HOME"
             );
             return Ok(());
         }
@@ -219,11 +219,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("specdev-mcp {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        None | Some("serve" | "prepare" | "--parity-stdin") => {}
+        None | Some("serve" | "prepare" | "decide") => {}
         Some(_) => return Err("unknown command; use --help".into()),
     }
-    if std::env::args().nth(1).as_deref() == Some("--parity-stdin") {
-        let format = match std::env::var("SPECDEV_PARITY_FORMAT").as_deref() {
+    if std::env::args().nth(1).as_deref() == Some("decide") {
+        let format = match std::env::var("SPECDEV_DECIDE_FORMAT").as_deref() {
             Ok("text") => crate::output::Format::Text,
             Ok("toon") => crate::output::Format::Toon,
             _ => crate::output::Format::Json,
@@ -248,11 +248,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             repo.get(name)?;
         }
         return Ok(());
-    }
-    let token = std::env::var("SPECDEV_MCP_TOKEN")
-        .map_err(|_| "SPECDEV_MCP_TOKEN is required")?;
-    if token.is_empty() {
-        return Err("SPECDEV_MCP_TOKEN must not be empty".into());
     }
     let device = match std::env::var("SPECDEV_MCP_DEVICE").as_deref() {
         Ok("metal") => DecideDevice::Metal,
@@ -341,27 +336,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .with_json_response(true)
                 .with_max_request_body_bytes(65_536),
         );
-    let expected = format!("Bearer {token}");
-    let router = axum::Router::new().nest_service("/mcp", service).layer(
-        axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let expected = expected.clone();
-                async move {
-                    if request
-                        .headers()
-                        .get("authorization")
-                        .and_then(|h| h.to_str().ok())
-                        != Some(expected.as_str())
-                    {
-                        return axum::response::IntoResponse::into_response(
-                            axum::http::StatusCode::UNAUTHORIZED,
-                        );
-                    }
-                    next.run(request).await
-                }
-            },
-        ),
-    );
+    let router = axum::Router::new().nest_service("/mcp", service);
     let port = std::env::var("SPECDEV_MCP_PORT")
         .unwrap_or_else(|_| "3847".into())
         .parse::<u16>()?;

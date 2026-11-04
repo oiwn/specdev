@@ -11,6 +11,16 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-05 — mcp server bootstrap
+
+- Bootstrap the separate MCP binary with protocol/status support and shared, bounded local TinyJev inference.
+- Task `0024-mcp-server-bootstrap`; source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
+
+## 2026-11-05 — slim cli binary
+
+- Extract the independently versioned lightweight CLI into crates/cli, retaining offline behavior and excluding inference/service dependencies; delivered in the combined 0024 batch.
+- Task `0023-slim-cli-binary`; source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
+
 ## 2026-11-04 — mcp memory research
 
 - Research CLI/MCP separation, storage, and memory; measure feasibility and specify follow-ups.

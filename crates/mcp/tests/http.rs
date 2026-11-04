@@ -16,7 +16,6 @@ impl Service {
         let port = reservation.local_addr().unwrap().port();
         drop(reservation);
         let child = Command::new(env!("CARGO_BIN_EXE_specdev-mcp"))
-            .env("SPECDEV_MCP_TOKEN", "test-token")
             .env("SPECDEV_MCP_PORT", port.to_string())
             .env("SPECDEV_MCP_DEVICE", "cpu")
             .env(
@@ -46,7 +45,7 @@ impl Service {
         service
     }
 
-    fn call(&self, method: &str, arguments: Value, token: &str) -> (u16, Value) {
+    fn call(&self, method: &str, arguments: Value) -> (u16, Value) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -64,7 +63,7 @@ impl Service {
         let body =
             json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params})
                 .to_string();
-        write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\n{name}Content-Length: {}\r\n\r\n{body}", self.port, body.len()).unwrap();
+        write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\n{name}Content-Length: {}\r\n\r\n{body}", self.port, body.len()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -81,10 +80,9 @@ impl Drop for Service {
 }
 
 #[test]
-fn authenticated_discovery_and_two_clients_without_weights() {
+fn local_discovery_and_two_clients_without_weights() {
     let service = Service::start();
-    assert_eq!(service.call("tools/list", json!({}), "wrong").0, 401);
-    let (status, tools) = service.call("tools/list", json!({}), "test-token");
+    let (status, tools) = service.call("tools/list", json!({}));
     assert_eq!(status, 200);
     let tools = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
@@ -96,7 +94,6 @@ fn authenticated_discovery_and_two_clients_without_weights() {
                 let (status, response) = service.call(
                     "tools/call",
                     json!({"name":"server_status", "arguments":{}}),
-                    "test-token",
                 );
                 assert_eq!(status, 200);
                 assert_eq!(response["result"]["isError"], false);
@@ -111,11 +108,10 @@ fn authenticated_discovery_and_two_clients_without_weights() {
     let (_, invalid) = service.call(
         "tools/call",
         json!({"name":"decide", "arguments":{"state":"context", "questions":{}}}),
-        "test-token",
     );
     assert_eq!(invalid["result"]["isError"], true);
     // A new connection after the failed tool call remains usable.
-    let (_, missing) = service.call("tools/call", json!({"name":"decide","arguments":{"state":"context","questions":{"q":{"type":"boolean","instructions":"ready?"}}}}), "test-token");
+    let (_, missing) = service.call("tools/call", json!({"name":"decide","arguments":{"state":"context","questions":{"q":{"type":"boolean","instructions":"ready?"}}}}));
     assert_eq!(missing["result"]["isError"], true);
     assert!(
         missing["result"]["content"][0]["text"]
@@ -123,7 +119,7 @@ fn authenticated_discovery_and_two_clients_without_weights() {
             .unwrap()
             .contains("model absent")
     );
-    assert_eq!(service.call("tools/list", json!({}), "test-token").0, 200);
+    assert_eq!(service.call("tools/list", json!({})).0, 200);
     assert!(
         Command::new("kill")
             .args(["-TERM", &service.child.id().to_string()])

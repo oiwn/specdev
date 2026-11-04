@@ -153,13 +153,13 @@ specs/tasks/_index.md: error[index-stale]: out of date; run `specdev task index`
 
 Install the CLI with `cargo install --path crates/cli`. It works without a service or model. Default workspace builds select only this package.
 
-Install inference with `cargo install --path crates/mcp --features decide-metal`. Run `specdev-mcp prepare` explicitly to download model assets. Set `SPECDEV_MCP_TOKEN` to a local secret and run `specdev-mcp`; set `SPECDEV_MCP_DEVICE=metal` to use the GPU (CPU is the default). The service listens on loopback port 3847; override with `SPECDEV_MCP_PORT`. Stop with Ctrl-C. Tool calls never download models.
+Install inference with `cargo install --path crates/mcp --features decide-metal --locked`. Run `specdev-mcp prepare` explicitly to download model assets. The service binds only to 127.0.0.1 and requires no token. Start it with `specdev-mcp serve` (CPU) or `env SPECDEV_MCP_DEVICE=metal specdev-mcp serve` (GPU). Both commands work in fish. Override the default port 3847 with `SPECDEV_MCP_PORT`; stop with Ctrl-C. Tool calls never download models.
 
-The root `.mcp.json` connects Pi to `/mcp` and selects protocol 2026-07-28 explicitly. Export the same token before starting Pi. Tools are `server_status` and `decide`. Legacy protocol clients are unsupported.
+The root `.mcp.json` connects Pi to `/mcp` and selects protocol 2026-07-28 explicitly. Run `pi` from the repository; no credentials or shared environment are needed. Tools are `server_status` and `decide`. Legacy protocol clients are unsupported.
 
 Optional server settings: `SPECDEV_MCP_PRELOAD=1` loads cached weights at startup, `SPECDEV_MCP_QUEUE_CAPACITY` bounds waiting requests (default 8), and `SPECDEV_MCP_TIMEOUT_SECONDS` sets the request deadline (default 30). Status remains responsive during loading/inference and reports device, load count, active/waiting work, and separate load/queue/inference timings. Expired or cancelled queued requests are skipped; running device operations finish before shutdown and are not forcibly interrupted.
 
-For explicit golden parity, start the release MCP service, then run `cargo run -p specdev-mcp --release --example parity` with the same token and optional `SPECDEV_MCP_URL`. This uses curl to compare every probability through HTTP without reloading weights per case. Normal tests are model-free.
+Normal tests are model-free. Numerical parity was established during development; no golden vectors or Python tooling are required.
 
 ```
 $ specdev status

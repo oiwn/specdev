@@ -19,4 +19,4 @@ Release commits ac0b179 and 5efb3a2 are in; the user runs the release PR/merge h
 
 ## Next
 
-Active task: specs/tasks/0024-mcp-server-bootstrap.md is awaiting approval after implementation, verification and agent review. Next: user checks Pi using .mcp.json and accepts compatibility/resource results. 0023 stays a reference draft; 0025 owns release/distribution automation. Application evaluation remains 0026/0027; project registration/storage remains 0028.
+No task is in progress. Next candidate is draft 0025 for release/distribution automation; application evaluation remains 0026/0027 and project registration/storage remains 0028. Review the draft before starting implementation.

@@ -1,41 +1,41 @@
 ---
 id: 0023-slim-cli-binary
-status: draft
-scope: [Cargo.toml, Cargo.lock, src/**, tests/**, crates, README.md]
+status: done
+scope: [Cargo.toml, Cargo.lock, src/**, tests/**, README.md, crates/cli, skills]
 created: 2026-11-04
 source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
 grade: huge
 ---
 # Task: slim cli binary
 
-Implementation is absorbed into 0024-mcp-server-bootstrap as one coordinated batch. This file remains a reference draft, not a separate implementation prerequisite. User approved the combined plan with “Implement the plan.”
+Implementation was delivered under 0024-mcp-server-bootstrap as one coordinated batch. User now requests closure of completed tasks: “ok let's close the tasks we done.” This record is reconciled to the delivered CLI portion; no new implementation is required.
 
 ## Plan
 
-- [ ] Finalize the workspace/package boundary in `specs/binaries.md`; extract shared deterministic operations and migrate the CLI with its behavior/tests intact. Refine the provisional `crates` scope to selected paths before coding.
-- [ ] Make the CLI package independently buildable/installable; its normal dependency tree must exclude MCP dependencies, and default workspace builds compile only CLI/core. The shared lockfile may still resolve other workspace members. Preserve working-directory handling, task gates, machine-readable reports, and skill installation.
+- [x] Move CLI into crates/cli in a two-member workspace; preserve deterministic operations and existing behavior/tests. Shared-core extraction was dropped when user clarified two crates.
+- [x] Make CLI independently buildable/installable/versioned; exclude MCP dependencies from its normal/all-feature trees. Default builds select only CLI; preserve task gates, reports, working-directory behavior and skill installation.
 ^^^ it's also need to be versioning independently. If possible
-&&& Yes. Each package declares its own version; CLI keeps 0.4.1 during extraction and MCP/core start at 0.1.0. Core stays unpublished initially.
-- [ ] Remove `specdev decide`, inference features, Candle, tokenizers/model downloads, MCP, embedded DB, and service-runtime dependencies from CLI. Relocate inference, decision types, device/cache setup, and parity tooling into MCP; document the breaking change. Keep current stats behavior until 0027 recommends its placement.
-- [ ] Apply the measured size-oriented release profile, inspect normal dependencies, record artifact bytes and basic command timings on macOS first, then Linux; target the roughly 2.5 MB reference without claiming identical sizes across platforms.
+&&& Each package declares its own version: CLI 0.4.1 and MCP 0.1.0. Final layout has no core crate.
+- [x] Move all inference machinery to MCP; remove CLI decide/features and document the breaking change. Keep offline stats. Numerical validation completed; golden/Python scaffolding subsequently removed at user request.
+- [x] Apply the measured size-oriented release profile, inspect dependencies and record executable bytes/basic timings on macOS only. Measurements are in 0024.
 ^^^ no need linux, it's my personal tool and i use osx
 &&& Agreed. This batch verifies and measures macOS only; Linux verification is removed from the combined implementation plan.
-- [ ] Run package-specific regression checks and update CLI installation/migration instructions; identify shared-core publishing/version requirements for independent CLI/MCP releases.
+- [x] Verify regressions, isolated installation, dependency boundaries and CLI migration instructions; retain independent package versions without a shared-core publication dependency.
 ^^^ would be nice to have e2e tests suite for some kind of test project, but will need to think about it first, this deserve separate section
 &&& Agreed. Preserve the existing CLI suite and add a small disposable sample-project workflow under the separate E2E section in 0024.
 
 ## Acceptance
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo build -p specdev --release --no-default-features`
-- [ ] `cargo test -p specdev-core -p specdev --all-features`
-- [ ] `cargo clippy -p specdev-core -p specdev --all-targets --all-features -- -D warnings`
-- [ ] `cargo tree -p specdev -e normal`
-- [ ] `specdev check`
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo build -p specdev --release --no-default-features`
+- [x] `cargo test --workspace --all-features`
+- [x] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- [x] `cargo tree -p specdev -e normal --all-features`
+- [x] `specdev check`
 
 ## Manual checks
 
-- [ ] CLI works without an MCP installation; operator accepts the measured size and compatibility changes.
+- [x] CLI works without an MCP installation; operator accepts the measured size and compatibility changes. — agent: isolated CLI installation, service-independence tests and dependency inspection passed; user acceptance: "ok let's close the tasks we done."
 
 ## Context
 
@@ -52,7 +52,11 @@ This is the requested CLI-wide migration, hence huge grade and provisional broad
 
 ## Summary
 
-Split the lightweight specdev CLI and deterministic core from the heavy MCP runtime, with reproducible size and dependency measurements.
+Extract the independently versioned lightweight CLI into crates/cli, retaining offline behavior and excluding inference/service dependencies; delivered in the combined 0024 batch.
+
+## Review
+
+Delivered under 0024; deterministic modules moved byte-for-byte, CLI regression/independence tests pass, CLI installed into an isolated temporary root, and dependency isolation was inspected. Acceptance commands were executed during combined-batch verification. User requested closure; manual evidence is recorded above.
 
 ## Log
 
@@ -65,3 +69,16 @@ Split the lightweight specdev CLI and deterministic core from the heavy MCP runt
 - 2026-11-04 scope add README.md — Draft scope for the requested independently developed CLI/MCP task set; refine crate paths before implementation
 - 2026-11-04 set source User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
 - 2026-11-04 set grade huge
+- 2026-11-05 scope add crates/cli — Final delivered CLI package and its embedded skill assets
+- 2026-11-05 scope add skills — Final delivered CLI package and its embedded skill assets
+- 2026-11-05 scope rm crates — Final two-crate layout; CLI-specific record covers crates/cli
+- 2026-11-05 draft approved: ok let's close the tasks we done.
+- 2026-11-05 advance draft → ready
+- 2026-11-05 scope approved: Cargo.toml, Cargo.lock, src/**, tests/**, README.md, crates/cli, skills
+- 2026-11-05 advance ready → in-progress/implement
+- 2026-11-05 baseline: crates/mcp/examples/parity/main.rs@deleted, crates/mcp/src/decide.rs@41776d61ebe6, crates/mcp/src/server.rs@c917467fbabc, crates/mcp/tests/fixtures/decide/golden.json@deleted, crates/mcp/tests/fixtures/decide/reference/gen_golden.py@deleted, crates/mcp/tests/fixtures/decide/reference/pyproject.toml@deleted, crates/mcp/tests/fixtures/decide/reference/uv.lock@deleted, justfile@cfe7c31e913b
+- 2026-11-05 advance in-progress/implement → in-progress/verify
+- 2026-11-05 advance in-progress/verify → in-progress/review
+- 2026-11-05 advance in-progress/review → approval
+- 2026-11-05 approved: ok let's close the tasks we done.
+- 2026-11-05 advance approval → done

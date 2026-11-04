@@ -13,7 +13,7 @@ depends: [0024-mcp-server-bootstrap]
 - [ ] Define documented per-package build, test, run, install, artifact-rendering, and cleanup recipes for CLI/core and MCP; root defaults should keep lightweight CLI development fast. Expose the commands through the existing task runner without making specdev execute project commands.
 - [ ] Make each binary independently developable and releasable, with explicit shared-core version compatibility/publication order, separate artifacts/checksums, and separate dependency/resource measurements. Avoid lockstep CLI/MCP versions unless a contract actually requires it.
 - [ ] Document MCP start/stop, client configuration, optional weights/device setup, storage location, upgrades, and recovery; CLI-only installation must not download weights or install a service. Validate a clean local setup and two-client reconnect flow.
-- [ ] Reconcile Nix/Homebrew drafts 0011/0012 and release workflows with workspace package paths and opt-in MCP delivery; keep model-loading parity checks explicit and normal CI model-free. Finalize changed packaging scopes before editing them.
+- [ ] Reconcile Nix/Homebrew drafts 0011/0012 and release workflows with workspace package paths and opt-in MCP delivery; keep CI model-free and Rust-only. Numerical parity is already established; do not reintroduce golden fixtures or Python tooling. Finalize changed packaging scopes before editing them.
 
 ## Acceptance
 
@@ -37,8 +37,8 @@ Nix/Homebrew tasks already exist as drafts. Coordinate their package paths rathe
 ## Implementation handoff
 
 - Build from a clean checkout with separate CLI/MCP package commands and artifacts. Record core revision/version in each release; initial delivery uses tagged-source builds and binary archives. Publishing core/crates.io is a separate explicit decision, not an assumed consequence of the workspace move.
-- Migration inventory: `justfile` decide callers, both experimental skills, skill installer assets, parity invocation, hooks, release workflow, Nix/Homebrew package paths, and README. Add missing exact paths to scope before edits. Full MCP ownership is settled: remove CLI inference commands/features from setup instructions and migrate decision callers to MCP; no thin-client recipe.
-- Document foreground start/shutdown first, endpoint/token configuration without embedding credentials in tracked files, explicit model preparation, and clean uninstall. Test CLI with MCP absent and MCP with weights absent; neither install path should silently fetch a model. Storage setup is versioned as unavailable until 0028 lands.
+- Migration inventory: `justfile` decide callers, both experimental skills, skill installer assets, hooks, release workflow, Nix/Homebrew package paths, and README. Add missing exact paths to scope before edits. Full MCP ownership is settled: remove CLI inference commands/features from setup instructions and migrate decision callers to MCP; no thin-client recipe.
+- Document foreground start/shutdown first, endpoint configuration without embedding credentials in tracked files, explicit model preparation, and clean uninstall. Test CLI with MCP absent and MCP with weights absent; neither install path should silently fetch a model. Storage setup is versioned as unavailable until 0028 lands.
 - Record protocol-client SDK/version, transport/protocol, setup steps, concurrency, disconnect/reconnect, service restart, and failure reporting. Initial verification uses two generic clients; optional named-app smoke checks record app/version without making app selection a gate. Support claims cover tested configurations only. Cross-platform CI can cover Linux where no local Linux machine is available.
 
 ## Summary

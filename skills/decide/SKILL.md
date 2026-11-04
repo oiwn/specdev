@@ -3,7 +3,7 @@ name: decide
 description: >
   Consult a local Jev-like decision model for small judgments — triage,
   priority, classification, routing, urgency or staleness checks — via
-  `specdev-mcp --parity-stdin`. Probabilities and confidence are always shown and
+  `specdev-mcp decide`. Probabilities and confidence are always shown and
   decisions stay advisory. Experimental: log every use with its outcome to
   learn where the model genuinely helps.
 ---
@@ -40,7 +40,7 @@ forward pass; it does not think out loud and cannot look anything up.
 3. Call it — a JSON request on stdin, answers on stdout:
 
    ```bash
-   SPECDEV_PARITY_FORMAT=toon specdev-mcp --parity-stdin <<'EOF'
+   SPECDEV_DECIDE_FORMAT=toon specdev-mcp decide <<'EOF'
    {
      "state": "issue #42: crash on startup when config file is missing",
      "questions": {

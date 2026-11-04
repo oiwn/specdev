@@ -300,7 +300,7 @@ fn e(err: impl std::fmt::Display) -> Error {
     Error::Decide(err.to_string())
 }
 
-/// Server-owned offline test runner: a System One-shaped request on stdin
+/// One-shot cached inference: a System One-shaped request on stdin
 /// (`{"state": "...", "questions": {...}}`), answers with probabilities on
 /// stdout. Exit 0 on answered decisions; 1 only on usage/load/parse errors.
 pub fn cli(device: &str, format: Format) -> Result<(), Error> {
@@ -546,9 +546,4 @@ mod tests {
         let toon = render(&report, Format::Toon).unwrap();
         assert!(toon.contains("route"), "got {toon}");
     }
-
-    // Golden parity is NOT a test: it loads the 1.2 GB model and crawls in
-    // debug builds, stalling every hook or CI run that enables features. It
-    // lives in `examples/parity`, driving the real CLI end to end:
-    // `cargo run --release --features decide --example parity`.
 }
