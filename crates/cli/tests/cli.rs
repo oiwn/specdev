@@ -210,10 +210,8 @@ fn task_list_and_show() {
     assert_eq!(code, 0);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 2, "got {out}");
-    assert!(
-        lines[0].starts_with("0001-status-freshness") && lines[0].contains("draft")
-    );
-    assert!(lines[1].starts_with("0002-scan-groups"));
+    assert_eq!(lines[0], "0001  draft  status freshness");
+    assert_eq!(lines[1], "0002  draft  scan groups");
 
     let (out, _, code) = run(tmp.path(), &["task", "show", "1"]);
     assert_eq!(code, 0);
@@ -243,6 +241,7 @@ fn task_output_formats() {
     let (out, _, code) = run(tmp.path(), &["--format", "json", "task", "list"]);
     assert_eq!(code, 0);
     let json: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+    assert_eq!(json["tasks"][0]["id"], "0001-status-freshness");
     assert_eq!(json["tasks"][0]["title"], "status freshness");
 
     let (out, _, code) = run(tmp.path(), &["--format", "toon", "task", "list"]);

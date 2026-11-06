@@ -1,0 +1,84 @@
+# CLI commands and task workflow
+
+Run commands from your project root. Use `specdev --help` or `specdev task <command> --help` for all arguments. Task IDs accept the full ID, a number (`7`), or a slug.
+
+## Setup
+
+```sh
+specdev init
+specdev skill install --local
+specdev skill check
+```
+
+`init` creates missing spec files, `specdev.toml`, and root `CHANGELOG.md` and `AGENTS.md`. Existing files are preserved; the managed specdev section in `AGENTS.md` is added only once. Re-run `init` to restore missing scaffold files.
+
+Omit `--local` to install skills globally. After upgrading the CLI, reinstall the skills; `skill check` reports stale or modified installations. The main skill follows the Agent Skills format and includes examples and a configuration reference.
+
+To install the CLI from a checkout, run `cargo install --path crates/cli`. Default workspace builds select the CLI; it needs neither MCP nor model weights.
+
+## Task workflow
+
+The happy path is `draft -> ready -> implement -> verify -> review -> approval -> done`.
+
+1. Create a draft with `specdev task new <slug>`. Declare scope, write the plan and acceptance checks, and review it with the human.
+2. Record the human's approval with `specdev task approve <id> --note "<their words>"`, then advance to ready. Open human remarks prevent this transition.
+3. Advance again to implement. One task may be in progress at a time; tasks awaiting final approval do not prevent another from starting.
+4. Implement within scope and tick completed Plan items. Add newly needed paths with `task scope` before editing them.
+5. Run the Acceptance commands and tick only checks that passed. The agent runs commands; specdev checks the recorded results.
+6. Review the diff and write `## Review`. Show the result to the human for acceptance.
+7. Resolve any required Manual checks with evidence, then close the accepted task with `specdev task done <id> --approval "<their words>"`.
+
+State commands own frontmatter and `## Log`; task prose is preserved. They refuse changes that would introduce task validation errors. Files already changed when implementation begins form a scope baseline; editing them again makes them subject to scope checks.
+
+```sh
+specdev task new improve-search
+specdev task scope improve-search add src/search.rs --reason "Implement search changes"
+
+# After writing and reviewing the draft
+specdev task approve improve-search --note "Approved"
+specdev task advance improve-search
+specdev task advance improve-search
+
+# After implementing, verifying, and writing the review
+specdev task advance improve-search --to approval
+
+# After the human accepts the result and manual checks are resolved
+specdev task done improve-search --approval "Looks good"
+```
+
+`advance --to approval` walks through verify and review in one call, checking every gate. If a gate fails, it writes nothing. It does not walk out of draft.
+
+Failures return to `fix`, then verify. Only failed verification counts toward `max_attempts`; review revisions do not. A real obstacle can block a task. Waiting for acceptance, a merge, or deployment is not an obstacle. Closing archives the task and writes a CHANGELOG entry from `## Summary`; it does not commit or merge anything.
+
+## Task commands
+
+- `task list` shows open tasks in queue order; `task show <id>` shows scope, progress, history, and the next step.
+- `task advance <id> [--to <target>]` moves to the next stage or an explicitly selected legal target.
+- `task scope <id> add <path>... --reason "..."` adds paths; `task scope <id> rm <path> [--reason "..."]` removes one.
+- `task set <id> <field> <value>` sets `source`, `grade`, `depends`, or configured extra fields. Dependencies are comma-separated IDs; an empty value clears a field.
+- `task block <id> --reason "..."` records an obstacle; the human decides where work resumes.
+- `task done <ids...> --approval "..." --dry-run` previews batch closure. Every task must pass before any closes.
+- `task index` regenerates `specs/tasks/_index.md`.
+
+## Check and format
+
+`specdev check` validates task contracts, state/log consistency, dependencies, scope, the task index, formatting, size limits, and spec health. Errors exit 1; warnings do not. It also reports stale local skills. `--verbose` expands size warnings for unchanged files.
+
+`specdev check --staged` is intended for pre-commit hooks. Scope findings are warnings there. In the working tree, scope findings are warnings by default; `[task] explicit_only = false` makes them errors and requires explicit task tracking for changes.
+
+`specdev fmt [<file>...]` formats specs and open task files: soft-wrapped paragraphs, consistent bullets, and spacing around headings. Code, links, tables, and remark lines remain intact. Explicit paths must be within the supported spec set. Add `--check` to report formatting differences without writing.
+
+## Inspect
+
+- `specdev status` reports spec health, remarks, and context plan progress.
+- `specdev scan` finds human remarks and adjacent agent answers in specs and open task files.
+- `specdev list [--stats]` lists spec files; `--stats` adds Markdown metrics.
+- `specdev stats <paths...>` reports per-function Rust complexity, nesting, and length. Hotspots are inspection candidates, not automatic refactoring decisions. Parse/read errors can fail the command; hotspot thresholds do not.
+
+The global `--format json|toon` flag provides structured output for `check`, `task`, `fmt`, `scan`, `status`, `list`, and `stats`. `init` and `skill` support text output only.
+
+## Working with an agent
+
+Start from `specs/overview.md` and `specs/ctx.md`. Use context for the current focus, shared constraints, task links, and the next action; keep detailed task plans in their task files. Ideas are possibilities; roadmap entries are work you've decided to pursue.
+
+Human remarks in specs use the marker described in the [agent skill](../skills/SKILL.md#marker-protocol); agent answers stay beside them until the human requests compression. The skill supplies the full editing and acceptance rules.

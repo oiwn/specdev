@@ -212,19 +212,26 @@ impl Report for ListReport {
         if self.tasks.is_empty() {
             return "No tasks.".to_string();
         }
-        self.tasks
+        let rows: Vec<_> = self
+            .tasks
             .iter()
             .map(|t| {
                 let position = Position {
                     status: t.status,
                     stage: t.stage,
                 };
-                format!(
-                    "{:<28} {:<22} {}",
-                    t.id.to_string(),
-                    position.to_string(),
-                    t.title
-                )
+                (format!("{:04}", t.id.seq), position.to_string(), &t.title)
+            })
+            .collect();
+        let id_width = rows.iter().map(|(id, _, _)| id.len()).max().unwrap_or(4);
+        let status_width = rows
+            .iter()
+            .map(|(_, status, _)| status.len())
+            .max()
+            .unwrap_or(0);
+        rows.iter()
+            .map(|(id, status, title)| {
+                format!("{id:<id_width$}  {status:<status_width$}  {title}")
             })
             .collect::<Vec<_>>()
             .join("\n")
