@@ -11,6 +11,7 @@ source: session 2026-10-27: install via homebrew
 
 - [ ] Extend `.github/workflows/publish.yml`: a build job before the release — matrix over `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `cargo build --release --locked --target`, tar the binary, generate a `sha256` manifest; the GitHub release attaches everything (idempotent like the rest of the workflow)
 - [ ] Draft `packaging/homebrew/specdev.rb`: formula installing from the release tarballs with per-arch sha256 (macOS assets; linux for Linuxbrew)
+- [ ] Optional `specdev-mcp` formula with a `service do` block (`run [opt_bin/"specdev-mcp", "serve"]`, `keep_alive true`, `log_path var/"log/specdev-mcp.log"`), so `brew services start specdev-mcp` runs it under launchd/systemd; installing the CLI formula never pulls MCP (operator 2026-11-09)
 - [ ] README: `brew install oiwn/tap/specdev` in Install
 - [ ] Keep the first tap bump manual (one-line version+sha edit per release); automation is a later nicety
 
@@ -29,7 +30,7 @@ source: session 2026-10-27: install via homebrew
 
 ## Context
 
-2026-11-04 follow-up: the agreed CLI/MCP split is in `specs/binaries.md`, with dual-binary packaging/setup in 0025. Reconcile workspace build/install paths and per-binary release artifacts before implementing this draft; keep CLI installation lightweight and MCP/model setup opt-in.
+2026-11-04 follow-up: the agreed CLI/MCP split is in `specs/binaries.md`, with publishing in 0034 and the MCP background service in 0036 (0025 retired). Reconcile workspace build/install paths and per-binary release artifacts before implementing this draft; keep CLI installation lightweight and MCP/model setup opt-in.
 
 Source: user request 2026-10-27 ("install via homebrew or nix"); consumes the "Release binaries" idea from `specs/ideas.md`. The tap must be a separate repo — the user creates it; this repo ships the build pipeline and the formula source. Tarballs make install possible without a Rust toolchain, which is the point of both channels.
 

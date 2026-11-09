@@ -251,7 +251,7 @@ fn render_state(f: &FileReport, current: &str) -> String {
     }
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| Path::new(".").to_path_buf())

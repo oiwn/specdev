@@ -16,6 +16,7 @@ mod skill;
 mod stats;
 mod status;
 mod task;
+mod trust;
 mod vcs;
 
 use output::Format;
@@ -53,8 +54,13 @@ struct Cli {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Commands {
-    /// Scaffold specs/ directory with core spec files
-    Init,
+    /// Scaffold specs/ directory with core spec files, then offer to trust
+    /// this git root for specdev-mcp (~/.specdev/trusted.toml)
+    Init {
+        /// Trust this directory for specdev-mcp without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// Scan specs/ for unresolved ^^^ markers
     Scan,
     /// Show spec directory health and status
@@ -204,8 +210,8 @@ fn main() {
     let cli = Cli::parse();
     let format = cli.format;
     let result = match cli.command {
-        Commands::Init => {
-            output::require_text("init", format).and_then(|()| init::run())
+        Commands::Init { yes } => {
+            output::require_text("init", format).and_then(|()| init::run(yes))
         }
         Commands::Scan => scan::run(Path::new(""), format),
         Commands::Status => status::run(Path::new(""), format),
@@ -286,7 +292,14 @@ mod tests {
 
     #[test]
     fn parses_init() {
-        assert!(matches!(cli(&["init"]).unwrap(), Commands::Init));
+        assert!(matches!(
+            cli(&["init"]).unwrap(),
+            Commands::Init { yes: false }
+        ));
+        assert!(matches!(
+            cli(&["init", "-y"]).unwrap(),
+            Commands::Init { yes: true }
+        ));
     }
 
     #[test]

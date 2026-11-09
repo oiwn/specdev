@@ -11,6 +11,16 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-10 — mcp project identity
+
+- Resolve the project for every MCP call from a client-config `X-Specdev-Root` header, serving only roots trusted through `specdev init`.
+- Task `0035-mcp-project-identity`; source: User 2026-11-09: fully automatic project identity for MCP tool calls; no path argument per call; trusted folders like Codex
+
+## 2026-11-09 — github pages website
+
+- Add a polished Zola landing page and documentation site with reproducible builds and GitHub Pages deployment automation.
+- Task `0031-github-pages-website`; source: User 2026-11-06: record the agreed Zola + Tailwind landing page and documentation plan as a draft for later
+
 ## 2026-11-05 — mcp server bootstrap
 
 - Bootstrap the separate MCP binary with protocol/status support and shared, bounded local TinyJev inference.

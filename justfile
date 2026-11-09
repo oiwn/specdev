@@ -9,6 +9,16 @@
 
 set positional-arguments := true
 
+# Static website: Zola only (built-in Sass); no Node/npm.
+site-build:
+    sh website/scripts/build.sh build
+
+site-dev:
+    sh website/scripts/build.sh dev
+
+site-check:
+    sh website/scripts/build.sh check
+
 export SPECDEV_MCP_DEVICE := env_var_or_default("SPECDEV_MCP_DEVICE", "cpu")
 export SPECDEV_DECIDE_FORMAT := "text"
 

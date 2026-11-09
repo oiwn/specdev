@@ -106,6 +106,56 @@ fn init_is_idempotent_no_overwrite() {
 }
 
 #[test]
+fn init_trusts_git_root_only_when_asked() {
+    let project = TempDir::new().unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    let home = TempDir::new().unwrap();
+    let specdev_home = home.path().join(".specdev");
+    let env = [("SPECDEV_HOME", specdev_home.as_path())];
+    let file = specdev_home.join("trusted.toml");
+
+    // No terminal and no -y: hint only, nothing written, never hangs.
+    let (out, _, code) = run_env(project.path(), &["init"], &env);
+    assert_eq!(code, 0);
+    assert!(out.contains("is not trusted"), "{out}");
+    assert!(!specdev_home.exists());
+
+    let (out, _, code) = run_env(project.path(), &["init", "-y"], &env);
+    assert_eq!(code, 0);
+    assert!(out.contains("Trusted"), "{out}");
+    let root = fs::canonicalize(project.path()).unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains(&format!("path = \"{}\"", root.display())),
+        "{text}"
+    );
+
+    // Already trusted: no prompt, no second entry.
+    let (_, _, code) = run_env(project.path(), &["init", "-y"], &env);
+    assert_eq!(code, 0);
+    assert_eq!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .matches("[[root]]")
+            .count(),
+        1
+    );
+
+    // Not a git root: skipped even with -y.
+    let plain = TempDir::new().unwrap();
+    let (out, _, code) = run_env(plain.path(), &["init", "-y"], &env);
+    assert_eq!(code, 0);
+    assert!(out.contains("not a git project root"), "{out}");
+    assert_eq!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .matches("[[root]]")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn scan_runs_in_initialized_dir() {
     let tmp = init_tmp();
     let (out, _err, code) = run(tmp.path(), &["scan"]);

@@ -1,0 +1,9 @@
+base_url = "https://oiwn.github.io/specdev/"
+title = "specdev"
+description = "Keep your agents in the loop. Keep your specs in the repo."
+compile_sass = true
+minify_html = true
+build_search_index = false
+
+[extra]
+repository = "https://github.com/oiwn/specdev"

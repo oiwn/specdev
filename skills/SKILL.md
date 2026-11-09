@@ -21,7 +21,7 @@ Hold these at all times. They exist because agents silently drift on exactly the
 - **Task identity is immutable by default.** The `ctx.md` title and a task file's `# Task:` title name the work. Don't rename, narrow, or replace it without explicit user intent.
 - **Never bulk-replace an active `ctx.md` or task file.** Make the smallest surgical edit that achieves the change.
 - **Done needs acceptance.** A task closes after it is verified, reviewed, and accepted by the user, not just because the steps are done or tests pass.
-- **Never manufacture evidence.** Tick only what you ran or what the user said they checked. "Looks good" accepts the result; it doesn't prove each listed check was performed.
+- **Never manufacture evidence.** Tick only what you ran or what the user said they checked. Confirming the acceptance string accepts the result; it doesn't prove each listed check was performed.
 - **Preserve decision-relevant state.** "Concise" means concise and decision-relevant, not minimal.
 - **Structured state goes through commands.** Never hand-edit task frontmatter, the `## Log` section, or `specs/tasks/_index.md`. `specdev check` detects hand edits from the task's own log and fails.
 
@@ -117,7 +117,7 @@ grade: huge
 
 - **Commands own:** `status`, `stage`, `scope`, `attempts`, `blocked_reason`, `source`, `grade`, `depends`, the `## Log`, the file's location, and `_index.md`.
 - **You own:** the title (set once at creation), the prose sections, ticking Plan and Acceptance boxes, ticking Manual checks with evidence (see "Approval and closing"), and closing the task once the user accepts it.
-- **The user owns:** approval of drafts (`task approve`, in their words) and acceptance of results, waivers, and git: branches, commits, the PR, the merge, the deploy. specdev never writes to git and never runs project commands.
+- **The user owns:** approval of drafts and acceptance of results (by confirming the formal string you propose), waivers, and git: branches, commits, the PR, the merge, the deploy. specdev never writes to git and never runs project commands.
 
 **Writing a task file — keep it short:**
 
@@ -130,7 +130,7 @@ grade: huge
 
 **Stages, in order** (happy path: draft → ready → implement → verify → review → approval → done):
 
-1. **draft** — `specdev task new <slug>`; `specdev task set <id> source "<issue or request>"`; add files with `specdev task scope <id> add <path> --reason "..."`; write Plan and Acceptance (`task new` pre-fills project defaults); declare a size grade with `specdev task set <id> grade <name>` only when the task isn't default-sized. The human reviews with `^^^`; you answer with `&&&`. When the human approves, record their words with `specdev task approve <id> --note "<their words>"` (their decision — quote, don't paraphrase), compress the dialogue into the plan, then `specdev task advance <id>` → ready. It refuses while `^^^` remarks are open or without the recorded approval, and it records the approved scope.
+1. **draft** — `specdev task new <slug>`; `specdev task set <id> source "<issue or request>"`; add files with `specdev task scope <id> add <path> --reason "..."`; write Plan and Acceptance (`task new` pre-fills project defaults); declare a size grade with `specdev task set <id> grade <name>` only when the task isn't default-sized. The human reviews with `^^^`; you answer with `&&&`. End the draft review with the proposed approval string (see "Formal approval strings"); once the user confirms it, record it with `specdev task approve <id> --note "<confirmed string>"`, compress the dialogue into the plan, then `specdev task advance <id>` → ready. It refuses while `^^^` remarks are open or without the recorded approval, and it records the approved scope.
 2. **ready** — queued. `specdev task advance <id>` → in-progress/implement; refused while another task is in progress (one in the works at a time; tasks waiting in approval don't count).
 3. **implement** — code only inside `scope`. Need another file? `specdev task scope <id> add <path>... --reason "..."` *before* touching it; a large expansion means the plan was wrong — say so. Tick Plan boxes; `specdev task advance <id>` → verify (refused while Plan boxes are unticked).
 4. **verify** — run every Acceptance command yourself and tick each one that passes; specdev only checks the ticks. During development use focused checks; before ticking, run the full scope the repo's hooks and CI run (same features, targets, flags). Don't rerun a passing broad suite unless code changed since. All pass → `specdev task advance <id>` → review. Any fail → `specdev task advance <id> --to fix`.
@@ -138,18 +138,27 @@ grade: huge
 
 **One call instead of three.** When the work is done — Plan ticked, Acceptance run and ticked, `## Review` written — move straight there: `specdev task advance <id> --to approval`. It walks implement → verify → review → approval, checks every gate on the way, logs every step, and writes nothing if a gate fails ("stopped at verify → review: …"). It also works from `ready` (`--to implement` is a plain step). It never walks out of `draft`: `task approve` and the advance past draft are the user's steps. Don't advance stage by stage when one walk does it, and don't run `check` between steps.
 6. **fix** — address `## Review` notes, user feedback, or failures; `specdev task advance <id>` → verify. Only a *failed verify* (verify → fix) counts as a repair attempt; past `max_attempts` the task is blocked automatically. Review notes and user feedback (review/approval → fix) are revisions and are logged, not counted.
-7. **approval** — write a one-line `## Summary`, then show the user what changed and what remains. Wait for their acceptance (see below). You may start another authorized task meanwhile; this one doesn't hold the slot.
-8. **done** — once the user accepts: `specdev task done <id> --approval "<their words>"`. It logs the approval, archives to `specs/tasks/done/`, writes the CHANGELOG entry, and updates the index. It never touches git. Close tasks *before* the final PR commit, so the commit carries the finished docs; merge and deploy are release events, not part of done. Refused while Manual checks are unticked or the Summary is missing.
+7. **approval** — write a one-line `## Summary`, then show the user what changed and what remains, ending with the proposed acceptance string. Wait for their confirmation (see below). You may start another authorized task meanwhile; this one doesn't hold the slot.
+8. **done** — once the user confirms: `specdev task done <id> --approval "<confirmed string>"`. It logs the approval, archives to `specs/tasks/done/`, writes the CHANGELOG entry, and updates the index. It never touches git. Close tasks *before* the final PR commit, so the commit carries the finished docs; merge and deploy are release events, not part of done. Refused while Manual checks are unticked or the Summary is missing.
 
 **Blocked** means a real obstacle stops progress: a missing decision, a broken dependency, an exhausted repair budget. Waiting for review, acceptance, a merge, or a deploy is *not* blocked. `specdev task block <id> --reason "..."` from any open stage; the user decides where it goes next: `specdev task advance <id> --to <draft|ready|implement|verify|review|fix>`.
 
 ## Approval and closing
 
-**What counts as acceptance:** clear positive feedback on the delivered task when no requested work is left: "looks good", "ok done", "ship it", "let's move to the next task". Record it; don't ask the user to repeat it in another form.
+**Formal approval strings.** The log records a formal statement, not the user's casual words. You write it; the user agrees or disagrees.
+
+- Draft: `Approved <id>: <what will be built, one clause>; scope <paths>.`
+- Result: `Accepted <id>: <what was delivered>[; excluded: <dropped items>][; conditions: <conditions>].`
+- Batch: one string naming every id: `Accepted 0009, 0011, 0013: <one clause each>.`
+- Put the string at the end of what you present: "To accept, confirm: `Accepted 0007: …`". A plain yes ("yes", "ok", "looks good", "ship it") confirms that exact string; record it verbatim.
+- If the user approves before you showed a string, show it and ask once. If they change or limit anything, rewrite the string and show it again, or treat it as a revision.
+- Never record a string the user hasn't seen, and never add scope, conditions, or exclusions they didn't agree to.
+
+**What counts as confirmation:** a clear yes to the string when no requested work is left. Don't ask again in another form.
 
 - Partial praise is not acceptance: "the icon looks good, but fix the filter" → revision (`--to fix`), not done.
 - Acceptance covers what the user saw. If you change code afterwards, re-verify; if the change is material, show it and get acceptance again.
-- A batch approval ("all of these look good") covers only the tasks you just presented, by id. Never unrelated, future, or unfinished tasks. Name the ids back in your reply.
+- A batch confirmation covers only the ids named in the string you just presented. Never unrelated, future, or unfinished tasks. Name the ids back in your reply.
 
 **Manual checks** gate `done`; each must be ticked with how it was resolved:
 
@@ -157,9 +166,9 @@ grade: huge
 - `- [x] <check> — user: "<their words>"` — the user said they did this specific check.
 - `- [x] <check> — waived by user: "<their words>"` — the user explicitly skipped it.
 
-General acceptance ("looks good") does not tick specific checks by itself. If required checks remain, list them in one short line and ask once: check, or waive? Don't make the user walk a long checklist; that's why Manual checks stay at three items or fewer.
+Confirming the acceptance string does not tick specific checks by itself. If required checks remain, list them in one short line and ask once: check, or waive? Don't make the user walk a long checklist; that's why Manual checks stay at three items or fewer.
 
-**Closing** (agent-owned after acceptance, no further permission): `specdev task done <ids...> --approval "<quote>"`, use `--dry-run` first for a batch, then reconcile `ctx.md`. The worktree is now ready for the user to commit. "Ready to commit" means the whole worktree passes `specdev check` and the repo's hooks, not just the task.
+**Closing** (agent-owned after confirmation, no further permission): `specdev task done <ids...> --approval "<confirmed string>"`, use `--dry-run` first for a batch, then reconcile `ctx.md`. The worktree is now ready for the user to commit. "Ready to commit" means the whole worktree passes `specdev check` and the repo's hooks, not just the task.
 
 **Defects after close:** the task stays done. Create a follow-up task (`task new`, then `task set <new> depends <old>`) with the defect as its source. Before close, use `--to fix` on the open task instead.
 
@@ -181,11 +190,11 @@ State commands already refuse changes that would fail `check`, so you don't need
 
 ## CLI tools
 
-- `specdev init` — scaffold `specs/` (overview, ctx, roadmap, ideas, cleanup, `tasks/`, `tasks/done/`), `specdev.toml`, and root `CHANGELOG.md`/`AGENTS.md` (append-aware). Safe to re-run.
+- `specdev init` — scaffold `specs/` (overview, ctx, roadmap, ideas, cleanup, `tasks/`, `tasks/done/`), `specdev.toml`, and root `CHANGELOG.md`/`AGENTS.md` (append-aware). Safe to re-run. In a git root it also offers to trust the project for `specdev-mcp` (`~/.specdev/trusted.toml`); without a terminal it only prints a hint. Never pass `-y` (trust without asking) unless the user tells you to: trusting is the user's decision.
 - `specdev task new|list|show|index|advance|block|set|scope|done|approve` — the task pipeline above.
-- `specdev task approve <id> --note "<their words>"` — the human's approval of a draft; required before `advance` to ready.
+- `specdev task approve <id> --note "<confirmed string>"` — the human's approval of a draft; required before `advance` to ready.
 - `specdev task advance <id> [--to <stage>]` — next step, or walk forward to a later stage in one call (every gate checked).
-- `specdev task done <id>... [--approval "<quote>"] [--dry-run]` — close one or several accepted tasks; checks them all before writing anything.
+- `specdev task done <id>... [--approval "<confirmed string>"] [--dry-run]` — close one or several accepted tasks; checks them all before writing anything.
 - `specdev task scope <id> add <path>... --reason "..."` — several paths in one call. `specdev task scope <id> rm <path> [--reason "..."]` drops one entry (also logged).
 - `specdev check [--staged] [--verbose]` — everything above.
 - `specdev fmt [<file>...] [--check]` — normalize Markdown in `specs/` and open task files: soft-wrap paragraphs, `-` bullets, blank lines around headings. Code, tables, links, and `^^^`/`&&&` lines stay as written. Explicit paths must be inside that set — `fmt` never touches unrelated files. `--check` reports without writing and exits 1 when something needs formatting (CI/hooks).

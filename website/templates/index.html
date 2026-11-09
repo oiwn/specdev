@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block content %}
+<main id="main">
+  <section class="hero shell">
+    <div>
+      <p class="eyebrow">specdev · CLI + agent skill</p>
+      <h1>Spec-Driven <span>Development</span></h1>
+      <p class="hero-lead">Specification-driven development for humans and coding agents.</p>
+      <p class="hero-description">Keep agentic development grounded in Markdown specs: shared context, explicit task plans, and checked progress.</p>
+      <div class="row row-tight">
+        <a class="button button-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
+        <a class="button button-secondary" href="{{ get_url(path='@/docs/_index.md') }}">Documentation</a>
+      </div>
+      <p class="hero-note">Works with any coding agent. Plain Markdown in your repo.</p>
+    </div>
+    <div class="terminal" aria-label="Example terminal session">
+      <div class="terminal-header"><span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>~/your-project</span></div>
+<pre><code><span class="prompt">$</span> specdev task list
+0001  <span class="st-live">in-progress/implement</span>  add search filters
+0003  <span class="st-ready">ready</span>                  retry failed uploads
+0002  <span class="dim">draft</span>                  cache api responses
+0004  <span class="dim">draft</span>                  rate limit login
+
+<span class="prompt">$</span> specdev task show 1
+0001-add-search-filters — <span class="st-live">in-progress/implement</span>
+Scope:    src/search.rs
+Plan:     0/1 steps done
+
+<span class="prompt">$</span> <span class="cursor" aria-hidden="true"></span></code></pre>
+    </div>
+  </section>
+
+  <section class="section shell" aria-labelledby="parts-title">
+    <div class="section-head">
+      <p class="eyebrow">How it works</p>
+      <h2 id="parts-title">A small CLI, an agent skill, and an optional MCP server</h2>
+      <p>The CLI keeps the structured state; the skill teaches your agent the workflow. You review plans and accept results.</p>
+    </div>
+    <div class="cards">
+      <article class="card"><div class="card-head"><h3>CLI</h3><span class="tag">core</span></div><p>Manages task status, scope, and history while preserving task prose. It checks for drift; your agent runs the project's tests and builds.</p><a class="more" href="{{ get_url(path='@/docs/commands.md') }}">Commands and workflow →</a></article>
+      <article class="card"><div class="card-head"><h3>Agent skill</h3><span class="tag">bundled</span></div><p>Teaches any coding agent how to read the specs, plan a task, and continue the current work. Installed per project or globally.</p><a class="more" href="{{ config.extra.repository }}/blob/main/skills/SKILL.md">Read the skill →</a></article>
+      <article class="card"><div class="card-head"><h3><code>specdev-mcp</code></h3><span class="tag tag-optional">optional</span></div><p>A separate local server that keeps a decision model loaded. Results include probabilities and confidence and stay advisory. Model downloads are explicit.</p><a class="more" href="{{ get_url(path='@/docs/mcp.md') }}">MCP setup →</a></article>
+    </div>
+  </section>
+
+  <section class="section shell" aria-labelledby="specs-title">
+    <div class="section-head">
+      <p class="eyebrow">specdev init</p>
+      <h2 id="specs-title">Specs live in your repo</h2>
+      <p>Plain Markdown files that you and your agent both read and edit. <code>init</code> never overwrites existing files.</p>
+    </div>
+    <ul class="files">
+      <li><code>specs/ctx.md</code><span>Session entry point: current focus, shared context, links to tasks, next action.</span></li>
+      <li><code>specs/overview.md</code><span>The project, its architecture, and durable knowledge.</span></li>
+      <li><code>specs/roadmap.md</code><span>Work you've decided to pursue. Loose ideas go to <code>ideas.md</code>.</span></li>
+      <li><code>specs/tasks/</code><span>Task plans, scope, acceptance checks, and history.</span></li>
+      <li><code>specs/tasks/done/</code><span>Accepted tasks, with a summary added to <code>CHANGELOG.md</code>.</span></li>
+      <li><code>specdev.toml</code><span>Task contract, acceptance defaults, scope, and quality limits.</span></li>
+    </ul>
+  </section>
+
+  <section class="section shell" aria-labelledby="pipeline-title">
+    <div class="section-head">
+      <p class="eyebrow">Task pipeline</p>
+      <h2 id="pipeline-title">From draft to done, with gates</h2>
+    </div>
+    <ol class="pipeline" aria-label="Task stages">
+      <li>draft</li><li class="arrow" aria-hidden="true">→</li><li>ready</li><li class="arrow" aria-hidden="true">→</li><li class="active">implement</li><li class="arrow" aria-hidden="true">→</li><li>verify</li><li class="arrow" aria-hidden="true">→</li><li>review</li><li class="arrow" aria-hidden="true">→</li><li>approval</li><li class="arrow" aria-hidden="true">→</li><li class="done">done</li>
+    </ol>
+    <p class="pipeline-note">A <code>fix</code> loop handles failures and revisions. You approve the plan and accept the result; commands maintain the structured state. Small fixes can stay direct edits without a task file.</p>
+  </section>
+
+  <section class="section shell" aria-labelledby="start-title">
+    <div class="start">
+      <div class="section-head">
+        <p class="eyebrow">Get started</p>
+        <h2 id="start-title">Install and set up a project</h2>
+        <p>Then ask your agent to read the specs, plan a task, or continue the current work. <a href="{{ get_url(path='@/docs/getting-started.md') }}">Getting started →</a></p>
+      </div>
+<pre aria-label="Installation commands"><code><span class="prompt">$</span> cargo install specdev
+<span class="prompt">$</span> specdev init
+<span class="prompt">$</span> specdev skill install --local</code></pre>
+    </div>
+  </section>
+</main>
+{% endblock content %}

@@ -28,6 +28,8 @@ depends: [0028-mcp-project-storage]
 
 ## Context
 
+Operator rule 2026-11-09: MCP has no destructive or writing tools. remember/correct/forget write only MCP's own central store `~/.specdev/db` (0028), never project files, but they are still writing tools; get the operator's explicit decision on them before approving this draft.
+
 Agentic memory here is a deterministic lifecycle over evidence stored in embedded SurrealDB. Packaged SurrealDB Agent Memory has no supported in-process extraction/recall library; this task implements the smaller capability we need, without its separate service or provider-backed extraction stack. See 0022 and the linked official embedded-library limitation.
 
 Useful ideas: remember why an approach failed, recall current design constraints with sources, resume caller-written checkpoints, record whether a TinyJev suggestion later proved useful, and preserve workflow observations across sessions. The harness supplies extraction/synthesis; the MCP server stores, validates, and retrieves. Initial retrieval can use metadata/full-text filters; neither embeddings nor 0029's full index suite are prerequisites.

@@ -199,9 +199,9 @@ Task 0007 changes one caption string. Acceptance holds the repo's hook commands;
 
 1. `task new caption-parens`, `task scope 7 add src/components/caption.rs --reason "the literal"`, write Plan, Acceptance, Summary. User: "go".
 2. `advance 7` (ready), `advance 7` (implement), edit, tick Plan, run Acceptance and tick, write one Review line, then `advance 7 --to approval` — one call walks verify and review, checking each gate.
-3. Agent: "Caption now reads `… (circles scaled linearly by radius)`. Checks pass."
+3. Agent: "Caption now reads `… (circles scaled linearly by radius)`. Checks pass. To accept, confirm: `Accepted 0007: caption shows (circles scaled linearly by radius).`"
 4. User: "looks good".
-5. `specdev task done 7 --approval "looks good"`, point `ctx.md` at the next task. No further questions.
+5. `specdev task done 7 --approval "Accepted 0007: caption shows (circles scaled linearly by radius)."`, point `ctx.md` at the next task. No further questions.
 
 ## Example 7: Feedback adds a requirement
 
@@ -214,12 +214,12 @@ Task 0008 is in approval. User: "headings look good, but translate the paginatio
 
 ## Example 8: Batch acceptance and closing before the PR commit
 
-Tasks 0009, 0011, and 0013 are in approval. Agent: "0009 icon, 0011 counter links, 0013 abbreviations are ready." User: "all three look good".
+Tasks 0009, 0011, and 0013 are in approval. Agent: "0009 icon, 0011 counter links, 0013 abbreviations are ready. To accept, confirm: `Accepted 0009, 0011, 0013: new app icon; counter links open the filtered list; abbreviations expand on hover.`" User: "all three look good".
 
 1. `specdev task done 9 11 13 --dry-run` → shows any blocker per task. 0011 has a Manual check left: "zh-CN mobile layout".
 2. Agent asks once: "0011 still has the zh-CN mobile check — did you look, or waive it?" User: "skip it".
 3. Tick: `- [x] zh-CN mobile layout — waived by user: "skip it"`.
-4. `specdev task done 9 11 13 --approval "all three look good"`. Reconcile `ctx.md`.
+4. `specdev task done 9 11 13 --approval "Accepted 0009, 0011, 0013: new app icon; counter links open the filtered list; abbreviations expand on hover."`. Reconcile `ctx.md`.
 5. Agent: "Closed 0009, 0011, 0013. Worktree passes `specdev check` and the hooks; ready for you to commit." The user commits (version bump included), merges, deploys.
 
 ## Example 9: A required check fails after it looked done

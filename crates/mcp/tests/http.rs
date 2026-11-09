@@ -12,12 +12,22 @@ struct Service {
 
 impl Service {
     fn start() -> Self {
+        Self::start_with_home(
+            &std::env::temp_dir()
+                .join(format!("specdev-empty-home-{}", std::process::id())),
+        )
+    }
+
+    /// `specdev_home` holds the trust file the server reads.
+    fn start_with_home(specdev_home: &std::path::Path) -> Self {
         let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = reservation.local_addr().unwrap().port();
         drop(reservation);
         let child = Command::new(env!("CARGO_BIN_EXE_specdev-mcp"))
+            .env("SPECDEV_HOME", specdev_home)
             .env("SPECDEV_MCP_PORT", port.to_string())
             .env("SPECDEV_MCP_DEVICE", "cpu")
+            .env("SPECDEV_MCP_PRELOAD", "0")
             .env(
                 "HF_HOME",
                 std::env::temp_dir().join(format!(
@@ -46,6 +56,16 @@ impl Service {
     }
 
     fn call(&self, method: &str, arguments: Value) -> (u16, Value) {
+        self.call_with_headers(method, arguments, "")
+    }
+
+    /// `extra` is raw header lines, each ending in `\r\n`.
+    fn call_with_headers(
+        &self,
+        method: &str,
+        arguments: Value,
+        extra: &str,
+    ) -> (u16, Value) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -63,7 +83,7 @@ impl Service {
         let body =
             json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params})
                 .to_string();
-        write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\n{name}Content-Length: {}\r\n\r\n{body}", self.port, body.len()).unwrap();
+        write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\n{name}{extra}Content-Length: {}\r\n\r\n{body}", self.port, body.len()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -137,4 +157,59 @@ fn local_discovery_and_two_clients_without_weights() {
         assert!(Instant::now() < deadline, "graceful shutdown timeout");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn project_comes_from_header_and_trust_file() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("trusted.toml"),
+        format!(
+            "[[root]]\npath = \"{}\"\nadded = \"2026-11-10\"\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let service = Service::start_with_home(&home);
+    let status = |extra: &str| -> Value {
+        let (code, response) = service.call_with_headers(
+            "tools/call",
+            json!({"name":"server_status", "arguments":{}}),
+            extra,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(response["result"]["isError"], false);
+        serde_json::from_str(
+            response["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+
+    let resolved = status(&format!("X-Specdev-Root: {}/src\r\n", root.display()));
+    assert_eq!(resolved["project"]["name"], "proj");
+    assert_eq!(resolved["project"]["root"], root.display().to_string());
+    assert!(resolved["project_error"].is_null());
+
+    let missing = status("");
+    assert!(missing["project"].is_null());
+    assert!(
+        missing["project_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("missing X-Specdev-Root")
+    );
+
+    let other = tmp.path().join("other");
+    let untrusted = status(&format!("X-Specdev-Root: {}\r\n", other.display()));
+    assert!(
+        untrusted["project_error"]
+            .as_str()
+            .unwrap()
+            .contains("run `specdev init` in")
+    );
 }

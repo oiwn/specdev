@@ -66,7 +66,7 @@ Keep the tree small; justify any addition in the change that adds it.
 - `clap`, `thiserror`. Frontmatter is a hand-written flat-YAML parser; no YAML crate.
 - `syn` + `proc-macro2` (span-locations) (0014) — Rust AST parsing for `specdev stats`; pure-Rust. Rejected: tree-sitter (C toolchain), rustc crates (unstable), hand lexer (fragile). syn's `printing` is on for `Spanned` (span lines).
 - Git: the `git` CLI, read-only; no `git2`/`gix` (C build, large tree, can diverge from the user's git). Revisit only for bulk history access or no-git environments; then prefer `gix`.
-- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` — MCP-only in-process TinyJev inference and explicit preparation. `rmcp` 3.8.0, `axum`, `tokio` provide authenticated local modern MCP transport and bounded work. CLI has none of these dependencies.
+- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` — MCP-only in-process TinyJev inference and explicit preparation. `rmcp` 3.8.0, `axum`, `tokio` provide authenticated local modern MCP transport and bounded work. `tracing-subscriber` (`fmt`, `ansi`; no regex `env-filter`) prints MCP logs. CLI has none of these dependencies.
 
 ## Gotchas / Knowledge
 
@@ -78,7 +78,7 @@ Keep the tree small; justify any addition in the change that adds it.
 - Test fixtures needing trailing spaces (Markdown hard breaks) use `concat!` with escapes — editors strip them from multi-line literals.
 - comrak counts `1. [x]` as a task item (GFM); `md` counts only bullet-list task items.
 - Workspace tests remain model-free. Inference rebuilds Qwen3 model state per call from shared weights because its cache reset is private. Metal requires both candle-core/metal and candle-nn/metal. Numerical parity was established; golden fixtures, parity runners and Python reference tooling were removed at the operator's request.
-- MCP status model=absent initially means unloaded, not necessarily missing cache; first decide loads weights. Pi/Metal verified this; details in `binaries.md`.
+- MCP logs ignore `RUST_LOG` (a shell-wide `info` floods them with rmcp dumps); use `SPECDEV_MCP_LOG`.
 - Log diagnostics have no line numbers (`LogEntry` doesn't keep its source line).
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
 - `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.

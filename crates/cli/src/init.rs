@@ -74,8 +74,21 @@ const SPEC_CORE_FILES: [&str; 5] = [
     "cleanup.md",
 ];
 
-pub fn run() -> Result<(), Error> {
-    init_at(Path::new("specs"))
+/// Scaffold `specs/`, then offer to trust this directory for specdev-mcp.
+/// The trust step runs on every `init`, also when specs/ is complete.
+pub fn run(yes: bool) -> Result<(), Error> {
+    use std::io::IsTerminal;
+    init_at(Path::new("specs"))?;
+    let root = crate::trust::project_root()?;
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let input: Option<&mut dyn std::io::BufRead> = if stdin.is_terminal() {
+        Some(&mut lock)
+    } else {
+        None
+    };
+    crate::trust::offer(&root, &crate::trust::home(), yes, input)?;
+    Ok(())
 }
 
 pub fn init_at(specs_dir: &Path) -> Result<(), Error> {

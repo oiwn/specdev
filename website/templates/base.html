@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0d0f14">
+  <title>{% block title %}specdev — Spec-Driven Development{% endblock title %}</title>
+  <meta name="description" content="{% block description %}Specification-driven development for humans and coding agents. Markdown specs, explicit task plans, and checked progress.{% endblock description %}">
+  <link rel="icon" type="image/svg+xml" href="{{ get_url(path='favicon.svg') }}">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="{{ get_url(path='site.css') }}">
+  {% block canonical %}<link rel="canonical" href="{{ config.base_url | safe }}">{% endblock canonical %}
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="{{ config.base_url | safe }}" aria-label="specdev home"><span class="brand-mark" aria-hidden="true">&gt;_</span>specdev</a>
+      <nav aria-label="Main navigation" class="row">
+        <a class="nav-link" href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
+        <a class="nav-link" href="{{ config.extra.repository }}">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  {% block content %}{% endblock content %}
+  <footer class="site-footer shell">
+    <span>specdev · MIT license</span>
+    <span class="row row-tight"><a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a><a href="{{ config.extra.repository }}">GitHub</a><a href="https://crates.io/crates/specdev">crates.io</a></span>
+  </footer>
+</body>
+</html>

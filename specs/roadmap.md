@@ -16,10 +16,9 @@ Committed future direction, in rough priority order. The task pipeline ("Dark Fa
 
 Agreed 2026-11-04; contract and development sequence: `specs/binaries.md`. CLI and MCP are separate binaries with independent build/install/release workflows. Markdown remains authoritative; MCP owns heavy optional capabilities. Initial measurements and qualifications remain in research 0022.
 
-- 0023 slim CLI/workspace and shared deterministic core, then 0024 MCP bootstrap with persistent inference and protocol/status checks.
-- 0025 independent build, artifact rendering, setup, and release workflow; reconcile distribution tasks 0011/0012.
-- 0026 TinyJev and 0027 AST applications research; operator-reviewed usage evidence determines which candidate features graduate.
-- 0028 embedded SurrealDB project storage; 0029 task/file/symbol/spec indexes; 0030 evidence memory, checkpoints, outcomes, and usage skill.
+- Done: 0023 slim CLI/workspace, 0024 MCP bootstrap with persistent inference.
+- Release 0.5, in order (operator 2026-11-09): 0035 automatic project identity (research first) → 0028 central SurrealDB at `~/.specdev/db` → 0029 syn code index with four code-quality tools → 0033 remove CLI `stats` → 0036 install script for the background service (launchd/systemd, outside the binary) → 0034 publish workflow, last → 0032 release. 0038 (skill: agents record specdev feedback in `specs/specdev.md`) lands before 0034. MCP tools are read-only. 0025 retired.
+- After 0.5: 0037 spec search and scope overlap; 0027 real-project trial of the index tools plus the collected `specs/specdev.md` feedback; 0026 TinyJev applications; 0011/0012 Nix and Homebrew (with `brew services`). 0030 evidence memory waits for the operator's call on writing tools.
 
 ## Later
 

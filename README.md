@@ -58,6 +58,7 @@ See [MCP setup](docs/mcp.md) for installation, startup, and client configuration
 
 ## Documentation
 
+- Website: [oiwn.github.io/specdev](https://oiwn.github.io/specdev/) (deployment prepared; first publication pending).
 - [CLI commands and task workflow](docs/commands.md)
 - [Configuration](docs/configuration.md)
 - [Local MCP server](docs/mcp.md)

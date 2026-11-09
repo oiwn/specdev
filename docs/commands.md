@@ -12,6 +12,8 @@ specdev skill check
 
 `init` creates missing spec files, `specdev.toml`, and root `CHANGELOG.md` and `AGENTS.md`. Existing files are preserved; the managed specdev section in `AGENTS.md` is added only once. Re-run `init` to restore missing scaffold files.
 
+When the directory is a git root that `specdev-mcp` doesn't trust yet, `init` asks `Trust <root> for specdev-mcp? [y/N]`; y records it in `~/.specdev/trusted.toml` (created on first use; `SPECDEV_HOME` moves it), n writes nothing. `init -y` trusts without asking. Without a terminal and without `-y`, `init` prints a hint instead of asking, and an already trusted project is not asked again. See [Project identity](mcp.md#project-identity).
+
 Omit `--local` to install skills globally. After upgrading the CLI, reinstall the skills; `skill check` reports stale or modified installations. The main skill follows the Agent Skills format and includes examples and a configuration reference.
 
 To install the CLI from a checkout, run `cargo install --path crates/cli`. Default workspace builds select the CLI; it needs neither MCP nor model weights.
@@ -21,12 +23,12 @@ To install the CLI from a checkout, run `cargo install --path crates/cli`. Defau
 The happy path is `draft -> ready -> implement -> verify -> review -> approval -> done`.
 
 1. Create a draft with `specdev task new <slug>`. Declare scope, write the plan and acceptance checks, and review it with the human.
-2. Record the human's approval with `specdev task approve <id> --note "<their words>"`, then advance to ready. Open human remarks prevent this transition.
+2. The agent proposes a formal approval string (for example `Approved 0007: add search filters; scope src/search.rs.`). Once the human confirms it, record it with `specdev task approve <id> --note "<confirmed string>"`, then advance to ready. Open human remarks prevent this transition.
 3. Advance again to implement. One task may be in progress at a time; tasks awaiting final approval do not prevent another from starting.
 4. Implement within scope and tick completed Plan items. Add newly needed paths with `task scope` before editing them.
 5. Run the Acceptance commands and tick only checks that passed. The agent runs commands; specdev checks the recorded results.
-6. Review the diff and write `## Review`. Show the result to the human for acceptance.
-7. Resolve any required Manual checks with evidence, then close the accepted task with `specdev task done <id> --approval "<their words>"`.
+6. Review the diff and write `## Review`. Show the result to the human with a proposed acceptance string (for example `Accepted 0007: search filters by tag and date; excluded: saved searches.`).
+7. Resolve any required Manual checks with evidence, then close the task with `specdev task done <id> --approval "<confirmed string>"`. The log records the formal string the human agreed to, not casual chat.
 
 State commands own frontmatter and `## Log`; task prose is preserved. They refuse changes that would introduce task validation errors. Files already changed when implementation begins form a scope baseline; editing them again makes them subject to scope checks.
 
@@ -35,7 +37,7 @@ specdev task new improve-search
 specdev task scope improve-search add src/search.rs --reason "Implement search changes"
 
 # After writing and reviewing the draft
-specdev task approve improve-search --note "Approved"
+specdev task approve improve-search --note "Approved 0007: add search filters; scope src/search.rs."
 specdev task advance improve-search
 specdev task advance improve-search
 
@@ -43,7 +45,7 @@ specdev task advance improve-search
 specdev task advance improve-search --to approval
 
 # After the human accepts the result and manual checks are resolved
-specdev task done improve-search --approval "Looks good"
+specdev task done improve-search --approval "Accepted 0007: search filters by tag and date."
 ```
 
 `advance --to approval` walks through verify and review in one call, checking every gate. If a gate fails, it writes nothing. It does not walk out of draft.

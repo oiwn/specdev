@@ -36,7 +36,8 @@ The repository's [.mcp.json](../.mcp.json) contains this client configuration:
     "specdev": {
       "type": "http",
       "url": "http://127.0.0.1:3847/mcp",
-      "protocolVersion": "2026-07-28"
+      "protocolVersion": "2026-07-28",
+      "headers": { "X-Specdev-Root": "${PWD}" }
     }
   }
 }
@@ -44,21 +45,38 @@ The repository's [.mcp.json](../.mcp.json) contains this client configuration:
 
 Client configuration formats vary. Configure your client's HTTP transport with this endpoint and protocol; select the protocol explicitly where the client otherwise defaults to an older revision.
 
+## Project identity
+
+The server learns the project from the `X-Specdev-Root` header. Its value is the directory the agent was started in, filled in by the client from `PWD` when it starts; you write the placeholder, never a path. Add it once to the global entry and it works for every project. Header syntax per client:
+
+- Claude Code: `claude mcp add --scope user --transport http specdev http://127.0.0.1:3847/mcp --header 'X-Specdev-Root: ${PWD}'` (single quotes keep `${PWD}` literal). A project `.mcp.json` entry with the same name outranks the user entry; if it was declined at the approval prompt, remove `specdev` from `disabledMcpjsonServers` in `.claude/settings.local.json`.
+- Codex (`~/.codex/config.toml`, under `[mcp_servers.specdev]`): `env_http_headers = { "X-Specdev-Root" = "PWD" }`
+- opencode (`~/.config/opencode/opencode.jsonc`, under `"mcp"`): `"type": "remote"`, `"headers": { "X-Specdev-Root": "{env:PWD}" }`, and `"protocol": "2026-07-28"` (its default `legacy` is rejected)
+- Pi with `pi-mcp-adapter`: `"headers": { "X-Specdev-Root": "${PWD}" }`, plus `"protocolVersion": "modern"`
+- Crush: `"headers": { "X-Specdev-Root": "$PWD" }`
+
+The server serves only projects trusted with `specdev init`, which asks once per project and records the root in `~/.specdev/trusted.toml` (`SPECDEV_HOME` moves `~/.specdev`); `specdev init -y` trusts without asking. A project is a git root (it contains `.git`); a header naming a folder inside a trusted root resolves to that root.
+
+The header is checked strictly and never rewritten: it must be an absolute path without `.` or `..` parts. A missing or unexpanded header (`${PWD}` arriving literally), a relative path, or an untrusted folder is an error naming the fix. A path spelled through a symlink (`/tmp/x` for `/private/tmp/x`) must match the spelling `init` recorded. `server_status` reports the resolved `project` (id, name, root) or `project_error`, so it doubles as a setup check. The server only reads the trust file; it never creates `~/.specdev`.
+
 ## Tools and readiness
 
-- `server_status()` reports version, protocol, model state, device, load count, active/waiting work, errors, and load/queue/inference timings. It stays responsive during loading and inference.
+- `server_status()` reports version, protocol, model state, device, load count, active/waiting work, errors, load/queue/inference timings, and the resolved project or why there is none. It stays responsive during loading and inference.
 - `decide(state, questions)` returns probabilities, top answers, confidence, and scores for boolean, choice, or score questions. Results are advisory; they do not authorize actions or modify task state.
 
-Weights load on the first decision call by default. Initial `model: "absent"` means the model is unloaded; it does not establish that files are missing. A successful call changes it to `ready` and increments `model_loads`. A failed load reports its error; run `prepare` if cached assets are missing.
+`serve` loads cached weights at startup by default, in the background: the endpoint accepts requests right away, `server_status` reports `model: "loading"` until the load finishes, and decisions wait for it. With `SPECDEV_MCP_PRELOAD=0` weights load on the first decision call instead, and `model: "absent"` means unloaded, not that files are missing. A successful load sets `ready` and increments `model_loads`. A failed load reports its error and is retried on the next decision; run `prepare` if cached assets are missing.
 
 ## Settings
 
 - `SPECDEV_MCP_PORT`: loopback port, default `3847`.
 - `SPECDEV_MCP_DEVICE`: `cpu` (default) or `metal`; Metal requires the build feature above.
-- `SPECDEV_MCP_PRELOAD`: `1` to load cached weights at startup; default `0`.
+- `SPECDEV_MCP_PRELOAD`: `1` (default) loads cached weights at startup; `0` defers loading to the first decision call.
 - `SPECDEV_MCP_QUEUE_CAPACITY`: waiting-request limit, default `8`.
 - `SPECDEV_MCP_TIMEOUT_SECONDS`: request deadline, default `30`.
+- `SPECDEV_MCP_LOG`: stderr log filter, default `info,rmcp=warn`. Takes a level (`debug`) or a `target=level` list (`info,rmcp=debug`); `debug` adds rmcp's protocol detail, which helps when a client fails to connect. `RUST_LOG` is ignored.
 - `HF_HOME`: model cache root.
+
+At `info`, the log shows startup settings, model load start, finish, and failure, and one line per tool call with its outcome; `decide` lines add the question count and queue/inference times. Request content (state, questions) is never logged.
 
 One worker handles inference. Queue overflow is retryable; expired or cancelled queued work is skipped. Running device operations finish normally and can delay shutdown.
 

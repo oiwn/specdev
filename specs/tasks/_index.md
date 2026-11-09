@@ -7,12 +7,17 @@
 - **0012-homebrew-tap** — draft — homebrew tap (session 2026-10-27: install via homebrew)
 - **0015-task-priority-ranking** — draft — task priority ranking (https://github.com/oiwn/specdev/issues/24)
 - **0016-task-complexity-hint** — draft — task complexity hint (https://github.com/oiwn/specdev/issues/24)
-- **0025-dual-binary-workflow** — draft — dual binary workflow (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0026-tinyjev-application-research** — draft — tinyjev application research (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0027-ast-stats-application-research** — draft — ast stats application research (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0028-mcp-project-storage** — draft — mcp project storage (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0029-mcp-code-spec-indexes** — draft — mcp code spec indexes (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0030-mcp-evidence-memory** — draft — mcp evidence memory (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0032-release-050** — draft — release 050 (User 2026-11-08: prepare release 0.5)
+- **0033-remove-cli-stats** — draft — remove cli stats (User 2026-11-09: move syn AST tree building into the MCP; remove specdev stats from the CLI)
+- **0034-fix-publish-workflow** — draft — fix publish workflow (User 2026-11-09: fix the publish workflow after the CLI/MCP split; install both binaries from crates.io)
+- **0036-mcp-background-service** — draft — mcp background service (User 2026-11-09: install MCP and run it as a background process (launchd on macOS, systemd on Linux))
+- **0037-mcp-spec-index-overlap** — draft — mcp spec index overlap (User 2026-11-09: split spec search and task scope overlap out of 0029)
+- **0038-skill-specdev-feedback** — draft — skill specdev feedback (User 2026-11-09: update skills so agents in other projects figure out what to add or fix in specdev and record it in a separate specs/specdev.md file)
 
 ## Done
 
@@ -36,3 +41,5 @@
 - **0022-mcp-memory-research** — done — mcp memory research (User discussion 2026-11-03: shared Rust MCP, embedded SurrealDB, TinyJev, graphs/indexes, and agentic memory research)
 - **0023-slim-cli-binary** — done — slim cli binary (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0024-mcp-server-bootstrap** — done — mcp server bootstrap (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0031-github-pages-website** — done — github pages website (User 2026-11-06: record the agreed Zola + Tailwind landing page and documentation plan as a draft for later)
+- **0035-mcp-project-identity** — done — mcp project identity (User 2026-11-09: fully automatic project identity for MCP tool calls; no path argument per call; trusted folders like Codex)

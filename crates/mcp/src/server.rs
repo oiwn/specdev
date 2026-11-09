@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::decide::{Decide, DecideDevice, answer_json};
+use crate::project;
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Request {
@@ -26,13 +27,15 @@ enum QuestionSchema {
     Boolean {
         instructions: String,
     },
+    /// `criteria` maps each option key to a short description.
     Choice {
         instructions: String,
-        criteria: std::collections::BTreeMap<String, Value>,
+        criteria: std::collections::BTreeMap<String, String>,
     },
+    /// `criteria` lists the score levels from lowest to highest.
     Score {
         instructions: String,
-        criteria: Vec<Value>,
+        criteria: Vec<String>,
     },
 }
 
@@ -101,11 +104,7 @@ impl State {
     fn new(device: DecideDevice) -> Self {
         Self {
             model: "absent",
-            device: if device == DecideDevice::Metal {
-                "metal"
-            } else {
-                "cpu"
-            },
+            device: device_name(device),
             active: false,
             loads: 0,
             load_ms: 0.0,
@@ -116,25 +115,85 @@ impl State {
     }
 }
 
+fn device_name(device: DecideDevice) -> &'static str {
+    if device == DecideDevice::Metal {
+        "metal"
+    } else {
+        "cpu"
+    }
+}
+
+/// Logs go to stderr. `SPECDEV_MCP_LOG` takes a level or `target=level`
+/// list; the default keeps rmcp's per-session chatter out. `RUST_LOG` is
+/// ignored on purpose: a shell-wide `RUST_LOG=info` would turn that chatter on.
+fn init_logging() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+    use tracing_subscriber::prelude::*;
+    let spec = std::env::var("SPECDEV_MCP_LOG")
+        .unwrap_or_else(|_| "info,rmcp=warn".into());
+    let filter: tracing_subscriber::filter::Targets = spec
+        .parse()
+        .map_err(|error| format!("SPECDEV_MCP_LOG: {error}"))?;
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal()),
+        )
+        .with(filter)
+        .init();
+    Ok(())
+}
+
 fn load_model(
     device: DecideDevice,
     state: &Mutex<State>,
 ) -> Result<Decide, String> {
     state.lock().unwrap().model = "loading";
+    tracing::info!(device = device_name(device), "model load started");
     let start = Instant::now();
     let result = Decide::load(device).map_err(|error| error.to_string());
     let mut state = state.lock().unwrap();
     state.load_ms = start.elapsed().as_secs_f64() * 1000.0;
     match &result {
         Ok(_) => {
+            tracing::info!(load_ms = state.load_ms as u64, "model ready");
             state.model = "ready";
             state.loads += 1;
             state.error = None;
         }
         Err(error) => {
+            tracing::error!(%error, "model load failed");
             state.model = "failed";
             state.error = Some(error.clone());
         }
+    }
+    result
+}
+
+/// The project for this request, from the `X-Specdev-Root` header the HTTP
+/// transport stored in the request extensions. Logs the outcome per call.
+fn resolve_project(
+    extensions: &rmcp::model::Extensions,
+) -> Result<project::Project, project::IdentityError> {
+    let header = extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.headers.get(project::HEADER))
+        .map(|value| value.to_str().unwrap_or("<non-UTF-8>"));
+    let result = project::load_trusted(&project::trust_file())
+        .and_then(|trusted| project::resolve(header, &trusted));
+    match &result {
+        Ok(found) => tracing::info!(
+            header = header.unwrap_or(""),
+            root = %found.root.display(),
+            id = %found.id,
+            "project resolved"
+        ),
+        Err(error) => tracing::info!(
+            header = header.unwrap_or(""),
+            %error,
+            "project unresolved"
+        ),
     }
     result
 }
@@ -172,9 +231,16 @@ impl Server {
     #[tool(
         description = "Report service and model readiness without loading weights"
     )]
-    async fn server_status(&self) -> String {
+    async fn server_status(&self, extensions: rmcp::model::Extensions) -> String {
+        tracing::info!(tool = "server_status", "ok");
+        // Status never fails on identity: it reports the project or why
+        // there is none, so a client can check its header setup here.
+        let (project, project_error) = match resolve_project(&extensions) {
+            Ok(project) => (Some(project), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         let state = self.state.lock().unwrap();
-        json!({"version": env!("CARGO_PKG_VERSION"), "protocol": "2026-07-28", "capabilities": ["server_status", "decide"], "model": state.model, "device":state.device, "active":state.active, "model_loads":state.loads, "load_ms":state.load_ms, "queue_wait_ms":state.queue_wait_ms, "inference_ms":state.inference_ms, "error":state.error, "waiting": self.jobs.max_capacity() - self.jobs.capacity()}).to_string()
+        json!({"version": env!("CARGO_PKG_VERSION"), "protocol": "2026-07-28", "capabilities": ["server_status", "decide"], "model": state.model, "device":state.device, "active":state.active, "model_loads":state.loads, "load_ms":state.load_ms, "queue_wait_ms":state.queue_wait_ms, "inference_ms":state.inference_ms, "error":state.error, "waiting": self.jobs.max_capacity() - self.jobs.capacity(), "project": project, "project_error": project_error}).to_string()
     }
 
     #[tool(
@@ -184,7 +250,13 @@ impl Server {
         &self,
         Parameters(request): Parameters<Request>,
     ) -> Result<String, String> {
-        request.validate()?;
+        // Request content stays out of logs: state and questions can hold
+        // project text. Only counts, timings, and errors are logged.
+        let reject = |error: String| {
+            tracing::warn!(tool = "decide", %error, "rejected");
+            error
+        };
+        request.validate().map_err(reject)?;
         let deadline = Instant::now() + self.deadline;
         let (reply, response) = oneshot::channel();
         self.jobs
@@ -194,11 +266,11 @@ impl Server {
                 deadline,
                 reply,
             })
-            .map_err(|_| "busy; retry later".to_string())?;
+            .map_err(|_| reject("busy; retry later".into()))?;
         tokio::time::timeout(self.deadline, response)
             .await
-            .map_err(|_| "deadline exceeded".to_string())?
-            .map_err(|_| "worker unavailable".to_string())?
+            .map_err(|_| reject("deadline exceeded".into()))?
+            .map_err(|_| reject("worker unavailable".into()))?
             .map(|result| result.to_string())
     }
 }
@@ -211,7 +283,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
             println!(
-                "specdev-mcp [serve|prepare|decide|--version]\n\nserve (default): local loopback MCP HTTP service\nprepare: explicitly download model assets\ndecide: one-shot cached inference on stdin\n\nEnvironment: SPECDEV_MCP_PORT, SPECDEV_MCP_DEVICE, SPECDEV_MCP_PRELOAD, SPECDEV_MCP_QUEUE_CAPACITY, SPECDEV_MCP_TIMEOUT_SECONDS, HF_HOME"
+                "specdev-mcp [serve|prepare|decide|--version]\n\nserve (default): local loopback MCP HTTP service\nprepare: explicitly download model assets\ndecide: one-shot cached inference on stdin\n\nEnvironment: SPECDEV_MCP_PORT, SPECDEV_MCP_DEVICE, SPECDEV_MCP_PRELOAD (default 1: load the model at serve startup; 0 loads on first decide), SPECDEV_MCP_QUEUE_CAPACITY, SPECDEV_MCP_TIMEOUT_SECONDS, SPECDEV_MCP_LOG (default info,rmcp=warn), HF_HOME"
             );
             return Ok(());
         }
@@ -234,6 +306,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         return Ok(());
     }
+    init_logging()?;
     if std::env::args().nth(1).as_deref() == Some("prepare") {
         let repo = hf_hub::api::sync::ApiBuilder::from_env()
             .build()?
@@ -245,7 +318,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "model.safetensors",
             "head.safetensors",
         ] {
-            repo.get(name)?;
+            tracing::info!(file = name, "fetching (cached files are reused)");
+            let path = repo.get(name)?;
+            tracing::info!(path = %path.display(), "ready");
         }
         return Ok(());
     }
@@ -268,8 +343,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Duration::from_secs(timeout);
     let (jobs, mut receiver) = mpsc::channel::<Job>(capacity);
     let preload = match std::env::var("SPECDEV_MCP_PRELOAD").as_deref() {
-        Ok("1") => true,
-        Ok("0") | Err(_) => false,
+        Ok("1") | Err(_) => true,
+        Ok("0") => false,
         _ => return Err("SPECDEV_MCP_PRELOAD must be 0 or 1".into()),
     };
     let state = Arc::new(Mutex::new(State::new(device)));
@@ -281,9 +356,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             None
         };
         while let Some(job) = receiver.blocking_recv() {
+            let wait = job.queued.elapsed();
             worker_state.lock().unwrap().queue_wait_ms =
-                job.queued.elapsed().as_secs_f64() * 1000.0;
+                wait.as_secs_f64() * 1000.0;
             if job.reply.is_closed() || Instant::now() >= job.deadline {
+                tracing::debug!(
+                    tool = "decide",
+                    "skipped: caller gone or deadline passed"
+                );
                 continue;
             }
             if model.is_none() {
@@ -308,10 +388,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let result = model.as_ref().unwrap().predict(&job.request.state, &job.request.questions)
                 .map(|answers| json!({"answers": answers.into_iter().map(|(id, probabilities)| (id, answer_json(&probabilities))).collect::<serde_json::Map<String, Value>>()}))
                 .map_err(|error| error.to_string());
+            let inference = started.elapsed();
             {
                 let mut state = worker_state.lock().unwrap();
                 state.active = false;
-                state.inference_ms = started.elapsed().as_secs_f64() * 1000.0;
+                state.inference_ms = inference.as_secs_f64() * 1000.0;
+            }
+            let questions =
+                job.request.questions.as_object().map_or(0, |map| map.len());
+            match &result {
+                Ok(_) => tracing::info!(
+                    tool = "decide",
+                    questions,
+                    wait_ms = wait.as_millis() as u64,
+                    inference_ms = inference.as_millis() as u64,
+                    "ok"
+                ),
+                Err(error) => {
+                    tracing::warn!(tool = "decide", questions, %error, "failed")
+                }
             }
             let _ = job.reply.send(result);
         }
@@ -343,7 +438,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener =
         tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
             .await?;
-    eprintln!("specdev-mcp listening on http://127.0.0.1:{port}/mcp");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        device = device_name(device),
+        preload,
+        queue = capacity,
+        timeout_s = timeout,
+        "listening on http://127.0.0.1:{port}/mcp"
+    );
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let mut terminate = tokio::signal::unix::signal(
@@ -354,6 +456,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ = tokio::signal::ctrl_c() => {},
                 _ = terminate.recv() => {},
             }
+            tracing::info!("shutting down");
         })
         .await?;
     worker.join().map_err(|_| "inference worker panicked")?;
@@ -468,10 +571,20 @@ mod tests {
                 reply,
             })
             .unwrap_or_else(|_| panic!("empty queue"));
-        let status: Value =
-            serde_json::from_str(&server.server_status().await).unwrap();
+        let status: Value = serde_json::from_str(
+            &server
+                .server_status(rmcp::model::Extensions::default())
+                .await,
+        )
+        .unwrap();
         assert_eq!(status["model"], "absent");
         assert_eq!(status["waiting"], 1);
+        assert!(
+            status["project_error"]
+                .as_str()
+                .unwrap()
+                .starts_with("missing X-Specdev-Root")
+        );
         assert!(receiver.recv().await.is_some());
     }
 }

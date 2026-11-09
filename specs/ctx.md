@@ -19,4 +19,4 @@ Release commits ac0b179 and 5efb3a2 are in; the user runs the release PR/merge h
 
 ## Next
 
-No task is in progress. Next candidate is draft 0025 for release/distribution automation; application evaluation remains 0026/0027 and project registration/storage remains 0028. Review the draft before starting implementation.
+No task in progress; 0035 (MCP project identity) is done. MCP order is in `specs/roadmap.md` (Small CLI and persistent MCP). Next: user approves 0028 (one central SurrealDB at `~/.specdev/db`, rows keyed by 0035's project id); then 0029 → 0033 → 0036 → 0034 → 0032, with 0038 before 0034. Open from 0035: opencode not yet live-checked (needs `"protocol": "2026-07-28"`).

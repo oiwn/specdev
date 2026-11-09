@@ -28,7 +28,7 @@ source: session 2026-10-27: install via nix
 
 ## Context
 
-2026-11-04 follow-up: the agreed CLI/MCP split is in `specs/binaries.md`, with dual-binary packaging/setup in 0025. Reconcile workspace build/install paths before implementing this draft; preserve lightweight CLI installation and make the separate MCP binary/model setup opt-in.
+2026-11-04 follow-up: the agreed CLI/MCP split is in `specs/binaries.md`, with publishing in 0034 and the MCP background service in 0036 (0025 retired). Reconcile workspace build/install paths before implementing this draft; preserve lightweight CLI installation and make the separate MCP binary/model setup opt-in.
 
 Source: user request 2026-10-27 ("install via homebrew or nix"). No Cargo-tree or CI changes — the flake builds from the repo as-is. `cargoLock` keeps the build hermetic against the committed lockfile.
 
