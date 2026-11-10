@@ -1,7 +1,8 @@
 mod decide;
+mod http;
 mod output;
-mod project;
 mod server;
+mod worker;
 
 #[derive(thiserror::Error, Debug)]
 enum Error {
@@ -16,7 +17,7 @@ enum Error {
 #[tokio::main]
 async fn main() {
     if let Err(error) = server::run().await {
-        eprintln!("{error}");
+        eprintln!("specdev-server: {error}");
         std::process::exit(1);
     }
 }

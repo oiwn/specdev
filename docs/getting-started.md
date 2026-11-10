@@ -41,4 +41,4 @@ The CLI checks the recorded state. Your agent runs the project's builds and test
 
 ## Optional local inference
 
-The separate MCP server adds local advisory decision-model inference. It is optional; the CLI and spec workflow stand on their own. Follow [MCP setup](mcp.md) when you need it.
+The separate `specdev-server` adds local advisory decision-model inference. It is optional; the CLI and spec workflow stand on their own. Follow [server setup](server.md) when you need it.

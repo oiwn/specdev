@@ -1,4 +1,4 @@
-//! In-process decision-model inference owned by specdev-mcp
+//! In-process decision-model inference owned by specdev-server
 //! (tasks 0013/0017/0018). Runs TinyJev-0.6B — a Qwen3-0.6B backbone plus a
 //! pointer head — locally and returns probabilities only. No
 //! hosted APIs, no text generation; nothing here runs unless a caller asks.
@@ -79,7 +79,7 @@ impl Decide {
 
         let repo = hf_hub::Cache::from_env().model(MODEL_REPO.to_string());
         let manifest_file = repo.get("tinyjev.json").ok_or_else(|| {
-            Error::Decide("model absent; run specdev-mcp prepare".into())
+            Error::Decide("model absent; run specdev-server prepare".into())
         })?;
         let root = manifest_file
             .parent()
@@ -303,17 +303,8 @@ fn e(err: impl std::fmt::Display) -> Error {
 /// One-shot cached inference: a System One-shaped request on stdin
 /// (`{"state": "...", "questions": {...}}`), answers with probabilities on
 /// stdout. Exit 0 on answered decisions; 1 only on usage/load/parse errors.
-pub fn cli(device: &str, format: Format) -> Result<(), Error> {
+pub fn cli(device: DecideDevice, format: Format) -> Result<(), Error> {
     use std::io::Read;
-    let device = match device {
-        "cpu" => DecideDevice::Cpu,
-        "metal" => DecideDevice::Metal,
-        other => {
-            return Err(Error::Usage(format!(
-                "--device {other}: expected cpu or metal"
-            )));
-        }
-    };
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)

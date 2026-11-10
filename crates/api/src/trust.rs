@@ -1,19 +1,25 @@
-//! Which project a tool call is for. The client config sends the directory
-//! the agent was started in as `X-Specdev-Root: ${PWD}`; the server validates
-//! it strictly (never rewrites it) and serves only roots that `specdev init`
-//! listed in `~/.specdev/trusted.toml`. Read-only: nothing here creates
-//! `~/.specdev` or writes the trust file.
+//! Which project a request is for. The CLI sends its working directory in
+//! the [`ROOT_HEADER`](crate::ROOT_HEADER) header; the server serves only
+//! roots that `specdev init` listed in `~/.specdev/trusted.toml`, and picks
+//! the longest trusted root containing that directory. Nothing here writes
+//! the trust file; `specdev init` is its only writer.
+//!
+//! ```toml
+//! [[root]]
+//! path = "/Users/me/code/project"
+//! added = "2026-11-10"
+//! ```
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const HEADER: &str = "x-specdev-root";
+/// Trust file name inside [`crate::paths::home`].
+pub const TRUST_FILE: &str = "trusted.toml";
 
-const SNIPPET: &str = "add `\"headers\": {\"X-Specdev-Root\": \"${PWD}\"}` to this server's entry in your MCP client config (per-client syntax in docs/mcp.md)";
-
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Project {
+    /// FNV-1a 64 of the root path, 16 hex digits. An id, not a secret.
     pub id: String,
     pub name: String,
     pub root: PathBuf,
@@ -21,13 +27,11 @@ pub struct Project {
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum IdentityError {
-    #[error("missing X-Specdev-Root header; {SNIPPET}")]
+    #[error("missing specdev-root header; call the server through the specdev CLI")]
     Missing,
-    #[error("X-Specdev-Root header not expanded (got `{0}`); {SNIPPET}")]
-    NotExpanded(String),
-    #[error("X-Specdev-Root must be an absolute path (got `{0}`)")]
+    #[error("specdev-root must be an absolute path (got `{0}`)")]
     NotAbsolute(String),
-    #[error("X-Specdev-Root must not contain `.` or `..` (got `{0}`)")]
+    #[error("specdev-root must not contain `.` or `..` (got `{0}`)")]
     DotSegment(String),
     #[error("not trusted: run `specdev init` in {path} (trusted roots: {trusted})")]
     NotTrusted { path: String, trusted: String },
@@ -38,7 +42,7 @@ pub enum IdentityError {
 }
 
 #[derive(Deserialize)]
-struct TrustFile {
+struct File {
     #[serde(default)]
     root: Vec<Entry>,
 }
@@ -50,18 +54,12 @@ struct Entry {
 
 /// `~/.specdev/trusted.toml`; `SPECDEV_HOME` moves `~/.specdev`.
 pub fn trust_file() -> PathBuf {
-    let home = match std::env::var_os("SPECDEV_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".specdev"),
-    };
-    home.join("trusted.toml")
+    crate::paths::home().join(TRUST_FILE)
 }
 
-/// Trusted roots. A missing file means nothing is trusted yet. Read on every
-/// call, so `specdev init` takes effect without restarting the server.
+/// Trusted roots. A missing file means nothing is trusted yet. The server
+/// reads it on every request, so `specdev init` takes effect without a
+/// restart.
 pub fn load_trusted(file: &Path) -> Result<Vec<PathBuf>, IdentityError> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
@@ -75,27 +73,20 @@ pub fn load_trusted(file: &Path) -> Result<Vec<PathBuf>, IdentityError> {
             )));
         }
     };
-    let parsed: TrustFile = toml::from_str(&text).map_err(|err| {
+    let parsed: File = toml::from_str(&text).map_err(|err| {
         IdentityError::TrustFile(format!("{}: {err}", file.display()))
     })?;
     Ok(parsed.root.into_iter().map(|entry| entry.path).collect())
 }
 
 /// Resolve the header against the trusted roots: the project is the longest
-/// trusted root equal to or containing the header path.
+/// trusted root equal to or containing the header path. The path is checked
+/// strictly and never rewritten.
 pub fn resolve(
     header: Option<&str>,
     trusted: &[PathBuf],
 ) -> Result<Project, IdentityError> {
-    let raw = header.ok_or(IdentityError::Missing)?;
-    let value = raw.trim();
-    if value.is_empty()
-        || value.starts_with('$')
-        || value.contains("${")
-        || value.contains("{env:")
-    {
-        return Err(IdentityError::NotExpanded(raw.to_string()));
-    }
+    let value = header.ok_or(IdentityError::Missing)?.trim();
     if !value.starts_with('/') {
         return Err(IdentityError::NotAbsolute(value.to_string()));
     }
@@ -134,7 +125,7 @@ pub fn resolve(
 }
 
 /// FNV-1a 64 of the root path: stable across builds and Rust versions,
-/// unlike `DefaultHasher`. An id, not a security boundary.
+/// unlike `DefaultHasher`.
 fn project_id(root: &Path) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in root.as_os_str().as_encoded_bytes() {
@@ -157,7 +148,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("specdev");
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join("crates/mcp")).unwrap();
+        std::fs::create_dir_all(root.join("crates/server")).unwrap();
         Fixture { _tmp: tmp, root }
     }
 
@@ -172,7 +163,7 @@ mod tests {
         let exact = resolve(Some(&at(&f, "")), &trusted).unwrap();
         assert_eq!(exact.name, "specdev");
         assert_eq!(exact.root, f.root);
-        let sub = resolve(Some(&at(&f, "/crates/mcp")), &trusted).unwrap();
+        let sub = resolve(Some(&at(&f, "/crates/server")), &trusted).unwrap();
         assert_eq!(sub, exact);
         assert_eq!(exact.id.len(), 16);
     }
@@ -180,10 +171,10 @@ mod tests {
     #[test]
     fn longest_trusted_root_wins() {
         let f = fixture();
-        let inner = f.root.join("crates/mcp");
+        let inner = f.root.join("crates/server");
         std::fs::create_dir(inner.join(".git")).unwrap();
         let trusted = vec![f.root.clone(), inner.clone()];
-        let project = resolve(Some(&at(&f, "/crates/mcp")), &trusted).unwrap();
+        let project = resolve(Some(&at(&f, "/crates/server")), &trusted).unwrap();
         assert_eq!(project.root, inner);
     }
 
@@ -193,13 +184,7 @@ mod tests {
         let trusted = vec![f.root.clone()];
         let err = |value: Option<&str>| resolve(value, &trusted).unwrap_err();
         assert_eq!(err(None), IdentityError::Missing);
-        for unexpanded in ["${PWD}", "{env:PWD}", "$PWD", "", "  "] {
-            assert!(matches!(
-                err(Some(unexpanded)),
-                IdentityError::NotExpanded(_)
-            ));
-        }
-        for relative in ["specdev", "./specdev", "~/code/specdev"] {
+        for relative in ["specdev", "./specdev", "~/code/specdev", "$PWD", ""] {
             assert!(matches!(err(Some(relative)), IdentityError::NotAbsolute(_)));
         }
         for dotted in ["/a/../specdev", "/a/./specdev"] {

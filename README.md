@@ -7,7 +7,7 @@
 
 Specification-driven development for humans and coding agents.
 
-Keep agentic development grounded in Markdown specs: shared context, explicit task plans, and checked progress. A small CLI manages task state, an agent skill guides the workflow, and an optional local MCP server provides decision-model inference.
+Keep agentic development grounded in Markdown specs: shared context, explicit task plans, and checked progress. A small CLI manages task state, an agent skill guides the workflow, and an optional local server provides decision-model inference.
 
 ## Get started
 
@@ -48,20 +48,20 @@ The CLI manages task status, scope, and history while preserving task prose. It 
 
 Tasks follow `draft -> ready -> implement -> verify -> review -> approval -> done`, with a `fix` loop for failures or revisions. You approve the plan and accept the result; commands maintain the structured state. Small fixes can stay direct edits without a task file.
 
-## CLI and optional MCP server
+## CLI and optional server
 
 **`specdev`** works on local files without a server or model. The bundled skill teaches agents how to work with those specs and tasks.
 
-**`specdev-mcp`** runs separately and keeps a local decision model loaded across requests. It exposes `server_status` and `decide`; decision results include probabilities and confidence and remain advisory. The service binds to loopback and requires no token. Model downloads are explicit.
+**`specdev-server`** runs separately and keeps a local decision model loaded across requests. The CLI talks to it over HTTP + JSON on a Unix socket that only your user can open; there is no network port. Decision results include probabilities and confidence and remain advisory. Model downloads are explicit.
 
-See [MCP setup](docs/mcp.md) for installation, startup, and client configuration.
+See [server setup](docs/server.md) for installation, startup, and the API.
 
 ## Documentation
 
 - Website: [oiwn.github.io/specdev](https://oiwn.github.io/specdev/) (deployment prepared; first publication pending).
 - [CLI commands and task workflow](docs/commands.md)
 - [Configuration](docs/configuration.md)
-- [Local MCP server](docs/mcp.md)
+- [Local server](docs/server.md)
 - [Agent skill](skills/SKILL.md) and [workflow examples](references/examples.md)
 
 ## License

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/cli", "crates/mcp"]
+members = ["crates/api", "crates/cli", "crates/server"]
 default-members = ["crates/cli"]
 resolver = "3"
 
@@ -9,6 +9,6 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-[profile.mcp-release]
+[profile.server-release]
 inherits = "release"
 opt-level = 3

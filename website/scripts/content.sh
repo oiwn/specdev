@@ -19,4 +19,4 @@ stage() {
 stage getting-started 'Getting started' 'Install the CLI, set up a project, and point your agent at the specs.' 1
 stage commands 'Commands & workflow' 'Every command and the task pipeline from draft to done.' 2
 stage configuration 'Configuration' 'specdev.toml: task contract, acceptance defaults, scope, and quality limits.' 3
-stage mcp 'Local MCP server' 'Install and run specdev-mcp for local, advisory decision-model inference.' 4
+stage server 'Local server' 'Install and run specdev-server for local, advisory decision-model inference.' 4

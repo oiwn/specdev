@@ -12,22 +12,9 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use specdev_api::trust::TRUST_FILE as FILE;
 
 use crate::Error;
-
-const FILE: &str = "trusted.toml";
-
-#[derive(Deserialize)]
-struct TrustFile {
-    #[serde(default)]
-    root: Vec<Entry>,
-}
-
-#[derive(Deserialize)]
-struct Entry {
-    path: String,
-}
 
 /// What `offer` did; returned for tests and the caller's summary.
 #[derive(Debug, PartialEq)]
@@ -41,10 +28,7 @@ pub enum Outcome {
 
 /// `~/.specdev`, or `SPECDEV_HOME` when set.
 pub fn home() -> PathBuf {
-    match std::env::var_os("SPECDEV_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => crate::skill::home_dir().join(".specdev"),
-    }
+    specdev_api::paths::home()
 }
 
 /// The directory `init` runs in, spelled the way the shell sees it.
@@ -108,19 +92,9 @@ pub fn offer(
 }
 
 fn is_trusted(root: &Path, file: &Path) -> Result<bool, Error> {
-    let text = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(false);
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let parsed: TrustFile = toml::from_str(&text)
-        .map_err(|err| Error::Config(format!("{}: {err}", file.display())))?;
-    Ok(parsed
-        .root
-        .iter()
-        .any(|entry| Path::new(&entry.path) == root))
+    let trusted = specdev_api::trust::load_trusted(file)
+        .map_err(|err| Error::Config(err.to_string()))?;
+    Ok(trusted.iter().any(|entry| entry == root))
 }
 
 /// Append one `[[root]]` entry, creating `dir` (mode 0700) when missing.
@@ -205,8 +179,8 @@ mod tests {
         offer(second.path(), &dir, true, None).unwrap();
         let text = fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(text.starts_with("# my roots\n"));
-        let parsed: TrustFile = toml::from_str(&text).unwrap();
-        assert_eq!(parsed.root.len(), 2);
+        let trusted = specdev_api::trust::load_trusted(&dir.join(FILE)).unwrap();
+        assert_eq!(trusted.len(), 2);
     }
 
     #[test]
