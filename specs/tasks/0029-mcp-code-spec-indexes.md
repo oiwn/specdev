@@ -1,34 +1,38 @@
 ---
 id: 0029-mcp-code-spec-indexes
-status: draft
-scope: [Cargo.lock, crates/mcp, docs/mcp.md]
+status: ready
+scope: [Cargo.lock, crates/server, docs/server.md, crates/cli/src/main.rs, crates/cli/src/code.rs, crates/cli/tests/cli.rs]
 created: 2026-11-04
 source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
+grade: huge
 depends: [0028-mcp-project-storage]
 ---
 # Task: mcp code spec indexes
 
 ## Plan
 
-- [ ] Move the syn stats engine (`crates/cli/src/stats.rs`) into `crates/mcp/src/code/`; syn and proc-macro2 become MCP dependencies. Read `[stats.rust]` thresholds from the project's `specdev.toml`. The CLI copy stays until 0033 removes it.
-- [ ] Store code records keyed by project id in 0028's central SurrealDB: `file` (path, mtime, size, parse error) and `item` (kind, qualified name, signature, doc comment, span, metrics). Keep owned summaries only; syn trees are not `Send`.
-- [ ] Add name-based syntactic edges with RELATE (`contains`, `impl_for`, `uses`), labeled as syntax relations, not a type-resolved graph.
-- [ ] Refresh at request time: list files (`git ls-files -co --exclude-standard` in git, else a walk skipping `target/` and `.git/`), compare mtime + size, re-parse only changed files, delete vanished ones, record per-file parse errors.
-- [ ] Expose read-only tools with bounded results and freshness info: `code_stats` (replaces CLI `stats`), `code_outline`, `symbol_lookup`, `code_hotspots`. The project comes from 0035's automatic identity; no path argument per call.
-- [ ] Measure cold build, warm refresh, binary size, and RSS on this repo and one larger Rust project; update `docs/mcp.md`.
+- [ ] Copy the syn stats engine (`crates/cli/src/stats.rs`: `analyze`, `visit_file`, `FnVisitor`, the report types) into `crates/server/src/code/`; syn and proc-macro2 become server dependencies. Read `[stats.rust]` thresholds from the project's `specdev.toml`. The CLI copy stays until 0033 removes it.
+- [ ] Extend it with an outline visitor (items: kind, qualified name, signature, doc comment, span, metrics) and a call-edge visitor (caller item to callee name). Keep owned summaries only; syn trees are not `Send`.
+- [ ] Store records keyed by project id in 0028's in-memory SurrealDB: `file` (path, mtime, size, parse error), `item`, and `calls` edges, labeled as syntax relations, not a type-resolved graph.
+- [ ] Refresh at request time under one lock per project: list `.rs` files (`git ls-files -co --exclude-standard`, else a walk skipping `target/` and `.git/`), compare mtime + size, re-parse only changed files on `spawn_blocking`, delete vanished ones, record per-file parse errors. Concurrent requests wait for one refresh.
+- [ ] Endpoints `POST /v1/code/stats` (`{paths?}`, today's report shape), `/v1/code/outline` (`{path}`), and `/v1/code/graph` (`{name, direction: callers|callees, depth ≤ 3}`, `approximate: true`). Paths are root-relative and checked to stay inside the root. CLI commands `specdev code outline` and `specdev code graph` through 0041's client.
+- [ ] Tests: cache hit, refresh after an edit, deletion, parse error, two concurrent requests parse once (refresh counter in status), path escape rejected. Measure cold and warm refresh and RSS on this repo; update `docs/server.md`.
 
 ## Acceptance
 
 - [ ] `cargo fmt --all -- --check`
-- [ ] `cargo test --workspace --all-features`
-- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- [ ] `cargo build --workspace`
+- [ ] `cargo test --workspace`
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `specdev check`
 
 ## Manual checks
 
-- [ ] Operator reviews real task overlaps and source/spec lookup results against direct search, including worktree/branch changes.
+- [ ] Operator compares `specdev code outline` and `specdev code graph` answers on this repo with direct search.
 
 ## Context
+
+Direction 2026-11-10 (operator): the index stays as planned, but the four tools become service operations called through CLI commands over 0039's protocol, not MCP tools; MCP is removed in 0040. The CLI keeps `specdev stats` as a client of the service, so 0033 (removing it) is parked in `tmp/tasks/` and the "no thin client" decision below is superseded. 0027's findings decide which operations come first.
 
 User wants a useful file graph for overlapping tasks and an index of function names/docstrings. Concrete ideas: before concurrent work, identify overlapping declared scopes; before editing a function, find its definition/docs and related task evidence; when revisiting a restriction, find the historical spec decision with citations.
 
@@ -63,3 +67,14 @@ Move Rust AST stats into MCP with a SurrealDB-backed code index (symbols, docs, 
 - 2026-11-09 scope add crates/mcp — syn engine, SurrealDB code index, and tools live in the MCP crate; document the tools
 - 2026-11-09 scope add docs/mcp.md — syn engine, SurrealDB code index, and tools live in the MCP crate; document the tools
 - 2026-11-09 scope rm crates — narrowed to crates/mcp
+- 2026-11-10 scope rm crates/mcp — renamed in 0040
+- 2026-11-10 scope rm docs/mcp.md — renamed in 0040
+- 2026-11-10 scope add crates/server — code index endpoints and CLI code commands
+- 2026-11-10 scope add docs/server.md — code index endpoints and CLI code commands
+- 2026-11-10 scope add crates/cli/src/main.rs — code index endpoints and CLI code commands
+- 2026-11-10 scope add crates/cli/src/code.rs — code index endpoints and CLI code commands
+- 2026-11-10 scope add crates/cli/tests/cli.rs — code index endpoints and CLI code commands
+- 2026-11-10 set grade huge
+- 2026-11-10 draft approved: Approved 0039, 0040, 0041, 0028, 0029, 0033: close the protocol research on HTTP+JSON over a user-only Unix socket; replace MCP with an axum specdev-server on that socket (status, decide) and a shared specdev-api crate; add the CLI service feature (default on) with service status and decide; add the in-memory SurrealDB cache; move code stats, outline, and call graph to the server with CLI commands; make specdev stats a service call and drop syn from the CLI; scopes as listed in each task file.
+- 2026-11-10 advance draft → ready
+- 2026-11-10 scope approved: Cargo.lock, crates/server, docs/server.md, crates/cli/src/main.rs, crates/cli/src/code.rs, crates/cli/tests/cli.rs

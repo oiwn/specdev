@@ -4,7 +4,7 @@ status: draft
 scope: [.github/workflows/publish.yml, crates/cli, crates/mcp/Cargo.toml, skills, references, README.md]
 created: 2026-11-09
 source: User 2026-11-09: fix the publish workflow after the CLI/MCP split; install both binaries from crates.io
-depends: [0036-mcp-background-service, 0038-skill-specdev-feedback]
+depends: [0038-skill-specdev-feedback]
 ---
 # Task: fix publish workflow
 
@@ -15,7 +15,7 @@ depends: [0036-mcp-background-service, 0038-skill-specdev-feedback]
 - [ ] Rewrite `publish.yml` per crate: trigger on `crates/*/Cargo.toml` changes on `main` (plus manual dispatch); read each crate's version from its own manifest; check crates.io per crate; `cargo publish -p <crate>` only for new versions.
 - [ ] Test before publishing with `--workspace` on Linux and macOS (model-free tests, CPU build).
 - [ ] Tag and release per crate: `vX.Y.Z` for the CLI (continues existing tags), `specdev-mcp-vX.Y.Z` for the server. Re-runs stay safe: every step skips work already done.
-- [ ] README: end-user install from crates.io — `cargo install specdev`, `cargo install specdev-mcp` (`--features decide-metal` on macOS), `specdev-mcp prepare`, `serve`, and the client JSON with protocol `2026-07-28`.
+- [ ] README: end-user install from crates.io — `cargo install specdev`. Service install docs (`specdev-mcp` or its successor) wait for 0039's protocol choice.
 
 ## Acceptance
 
@@ -28,7 +28,7 @@ depends: [0036-mcp-background-service, 0038-skill-specdev-feedback]
 
 ## Context
 
-Found 2026-11-09: the workflow predates the CLI/MCP split. It watches the root `Cargo.toml`, which no longer has a `version` line, so it never triggers and would read an empty version; it publishes and tests only the default member (CLI); one `vX.Y.Z` tag can't serve two independently versioned crates. `cargo publish -p specdev --dry-run` fails on the five `include_str!` paths outside the crate. `specdev-mcp` packages fine (only a missing-repository warning). Only `specdev` 0.4.0 is on crates.io today. Publishing stays the operator's action: the workflow runs when the user merges a version bump. Runs last in the release 0.5 chain, after 0036 and 0038 (operator 2026-11-09), so it packages the final skill and tool set; the README install step extends 0036's docs rather than replacing them. Blocks release 0032. Takes over the release half of retired draft 0025: CLI and MCP version and release independently, with no lockstep unless a contract requires it, and CI stays model-free and Rust-only.
+Found 2026-11-09: the workflow predates the CLI/MCP split. It watches the root `Cargo.toml`, which no longer has a `version` line, so it never triggers and would read an empty version; it publishes and tests only the default member (CLI); one `vX.Y.Z` tag can't serve two independently versioned crates. `cargo publish -p specdev --dry-run` fails on the five `include_str!` paths outside the crate. `specdev-mcp` packages fine (only a missing-repository warning). Only `specdev` 0.4.0 is on crates.io today. Publishing stays the operator's action: the workflow runs when the user merges a version bump. Runs last in the release 0.5 chain, after 0038, so it packages the final skill. The 0036 background service now waits for 0039's protocol choice (operator 2026-11-10), so it no longer gates this task. Blocks release 0032. Takes over the release half of retired draft 0025: CLI and MCP version and release independently, with no lockstep unless a contract requires it, and CI stays model-free and Rust-only.
 
 ## Summary
 
@@ -45,3 +45,4 @@ Make both crates publishable and release them independently from one workflow; d
 - 2026-11-09 scope add references — per-crate release workflow, packageable embedded skill files, MCP crate metadata, end-user MCP install docs
 - 2026-11-09 scope add README.md — per-crate release workflow, packageable embedded skill files, MCP crate metadata, end-user MCP install docs
 - 2026-11-09 set depends 0036-mcp-background-service, 0038-skill-specdev-feedback
+- 2026-11-10 set depends 0038-skill-specdev-feedback

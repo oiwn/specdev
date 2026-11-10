@@ -30,7 +30,7 @@ source: session 2026-10-27: install via homebrew
 
 ## Context
 
-2026-11-04 follow-up: the agreed CLI/MCP split is in `specs/binaries.md`, with publishing in 0034 and the MCP background service in 0036 (0025 retired). Reconcile workspace build/install paths and per-binary release artifacts before implementing this draft; keep CLI installation lightweight and MCP/model setup opt-in.
+2026-11-04 follow-up: the agreed CLI/MCP split is in `specs/binaries.md`, with publishing in 0034 (0025 retired). 2026-11-10: the optional service formula waits for 0039's protocol and lifecycle choice (0036) and 0040's binary rename. Reconcile workspace build/install paths and per-binary release artifacts before implementing this draft; keep CLI installation lightweight and MCP/model setup opt-in.
 
 Source: user request 2026-10-27 ("install via homebrew or nix"); consumes the "Release binaries" idea from `specs/ideas.md`. The tap must be a separate repo — the user creates it; this repo ships the build pipeline and the formula source. Tarballs make install possible without a Rust toolchain, which is the point of both channels.
 

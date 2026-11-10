@@ -222,7 +222,17 @@ impl ServerHandler for Server {
     fn supported_protocol_versions(
         &self,
     ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
-        std::borrow::Cow::Owned(vec![rmcp::model::ProtocolVersion::V_2026_07_28])
+        // Newest first, so negotiation prefers it. Legacy revisions are
+        // served statelessly too (`legacy_session_mode(false)`), so most
+        // clients connect without pinning a protocol. 2024-11-05 predates
+        // Streamable HTTP and is left out.
+        use rmcp::model::ProtocolVersion;
+        std::borrow::Cow::Owned(vec![
+            ProtocolVersion::V_2026_07_28,
+            ProtocolVersion::V_2025_11_25,
+            ProtocolVersion::V_2025_06_18,
+            ProtocolVersion::V_2025_03_26,
+        ])
     }
 }
 
@@ -239,8 +249,14 @@ impl Server {
             Ok(project) => (Some(project), None),
             Err(error) => (None, Some(error.to_string())),
         };
+        // The revision this request uses, from its HTTP header.
+        let protocol = extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.headers.get("mcp-protocol-version"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let state = self.state.lock().unwrap();
-        json!({"version": env!("CARGO_PKG_VERSION"), "protocol": "2026-07-28", "capabilities": ["server_status", "decide"], "model": state.model, "device":state.device, "active":state.active, "model_loads":state.loads, "load_ms":state.load_ms, "queue_wait_ms":state.queue_wait_ms, "inference_ms":state.inference_ms, "error":state.error, "waiting": self.jobs.max_capacity() - self.jobs.capacity(), "project": project, "project_error": project_error}).to_string()
+        json!({"version": env!("CARGO_PKG_VERSION"), "protocol": protocol, "capabilities": ["server_status", "decide"], "model": state.model, "device":state.device, "active":state.active, "model_loads":state.loads, "load_ms":state.load_ms, "queue_wait_ms":state.queue_wait_ms, "inference_ms":state.inference_ms, "error":state.error, "waiting": self.jobs.max_capacity() - self.jobs.capacity(), "project": project, "project_error": project_error}).to_string()
     }
 
     #[tool(
@@ -426,8 +442,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
             Default::default(),
             rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+                // Every request is stateless, legacy ones included. Per-request
+                // protocol metadata stays optional: legacy clients don't send it.
                 .with_legacy_session_mode(false)
-                .with_stateless_protocol_metadata_required(true)
+                .with_stateless_protocol_metadata_required(false)
                 .with_json_response(true)
                 .with_max_request_body_bytes(65_536),
         );

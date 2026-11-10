@@ -4,7 +4,7 @@ status: draft
 scope: [docs/mcp.md, README.md, scripts/install-mcp.sh]
 created: 2026-11-09
 source: User 2026-11-09: install MCP and run it as a background process (launchd on macOS, systemd on Linux)
-depends: [0033-remove-cli-stats]
+depends: [0039-service-protocol-research]
 ---
 # Task: mcp background service
 
@@ -27,6 +27,8 @@ depends: [0033-remove-cli-stats]
 - [ ] Operator installs the service on their Mac, connects two clients, restarts the service, and both reconnect; uninstall leaves nothing running.
 
 ## Context
+
+Direction 2026-11-10 (operator): the background service is required. It now depends on 0039, which picks the socket path, permissions, and lifecycle the unit must set up; the `/mcp` check in `--status` becomes the new protocol's status call, and binary names follow 0040's rename. The old dependency on 0033 is dropped (0033 is parked in `tmp/tasks/`).
 
 Operator 2026-11-09: install the MCP and run it as a background process. Replaces the setup half of retired draft 0025 (dual binary workflow); its release half is in 0034, Nix/Homebrew stay in 0011/0012.
 
@@ -51,3 +53,4 @@ The script writes only `~/Library/LaunchAgents/dev.specdev.mcp.plist` or `~/.con
 - 2026-11-09 set depends 0033-remove-cli-stats
 - 2026-11-09 scope rm crates/mcp — service setup moves out of the binary into an install script
 - 2026-11-09 scope add scripts/install-mcp.sh — cargo-user install script writing the launchd/systemd unit
+- 2026-11-10 set depends 0039-service-protocol-research

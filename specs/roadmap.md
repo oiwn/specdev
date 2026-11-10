@@ -9,16 +9,19 @@ Committed future direction, in rough priority order. The task pipeline ("Dark Fa
 - **Nix flake** (task 0011): `flake.nix` + lock at the repo root; `nix run github:oiwn/specdev`.
 - **Homebrew tap** (task 0012): release workflow builds and attaches per-target tarballs + checksums; formula drafted here for the user's `oiwn/homebrew-tap` repo; `brew install oiwn/tap/specdev`. Consumes the "Release binaries" idea.
 - **Parallel-tasks design** (#21 item 5): a design task in `ctx.md` extending `factory.md` — entity/component registry (`[entity.cli]`, future `[entity.server]`), non-overlapping in-progress tasks, `plan`/graph waves for an external orchestrator. Entity shape (first-class scope unit vs path alias) decided inside the design.
-- **Local decision model** (#24): runtime proven by 0013/0017/0018; move Candle/TinyJev out of the CLI into the separate MCP binary. Application research 0026 must justify ranking (0015) and complexity hints (0016) before their plans are rewritten for the new boundary.
-- **Rust code stats** (#25): engine delivered in 0014; application research 0027 evaluates actual review/refactoring and symbol-index value, including CLI/MCP placement and useful inputs for 0016.
+- **Local decision model** (#24): runtime proven by 0013/0017/0018; Candle/TinyJev live in the separate service binary, called by the CLI. Application research 0026 must justify ranking (0015) and complexity hints (0016) before their plans are rewritten for the new boundary.
+- **Rust code stats** (#25): engine delivered in 0014; application research 0027 evaluates actual review/refactoring and symbol-index value, including what the service should index and useful inputs for 0016.
 
-## Small CLI and persistent MCP
+## Small CLI and local service
 
-Agreed 2026-11-04; contract and development sequence: `specs/binaries.md`. CLI and MCP are separate binaries with independent build/install/release workflows. Markdown remains authoritative; MCP owns heavy optional capabilities. Initial measurements and qualifications remain in research 0022.
+Agreed 2026-11-04, revised 2026-11-10; contract: `specs/binaries.md`. CLI and service are separate binaries with independent build/install/release workflows. Markdown remains authoritative. Agents call the `specdev` CLI; the CLI calls a local service for heavy work (code stats with a SurrealDB cache, AST, name-based call graph, TinyJev) and sends the project root with each request. MCP is no longer the main interface. Initial measurements remain in research 0022.
 
-- Done: 0023 slim CLI/workspace, 0024 MCP bootstrap with persistent inference.
-- Release 0.5, in order (operator 2026-11-09): 0035 automatic project identity (research first) → 0028 central SurrealDB at `~/.specdev/db` → 0029 syn code index with four code-quality tools → 0033 remove CLI `stats` → 0036 install script for the background service (launchd/systemd, outside the binary) → 0034 publish workflow, last → 0032 release. 0038 (skill: agents record specdev feedback in `specs/specdev.md`) lands before 0034. MCP tools are read-only. 0025 retired.
-- After 0.5: 0037 spec search and scope overlap; 0027 real-project trial of the index tools plus the collected `specs/specdev.md` feedback; 0026 TinyJev applications; 0011/0012 Nix and Homebrew (with `brew services`). 0030 evidence memory waits for the operator's call on writing tools.
+- Done: 0023 slim CLI/workspace, 0024 MCP bootstrap with persistent inference, 0035 project identity.
+- Now: 0039 picks the CLI-to-service protocol and lifecycle; 0027 runs on today's `specdev stats` and decides what the service indexes first.
+- Release 0.5: 0038 feedback skill → 0034 publish workflow → 0032 release.
+- After 0039: transport implementation (drafted by 0039) → 0040 remove MCP and rename the binary. Storage 0028 (SurrealDB) → code index 0029 → spec index 0037 and memory 0030. Background service 0036 (required) once 0039 fixes the socket and lifecycle. All of these are reached through CLI commands, not MCP tools.
+- Parked in `tmp/tasks/`: 0033 (removing CLI `stats`), since `stats` stays as a service client.
+- Later: 0026 TinyJev applications; 0011/0012 Nix and Homebrew.
 
 ## Later
 

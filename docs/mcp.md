@@ -26,7 +26,7 @@ These commands work in fish and POSIX shells. CPU is the default. Run in the for
 
 ## Connect a client
 
-The endpoint is `http://127.0.0.1:3847/mcp`. It binds only to loopback and requires no token. The server supports MCP protocol `2026-07-28`; older protocol revisions are unsupported.
+The endpoint is `http://127.0.0.1:3847/mcp`. It binds only to loopback and requires no token. The server prefers MCP protocol `2026-07-28` and also accepts the legacy revisions `2025-03-26` to `2025-11-25`, so clients connect without a protocol setting. Every request is served statelessly in both eras; `server_status` reports the revision a request used.
 
 The repository's [.mcp.json](../.mcp.json) contains this client configuration:
 
@@ -43,7 +43,7 @@ The repository's [.mcp.json](../.mcp.json) contains this client configuration:
 }
 ```
 
-Client configuration formats vary. Configure your client's HTTP transport with this endpoint and protocol; select the protocol explicitly where the client otherwise defaults to an older revision.
+Client configuration formats vary. Configure your client's HTTP transport with this endpoint; pinning `2026-07-28` is optional.
 
 ## Project identity
 
@@ -51,8 +51,8 @@ The server learns the project from the `X-Specdev-Root` header. Its value is the
 
 - Claude Code: `claude mcp add --scope user --transport http specdev http://127.0.0.1:3847/mcp --header 'X-Specdev-Root: ${PWD}'` (single quotes keep `${PWD}` literal). A project `.mcp.json` entry with the same name outranks the user entry; if it was declined at the approval prompt, remove `specdev` from `disabledMcpjsonServers` in `.claude/settings.local.json`.
 - Codex (`~/.codex/config.toml`, under `[mcp_servers.specdev]`): `env_http_headers = { "X-Specdev-Root" = "PWD" }`
-- opencode (`~/.config/opencode/opencode.jsonc`, under `"mcp"`): `"type": "remote"`, `"headers": { "X-Specdev-Root": "{env:PWD}" }`, and `"protocol": "2026-07-28"` (its default `legacy` is rejected)
-- Pi with `pi-mcp-adapter`: `"headers": { "X-Specdev-Root": "${PWD}" }`, plus `"protocolVersion": "modern"`
+- opencode (`~/.config/opencode/opencode.jsonc`, under `"mcp"`): `"type": "remote"` and `"headers": { "X-Specdev-Root": "{env:PWD}" }`; add `"protocol": "2026-07-28"` to use the modern revision (default `legacy` also works)
+- Pi with `pi-mcp-adapter`: `"headers": { "X-Specdev-Root": "${PWD}" }`; `"protocolVersion": "modern"` is optional
 - Crush: `"headers": { "X-Specdev-Root": "$PWD" }`
 
 The server serves only projects trusted with `specdev init`, which asks once per project and records the root in `~/.specdev/trusted.toml` (`SPECDEV_HOME` moves `~/.specdev`); `specdev init -y` trusts without asking. A project is a git root (it contains `.git`); a header naming a folder inside a trusted root resolves to that root.

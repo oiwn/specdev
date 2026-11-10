@@ -13,7 +13,7 @@ depends: [0018-decide-runtime]
 - [ ] Inventory actual decision points from `justfile`, the decide skill, tasks 0015/0016, and operator workflows; state the action each candidate improves and the information it needs.
 - [ ] Build a sourced, labeled evaluation set with operator-reviewed expectations; compare original/richer prompts against deterministic rules and the agent's existing judgment. Avoid tuning and evaluating on the same six smoke cases.
 - [ ] Measure accuracy, confidence/abstention coverage, errors, and full request versus warm inference latency; retain probabilities, input/model revisions, and observed outcomes. Evaluate task priority only with roadmap/dependency context and complexity only with meaningful source context.
-- [ ] Recommend useful applications or explicitly reject them; define a concise skill/tool usage contract and propose revised MCP-based plans for 0015/0016 only when evidence warrants them. Discuss workflow insights with the operator before adding them to ideas.
+- [ ] Recommend useful applications or explicitly reject them; define a concise skill/tool usage contract and propose revised service-based plans for 0015/0016 only when evidence warrants them. Discuss workflow insights with the operator before adding them to ideas.
 
 ## Acceptance
 
@@ -30,7 +30,7 @@ There was no dedicated application-research task: 0013/0017/0018 proved runtime/
 
 0022's six labeled acceptance/routing smoke probes matched 3/6 top labels, all below the skill's suggested 0.6 normalized-confidence threshold. Wrong examples: `looks good` labeled observable behavior; Candle/Metal gotcha and completed JSON/tests routed to current context. This does not establish representative accuracy or calibration. The current priority recipe lacks roadmap/dependency context and its rank loop does not sort. Approval/review classification cannot establish operator authorization.
 
-Findings and complete probe paths are in 0022. The new binary contract moves inference into MCP; useful application decisions remain advisory, visible, and evidence-driven. No new product feature, model fine-tuning, or automatic pipeline gate in this task. Preserve research observations here; add new persistent experiment files only after declaring their scope.
+Findings and complete probe paths are in 0022. Inference lives in the separate service binary (today `specdev-mcp`, whose `decide` tool works for running cases); the CLI-to-service protocol is researched in 0039. Useful application decisions remain advisory, visible, and evidence-driven. No new product feature, model fine-tuning, or automatic pipeline gate in this task. Preserve research observations here; add new persistent experiment files only after declaring their scope.
 
 ## Evaluation handoff
 
@@ -42,7 +42,7 @@ Findings and complete probe paths are in 0022. The new binary contract moves inf
 
 ## Summary
 
-Evaluate concrete TinyJev applications against simpler baselines and recommend evidence-supported MCP/skill usage.
+Evaluate concrete TinyJev applications against simpler baselines and recommend evidence-supported service/skill usage.
 
 ## Log
 

@@ -28,6 +28,8 @@ depends: [0028-mcp-project-storage]
 
 ## Context
 
+Direction 2026-11-10 (operator): memory stays as planned, but its operations are called through CLI commands over 0039's protocol, not MCP tools; MCP is removed in 0040.
+
 Operator rule 2026-11-09: MCP has no destructive or writing tools. remember/correct/forget write only MCP's own central store `~/.specdev/db` (0028), never project files, but they are still writing tools; get the operator's explicit decision on them before approving this draft.
 
 Agentic memory here is a deterministic lifecycle over evidence stored in embedded SurrealDB. Packaged SurrealDB Agent Memory has no supported in-process extraction/recall library; this task implements the smaller capability we need, without its separate service or provider-backed extraction stack. See 0022 and the linked official embedded-library limitation.

@@ -19,4 +19,4 @@ Release commits ac0b179 and 5efb3a2 are in; the user runs the release PR/merge h
 
 ## Next
 
-No task in progress; 0035 (MCP project identity) is done. MCP order is in `specs/roadmap.md` (Small CLI and persistent MCP). Next: user approves 0028 (one central SurrealDB at `~/.specdev/db`, rows keyed by 0035's project id); then 0029 → 0033 → 0036 → 0034 → 0032, with 0038 before 0034. Open from 0035: opencode not yet live-checked (needs `"protocol": "2026-07-28"`).
+No task in progress. Reapproach agreed 2026-11-10: the CLI calls a local service instead of agents calling MCP; Protocol agreed 2026-11-10: HTTP + JSON over a user-only Unix socket, axum server `specdev-server`, CLI `service` feature (default on) as the only client. Service chain: 0039 close research → 0040 server on the socket, MCP removed → 0041 CLI client → 0028 in-memory SurrealDB → 0029 code stats, outline, graph → 0033 CLI `stats` via the service. Operator commits between tasks. Next: user approves the batch, then 0039. Later: 0036 background service, 0037, 0030, 0027. Release 0.5 is 0038 → 0034 → 0032. opencode and Claude Code both connect to the current MCP (checked 2026-11-10).

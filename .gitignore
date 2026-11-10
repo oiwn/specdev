@@ -10,6 +10,9 @@
 __pycache__/
 *.pyc
 
+# misc
+tmp/
+
 # Website build output
 /website/content/
 /website/public/

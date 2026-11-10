@@ -90,6 +90,29 @@ impl Service {
         let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
         (status, serde_json::from_str(body).unwrap_or(Value::Null))
     }
+
+    /// A legacy-era request: no `_meta`, protocol only in the HTTP header.
+    fn call_legacy(
+        &self,
+        method: &str,
+        params: Value,
+        version: &str,
+        extra: &str,
+    ) -> (u16, Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let body =
+            json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params})
+                .to_string();
+        write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: {version}\r\n{extra}Content-Length: {}\r\n\r\n{body}", self.port, body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    }
 }
 
 impl Drop for Service {
@@ -212,4 +235,49 @@ fn project_comes_from_header_and_trust_file() {
             .unwrap()
             .contains("run `specdev init` in")
     );
+}
+
+#[test]
+fn legacy_clients_initialize_and_call_tools() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        tmp.path().join("trusted.toml"),
+        format!("[[root]]\npath = \"{}\"\n", root.display()),
+    )
+    .unwrap();
+    let service = Service::start_with_home(tmp.path());
+    for version in ["2025-03-26", "2025-06-18", "2025-11-25"] {
+        let (code, init) = service.call_legacy(
+            "initialize",
+            json!({"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "probe", "version": "0"}}),
+            version,
+            "",
+        );
+        assert_eq!(code, 200);
+        assert_eq!(init["result"]["protocolVersion"], version);
+    }
+    // A client older than Streamable HTTP is offered the newest legacy revision.
+    let (_, old) = service.call_legacy(
+        "initialize",
+        json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "probe", "version": "0"}}),
+        "2024-11-05",
+        "",
+    );
+    assert_eq!(old["result"]["protocolVersion"], "2025-11-25");
+
+    let (code, response) = service.call_legacy(
+        "tools/call",
+        json!({"name": "server_status", "arguments": {}}),
+        "2025-06-18",
+        &format!("X-Specdev-Root: {}\r\n", root.display()),
+    );
+    assert_eq!(code, 200);
+    let status: Value = serde_json::from_str(
+        response["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status["protocol"], "2025-06-18");
+    assert_eq!(status["project"]["name"], "proj");
 }

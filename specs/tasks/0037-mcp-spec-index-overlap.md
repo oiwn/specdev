@@ -28,6 +28,8 @@ depends: [0032-release-050]
 
 ## Context
 
+Direction 2026-11-10 (operator): stays as planned, but `spec_search` and `scope_overlap` become service operations called through CLI commands over 0039's protocol, not MCP tools; MCP is removed in 0040.
+
 Split from 0029 steps 6–7 on 2026-11-09 so the code index lands as one commit. Comes after release 0.5 (operator 2026-11-09). Use cases: before concurrent work, see which open tasks claim the same files; when revisiting a restriction, find the spec decision with a citation.
 
 0029's handoff applies: overlap of existing files gives witnesses, not proof that future globs are disjoint; shared dependencies are not automatically unsafe; results carry freshness and are bounded. 2026-11-04 baseline: drafts 0028/0029/0030 all claimed `crates`/`Cargo.lock`, which shows broad draft scopes, not a conflict algorithm. Scope parsing must not pull service or DB types into shared code; reuse by copying the small matcher if a shared crate is not worth it. Read-only tools; no embeddings.
