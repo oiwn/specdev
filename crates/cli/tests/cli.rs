@@ -1988,7 +1988,7 @@ fn run_with_socket(
     )
 }
 
-const STATUS_BODY: &str = r#"{"version":"0.1.0","api":"v1","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"0112b05bb7f02bc9","name":"proj","root":"/x/proj"},"project_error":null}"#;
+const STATUS_BODY: &str = r#"{"version":"0.1.0","api":"v1","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"0112b05bb7f02bc9","name":"proj","root":"/x/proj"},"project_error":null,"storage":{"engine":"mem","schema":1,"projects":2,"files":0,"items":0,"error":null}}"#;
 
 #[test]
 fn service_status_sends_the_root_header_and_renders() {
@@ -2014,6 +2014,10 @@ fn service_status_sends_the_root_header_and_renders() {
     );
     assert!(
         out.contains("project: proj (/x/proj, id 0112b05bb7f02bc9)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("storage: mem (schema 1), 2 projects, 0 files, 0 items"),
         "{out}"
     );
     let (out, _, code) = run_with_socket(

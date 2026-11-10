@@ -3,13 +3,13 @@
 
 ## Active
 
+- **0028-mcp-project-storage** — approval — mcp project storage (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0039-service-protocol-research** — approval — service protocol research (User 2026-11-10: drop MCP-first; specdev CLI calls a local service for heavy work (stats, SurrealDB cache, AST, call graph, TinyJev); research the protocol first)
 - **0040-remove-mcp** — approval — remove mcp (User 2026-11-10: get rid of MCP; CLI talks to the service over the protocol chosen in 0039; rename the binary)
 - **0041-cli-service-client** — approval — cli service client (User 2026-11-10: specdev CLI with a default feature proxies calls to the local service API over the Unix socket)
 
 ## Queue
 
-- **0028-mcp-project-storage** — ready — mcp project storage (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0029-mcp-code-spec-indexes** — ready — mcp code spec indexes (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0033-remove-cli-stats** — ready — remove cli stats (User 2026-11-09: move syn AST tree building into the MCP; remove specdev stats from the CLI)
 

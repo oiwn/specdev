@@ -13,20 +13,29 @@ use axum::{Json, Router};
 use specdev_api::trust::{self, IdentityError, Project};
 use specdev_api::v1::{self, DecideRequest, ErrorBody, ErrorDetail, code};
 
+use crate::store::Storage;
 use crate::worker::{DecideError, Inference};
 
 /// Request bodies above this are refused before parsing.
 const BODY_LIMIT: usize = 65_536;
 
-pub fn router(inference: Inference) -> Router {
+/// Shared by every route; both parts are cheap clones of shared handles.
+#[derive(Clone)]
+pub struct App {
+    pub inference: Inference,
+    pub storage: Storage,
+}
+
+pub fn router(app: App) -> Router {
     Router::new()
         .route(v1::STATUS, get(status))
         .route(v1::PROJECT, get(project))
+        .route(v1::PROJECT_RESET, post(reset))
         .route(v1::DECIDE, post(decide))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn(log))
-        .with_state(inference)
+        .with_state(app)
 }
 
 #[derive(Debug)]
@@ -147,15 +156,35 @@ fn resolve_project(headers: &HeaderMap) -> Result<Project, IdentityError> {
         .and_then(|trusted| trust::resolve(header, &trusted))
 }
 
+/// Resolve the project and record it in the cache. A cache failure is
+/// logged, never an identity error: the project is still known.
+async fn known_project(
+    app: &App,
+    headers: &HeaderMap,
+) -> Result<Project, IdentityError> {
+    let project = resolve_project(headers)?;
+    if let Ok(store) = app.storage.store()
+        && let Err(error) = store.touch(&project).await
+    {
+        tracing::warn!(%error, "project row not recorded");
+    }
+    Ok(project)
+}
+
+fn storage_error(message: String) -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::STORAGE_UNAVAILABLE,
+        message,
+    )
+}
+
 /// Status never fails on identity: it reports the project or why there is
 /// none, so the CLI can show both.
-async fn status(
-    State(inference): State<Inference>,
-    headers: HeaderMap,
-) -> Json<v1::Status> {
+async fn status(State(app): State<App>, headers: HeaderMap) -> Json<v1::Status> {
     let (project, project_error) = match headers.get(specdev_api::ROOT_HEADER) {
         None => (None, None),
-        Some(_) => match resolve_project(&headers) {
+        Some(_) => match known_project(&app, &headers).await {
             Ok(project) => (Some(project), None),
             Err(error) => (None, Some(error.to_string())),
         },
@@ -163,23 +192,39 @@ async fn status(
     Json(v1::Status {
         version: env!("CARGO_PKG_VERSION").into(),
         api: v1::API.into(),
-        model: inference.model(),
-        queue: inference.queue(),
+        model: app.inference.model(),
+        queue: app.inference.queue(),
         project,
         project_error,
+        storage: Some(app.storage.status().await),
     })
 }
 
-async fn project(headers: HeaderMap) -> Result<Json<Project>, ApiError> {
-    Ok(Json(resolve_project(&headers)?))
+async fn project(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Project>, ApiError> {
+    Ok(Json(known_project(&app, &headers).await?))
+}
+
+/// Drop the project's cached rows; they rebuild on the next request.
+async fn reset(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Project>, ApiError> {
+    let project = resolve_project(&headers)?;
+    let store = app.storage.store().map_err(storage_error)?;
+    store.reset(&project.id).await.map_err(storage_error)?;
+    tracing::info!(project = %project.id, "project cache reset");
+    Ok(Json(project))
 }
 
 async fn decide(
-    State(inference): State<Inference>,
+    State(app): State<App>,
     body: Result<Json<DecideRequest>, JsonRejection>,
 ) -> Result<Json<v1::DecideResponse>, ApiError> {
     let Json(request) = body?;
-    Ok(Json(inference.decide(request).await?))
+    Ok(Json(app.inference.decide(request).await?))
 }
 
 async fn not_found() -> ApiError {

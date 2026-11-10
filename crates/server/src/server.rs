@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::decide::DecideDevice;
+use crate::store::Storage;
 use crate::worker::{Config, Inference};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -140,6 +141,7 @@ async fn serve() -> Result<()> {
     };
     let path = specdev_api::paths::socket_path();
     let (listener, inode) = bind(&path)?;
+    let storage = Storage::open().await;
     let (inference, worker) = Inference::spawn(Config {
         device,
         capacity,
@@ -157,7 +159,8 @@ async fn serve() -> Result<()> {
     );
     // The router owns the only `Inference` handle. It drops when `serve`
     // returns, which closes the queue and lets the worker thread exit.
-    let served = axum::serve(listener, crate::http::router(inference))
+    let app = crate::http::App { inference, storage };
+    let served = axum::serve(listener, crate::http::router(app))
         .with_graceful_shutdown(shutdown_signal())
         .await;
     remove_own_socket(&path, inode);

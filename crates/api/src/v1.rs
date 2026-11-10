@@ -3,6 +3,8 @@
 //!
 //! - `GET /v1/status` → [`Status`]
 //! - `GET /v1/project` → [`Project`](crate::trust::Project) (needs the root header)
+//! - `POST /v1/project/reset` → [`Project`](crate::trust::Project): drops the
+//!   project's cached rows (needs the root header)
 //! - `POST /v1/decide` [`DecideRequest`] → [`DecideResponse`]
 //!
 //! Every error is an HTTP status plus an [`ErrorBody`].
@@ -14,6 +16,7 @@ use crate::trust::Project;
 
 pub const STATUS: &str = "/v1/status";
 pub const PROJECT: &str = "/v1/project";
+pub const PROJECT_RESET: &str = "/v1/project/reset";
 pub const DECIDE: &str = "/v1/decide";
 
 /// API generation reported by [`Status::api`].
@@ -30,6 +33,23 @@ pub struct Status {
     pub project: Option<Project>,
     /// Why there is no project; status itself never fails on identity.
     pub project_error: Option<String>,
+    /// The cache. Absent from servers older than the storage task.
+    #[serde(default)]
+    pub storage: Option<Storage>,
+}
+
+/// The in-memory cache: empty after every server start.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Storage {
+    /// `mem` (SurrealDB in memory).
+    pub engine: String,
+    pub schema: u32,
+    pub projects: u64,
+    pub files: u64,
+    pub items: u64,
+    /// Set when the store failed to open or to answer; the server keeps
+    /// serving and storage-backed routes answer 503.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +117,20 @@ pub mod code {
     pub const BUSY: &str = "busy";
     /// 503: the model is absent or failed to load.
     pub const MODEL_UNAVAILABLE: &str = "model_unavailable";
+    /// 503: the cache failed to open or to answer.
+    pub const STORAGE_UNAVAILABLE: &str = "storage_unavailable";
     /// 504: the request waited past the server deadline.
     pub const DEADLINE: &str = "deadline";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_from_a_server_without_storage_still_parses() {
+        let old = r#"{"version":"0.1.0","api":"v1","model":{"state":"absent","device":"cpu","active":false,"loads":0,"load_ms":0.0,"queue_wait_ms":0.0,"inference_ms":0.0,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":null,"project_error":null}"#;
+        let status: Status = serde_json::from_str(old).unwrap();
+        assert!(status.storage.is_none());
+    }
 }

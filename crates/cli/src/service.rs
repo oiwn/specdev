@@ -44,6 +44,7 @@ impl Report for StatusReport {
             queue,
             project,
             project_error,
+            storage,
         } = &self.status;
         let mut lines = vec![format!(
             "specdev-server {version} (api {api}) on {}",
@@ -77,6 +78,21 @@ impl Report for StatusReport {
             (None, Some(error)) => format!("project: none ({error})"),
             (None, None) => "project: none".to_string(),
         });
+        if let Some(storage) = storage {
+            lines.push(match &storage.error {
+                Some(error) => {
+                    format!("storage: {} failed ({error})", storage.engine)
+                }
+                None => format!(
+                    "storage: {} (schema {}), {} projects, {} files, {} items",
+                    storage.engine,
+                    storage.schema,
+                    storage.projects,
+                    storage.files,
+                    storage.items
+                ),
+            });
+        }
         lines.join("\n")
     }
 }

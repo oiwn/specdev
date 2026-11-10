@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 struct Server {
     child: Option<Child>,
     socket: PathBuf,
+    /// The server's stderr, shown when a request gets no reply.
+    log: PathBuf,
 }
 
 fn command(home: &Path) -> Command {
@@ -27,14 +29,16 @@ fn command(home: &Path) -> Command {
 impl Server {
     /// Start on `home/specdev-server.sock`; `home` also holds the trust file.
     fn start(home: &Path) -> Self {
+        let log = home.join("server.log");
         let child = command(home)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
         let mut server = Self {
             child: Some(child),
             socket: home.join("specdev-server.sock"),
+            log,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while UnixStream::connect(&server.socket).is_err() {
@@ -68,7 +72,12 @@ impl Server {
         .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
-        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let Some((head, body)) = response.split_once("\r\n\r\n") else {
+            panic!(
+                "no HTTP reply to {method} {path} (got {response:?}); server log:\n{}",
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            );
+        };
         let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
         (
             status,
@@ -215,11 +224,54 @@ fn project_comes_from_root_header_and_trust_file() {
 }
 
 #[test]
+fn storage_records_projects_and_reset_drops_one() {
+    let home = tempfile::TempDir::new().unwrap();
+    let roots = ["one", "two"].map(|name| home.path().join(name));
+    let mut trust = String::new();
+    for root in &roots {
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        trust.push_str(&format!("[[root]]\npath = \"{}\"\n", root.display()));
+    }
+    std::fs::write(home.path().join("trusted.toml"), trust).unwrap();
+    let server = Server::start(home.path());
+    let header = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let projects = || server.get("/v1/status", "").1["storage"]["projects"].clone();
+
+    let (_, body) = server.get("/v1/status", "");
+    assert_eq!(body["storage"]["engine"], "mem");
+    assert_eq!(body["storage"]["schema"], 1);
+    assert!(body["storage"]["error"].is_null());
+    assert_eq!(projects(), 0);
+
+    // Resolving a project records it once, however often it is asked for.
+    server.get("/v1/status", &header(&roots[0]));
+    server.get("/v1/project", &header(&roots[0]));
+    server.get("/v1/project", &header(&roots[1]));
+    assert_eq!(projects(), 2);
+
+    let (status, _, body) =
+        server.call("POST", "/v1/project/reset", &header(&roots[0]), "");
+    assert_eq!((status, body["name"].as_str()), (200, Some("one")));
+    assert_eq!(projects(), 1);
+
+    let other = home.path().join("other");
+    let (status, _, body) =
+        server.call("POST", "/v1/project/reset", &header(&other), "");
+    assert_eq!((status, error_code(&body)), (403, "untrusted"));
+}
+
+#[test]
 fn stale_socket_is_replaced_and_a_second_server_is_refused() {
     let home = tempfile::TempDir::new().unwrap();
     let socket = home.path().join("specdev-server.sock");
-    // A socket file nobody listens on, as a crashed server leaves behind.
-    drop(UnixListener::bind(&socket).unwrap());
+    // A crashed server: SIGKILL leaves the socket file with no listener.
+    // (Binding a listener in this test process instead is racy: on macOS a
+    // server spawned by a parallel test can inherit it before close-on-exec
+    // is set, keeping the "stale" socket alive.)
+    let mut crashed = Server::start(home.path());
+    let mut child = crashed.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
     assert!(socket.exists());
     let server = Server::start(home.path());
     assert_eq!(server.get("/v1/status", "").0, 200);

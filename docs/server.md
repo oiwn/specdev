@@ -47,13 +47,14 @@ Every error is an HTTP status plus `{"error": {"code": "...", "message": "..."}}
 - 404 `not_found`: unknown route; the CLI and server versions may not match.
 - 422 `invalid_request`: the body breaks a limit or rule.
 - 500 `internal`: inference failed on a loaded model.
-- 503 `busy` (with `Retry-After`): the decide queue is full. 503 `model_unavailable`: the model is absent or failed to load.
+- 503 `busy` (with `Retry-After`): the decide queue is full. 503 `model_unavailable`: the model is absent or failed to load. 503 `storage_unavailable`: the cache failed to open.
 - 504 `deadline`: the request waited past the server deadline.
 
 Routes:
 
 - `GET /v1/status`: version, API generation, model state (`absent`, `loading`, `ready`, `failed`), device, load count, timings, the decide queue, and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive during loading and inference.
 - `GET /v1/project`: the resolved project (id, name, root); needs the root header.
+- `POST /v1/project/reset`: drops the project's cached rows, which rebuild on the next request; needs the root header and returns the project.
 - `POST /v1/decide`: a state string plus up to 8 boolean, choice, or score questions; returns probabilities, the top answer, confidence, and a score for numeric options. Results are advisory; they do not authorize actions or change task state. Limits: 64 KiB body, 16 KiB state, 4 KiB instructions per question, 2 to 16 criteria.
 
 Check it by hand with curl:
@@ -65,6 +66,10 @@ curl --unix-socket ~/.specdev/specdev-server.sock -H 'content-type: application/
   -d '{"state":"tests pass","questions":{"ready":{"type":"boolean","instructions":"Is it ready?"}}}' \
   http://localhost/v1/decide
 ```
+
+## Cache
+
+The server keeps a cache in an in-memory SurrealDB (4.0.1, `kv-mem`). It starts empty on every start and writes nothing to disk or inside projects. Every row carries its project id, so projects never see each other's rows, even for the same relative paths. A project gets a row the first time a request resolves it. Status reports the engine, schema version, and project, file, and item counts; if the cache fails to open, the server keeps serving, status shows the error, and cache-backed routes answer 503 `storage_unavailable`. File and code rows arrive with the code index.
 
 ## Model loading and concurrency
 

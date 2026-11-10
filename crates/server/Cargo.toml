@@ -24,6 +24,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 specdev-api = { version = "0.1.0", path = "../api" }
+surrealdb = { version = "=4.0.1", default-features = false, features = ["kv-mem"] }
 
 [dev-dependencies]
 tempfile = "3"

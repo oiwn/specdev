@@ -30,7 +30,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - `crates/cli/src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
 - `skills/SKILL.md` — the shipped skill; `references/examples.md` — bundled examples.
 - `crates/api` (`specdev-api`) — the CLI/server contract: v1 bodies and route paths (`v1.rs`), `~/.specdev` and socket paths plus root-relative path checks (`paths.rs`), trusted roots and project resolution (`trust.rs`).
-- `crates/server` (`specdev-server`) — independently versioned service on a user-only Unix socket: `server.rs` (commands, env, socket bind/stale cleanup/shutdown), `http.rs` (axum `/v1` routes, error bodies), `worker.rs` (bounded queue, one inference thread), `decide.rs` (TinyJev/Candle). CPU always available; Metal is a package feature.
+- `crates/server` (`specdev-server`) — independently versioned service on a user-only Unix socket: `server.rs` (commands, env, socket bind/stale cleanup/shutdown), `http.rs` (axum `/v1` routes, error bodies), `worker.rs` (bounded queue, one inference thread), `store.rs` (in-memory SurrealDB cache, typed methods only), `decide.rs` (TinyJev/Candle). CPU always available; Metal is a package feature.
 - `crates/cli/tests/cli.rs` — end-to-end binary tests.
 
 ## Build & test
@@ -67,7 +67,7 @@ Keep the tree small; justify any addition in the change that adds it.
 - `clap`, `thiserror`. Frontmatter is a hand-written flat-YAML parser; no YAML crate.
 - `syn` + `proc-macro2` (span-locations) (0014) — Rust AST parsing for `specdev stats`; pure-Rust. Rejected: tree-sitter (C toolchain), rustc crates (unstable), hand lexer (fragile). syn's `printing` is on for `Spanned` (span lines).
 - Git: the `git` CLI, read-only; no `git2`/`gix` (C build, large tree, can diverge from the user's git). Revisit only for bulk history access or no-git environments; then prefer `gix`.
-- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` — server-only in-process TinyJev inference and explicit preparation. `axum` (`http1`, `json`, `tokio`) and `tokio` serve HTTP + JSON on a Unix socket and bound the work; `rmcp` was dropped with MCP (0040). `tracing-subscriber` (`fmt`, `ansi`; no regex `env-filter`) prints server logs. The CLI has none of these; it shares only `specdev-api` (serde, serde_json, toml, thiserror, all already in its tree).
+- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` — server-only in-process TinyJev inference and explicit preparation. `axum` (`http1`, `json`, `tokio`) and `tokio` serve HTTP + JSON on a Unix socket and bound the work; `rmcp` was dropped with MCP (0040). `tracing-subscriber` (`fmt`, `ansi`; no regex `env-filter`) prints server logs. `surrealdb` `=4.0.1` (default features off, `kv-mem`; BSL 1.1 core) is the in-memory cache for projects and the code index (0028); it adds about 5 to 6 minutes to a cold debug build. The CLI has none of these; it shares only `specdev-api` (serde, serde_json, toml, thiserror, all already in its tree).
 
 ## Gotchas / Knowledge
 
@@ -81,6 +81,8 @@ Keep the tree small; justify any addition in the change that adds it.
 - Workspace tests remain model-free. Inference rebuilds Qwen3 model state per call from shared weights because its cache reset is private. Metal requires both candle-core/metal and candle-nn/metal. Numerical parity was established; golden fixtures, parity runners and Python reference tooling were removed at the operator's request.
 - Server logs ignore `RUST_LOG` so a shell-wide setting doesn't flood them; use `SPECDEV_SERVER_LOG`.
 - macOS limits a socket path to 103 bytes; the server refuses longer paths with a hint to set `SPECDEV_SERVER_SOCKET`. The server's worker thread exits only after the router (the last `Inference` handle) drops, which `axum::serve` does on graceful shutdown.
+- SurrealDB recurses deeply: debug builds overflow tokio's 2 MiB thread stacks. The server builds its runtime with 8 MiB stacks (`STACK` in `main.rs`), and store tests run on a big-stack thread. Debug builds also print a harmless macOS linker note (`__eh_frame` over 16 MB).
+- Socket tests must not bind listeners in the test process: on macOS, close-on-exec is set after `socket()`, so a server spawned by a parallel test can inherit the listener. Make a stale socket by SIGKILLing a real server.
 - Log diagnostics have no line numbers (`LogEntry` doesn't keep its source line).
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
 - `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.
