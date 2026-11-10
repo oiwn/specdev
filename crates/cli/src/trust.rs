@@ -1,5 +1,5 @@
-//! Trusted project roots for `specdev-mcp`, kept in `~/.specdev/trusted.toml`
-//! (`SPECDEV_HOME` moves `~/.specdev`). `init` is the only writer; the MCP
+//! Trusted project roots for `specdev-server`, kept in `~/.specdev/trusted.toml`
+//! (`SPECDEV_HOME` moves `~/.specdev`). `init` is the only writer; the
 //! server reads the file and serves only the roots listed there.
 //!
 //! ```toml
@@ -49,7 +49,7 @@ pub fn project_root() -> Result<PathBuf, Error> {
     Ok(cwd)
 }
 
-/// Trust `root` for specdev-mcp unless it already is. `yes` trusts without
+/// Trust `root` for specdev-server unless it already is. `yes` trusts without
 /// asking; otherwise `input` answers the y/N prompt, and `None` (no terminal)
 /// skips with a hint, so agents running `init` never hang.
 pub fn offer(
@@ -60,7 +60,7 @@ pub fn offer(
 ) -> Result<Outcome, Error> {
     if !root.join(".git").exists() {
         println!(
-            "specdev-mcp trust: {} is not a git project root; skipped.",
+            "specdev-server trust: {} is not a git project root; skipped.",
             root.display()
         );
         return Ok(Outcome::NotGitRoot);
@@ -72,12 +72,12 @@ pub fn offer(
     if !yes {
         let Some(input) = input else {
             println!(
-                "specdev-mcp trust: {} is not trusted; run `specdev init` in a terminal (or `specdev init -y`) to let specdev-mcp read it.",
+                "specdev-server trust: {} is not trusted; run `specdev init` in a terminal (or `specdev init -y`) to let specdev-server read it.",
                 root.display()
             );
             return Ok(Outcome::NoTerminal);
         };
-        print!("Trust {} for specdev-mcp? [y/N] ", root.display());
+        print!("Trust {} for specdev-server? [y/N] ", root.display());
         std::io::stdout().flush()?;
         let mut answer = String::new();
         input.read_line(&mut answer)?;

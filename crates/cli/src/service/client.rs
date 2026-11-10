@@ -1,0 +1,189 @@
+//! A minimal HTTP/1.1 client for `specdev-server` over its Unix socket,
+//! std-only so the CLI carries no async runtime. One request per
+//! connection (`Connection: close`); the response is read to EOF.
+
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use specdev_api::v1::ErrorBody;
+
+use crate::Error;
+
+/// Covers the server's default 30 s decide deadline plus a model load.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
+
+pub struct Client {
+    socket: PathBuf,
+    root: PathBuf,
+    timeout: Duration,
+}
+
+impl Client {
+    /// The socket from `SPECDEV_SERVER_SOCKET` or `~/.specdev`, and this
+    /// process's working directory as the project root header.
+    pub fn from_env() -> Result<Self, Error> {
+        Ok(Self {
+            socket: specdev_api::paths::socket_path(),
+            root: crate::trust::project_root()?,
+            timeout: DEFAULT_TIMEOUT,
+        })
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        self.call("GET", path, None)
+    }
+
+    pub fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, Error> {
+        let body = serde_json::to_vec(body)
+            .map_err(|err| Error::Output(err.to_string()))?;
+        self.call("POST", path, Some(&body))
+    }
+
+    fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<T, Error> {
+        let (status, body) = self.exchange(method, path, body)?;
+        if (200..300).contains(&status) {
+            return serde_json::from_slice(&body).map_err(|err| {
+                Error::Service(format!(
+                    "specdev-server sent an unreadable response to {path}: {err}"
+                ))
+            });
+        }
+        Err(Error::Service(
+            match serde_json::from_slice::<ErrorBody>(&body) {
+                Ok(ErrorBody { error }) => {
+                    format!("specdev-server: {} ({})", error.message, error.code)
+                }
+                Err(_) => {
+                    format!("specdev-server answered HTTP {status} to {path}")
+                }
+            },
+        ))
+    }
+
+    /// Send one request and return the status and (de-chunked) body.
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        let mut stream = UnixStream::connect(&self.socket).map_err(|err| {
+            match err.kind() {
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+                    Error::Service(format!(
+                        "specdev-server is not running (no server at {}); start it with `specdev-server serve`",
+                        self.socket.display()
+                    ))
+                }
+                _ => self.io_error(err),
+            }
+        })?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        let root = self.root.to_str().ok_or_else(|| {
+            Error::Usage(format!("{} is not valid UTF-8", self.root.display()))
+        })?;
+        let body = body.unwrap_or_default();
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: {root}\r\n",
+            specdev_api::ROOT_HEADER
+        );
+        if method == "POST" {
+            request.push_str("Content-Type: application/json\r\n");
+        }
+        request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        stream
+            .write_all(request.as_bytes())
+            .and_then(|()| stream.write_all(body))
+            .map_err(|err| self.io_error(err))?;
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .map_err(|err| self.io_error(err))?;
+        parse_response(&response).ok_or_else(|| {
+            Error::Service(format!(
+                "specdev-server sent a malformed HTTP response to {path}"
+            ))
+        })
+    }
+
+    fn io_error(&self, err: std::io::Error) -> Error {
+        match err.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => Error::Service(format!(
+                "specdev-server did not answer within {} s",
+                self.timeout.as_secs()
+            )),
+            _ => Error::Service(format!(
+                "talking to specdev-server at {}: {err}",
+                self.socket.display()
+            )),
+        }
+    }
+}
+
+/// Status code and body of a complete HTTP/1.1 response.
+fn parse_response(response: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let split = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&response[..split]).ok()?;
+    let body = &response[split + 4..];
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    let chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    });
+    let body = if chunked {
+        dechunk(body)?
+    } else {
+        body.to_vec()
+    };
+    Some((status, body))
+}
+
+fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
+        let size_text = size_text.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_text, 16).ok()?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(data.get(..size)?);
+        data = data.get(size + 2..)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_and_chunked_responses() {
+        let plain = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+        assert_eq!(parse_response(plain), Some((200, b"{}".to_vec())));
+        let chunked = b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
+        assert_eq!(parse_response(chunked), Some((503, b"{\"a\":1}".to_vec())));
+        assert_eq!(parse_response(b"garbage"), None);
+    }
+}

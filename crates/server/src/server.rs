@@ -21,11 +21,12 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_SOCKET_PATH: usize = 103;
 
 const HELP: &str = "\
-specdev-server [serve|prepare|decide|--version]
+specdev-server [serve|prepare|--version]
 
 serve (default): serve the v1 API over the user-only Unix socket
 prepare: download the TinyJev model into the Hugging Face cache
-decide: one-shot inference on a JSON request from stdin (cached model only)
+
+Clients: the specdev CLI (`specdev service status`, `specdev decide`).
 
 Environment:
   SPECDEV_HOME                   moves ~/.specdev (socket and trust file)
@@ -35,7 +36,6 @@ Environment:
   SPECDEV_SERVER_QUEUE_CAPACITY  waiting decide requests, default 8 (1..1024)
   SPECDEV_SERVER_TIMEOUT_SECONDS decide deadline, default 30 (1..3600)
   SPECDEV_SERVER_LOG             stderr log filter, default info
-  SPECDEV_DECIDE_FORMAT          decide output: json (default), text, toon
   HF_HOME                        Hugging Face cache";
 
 pub async fn run() -> Result<()> {
@@ -48,7 +48,6 @@ pub async fn run() -> Result<()> {
         Some("--version" | "-V") => {
             println!("specdev-server {}", env!("CARGO_PKG_VERSION"));
         }
-        Some("decide") => decide_once()?,
         Some("prepare") => {
             init_logging()?;
             prepare()?;
@@ -87,17 +86,6 @@ fn env_number(
         );
     }
     Ok(value)
-}
-
-/// One-shot inference without a server; loads the cached model per run.
-fn decide_once() -> Result<()> {
-    let format = match std::env::var("SPECDEV_DECIDE_FORMAT").as_deref() {
-        Ok("text") => crate::output::Format::Text,
-        Ok("toon") => crate::output::Format::Toon,
-        _ => crate::output::Format::Json,
-    };
-    crate::decide::cli(device()?, format)?;
-    Ok(())
 }
 
 fn prepare() -> Result<()> {

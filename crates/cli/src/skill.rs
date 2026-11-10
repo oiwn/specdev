@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn bundled_extras_carry_frontmatter() {
         assert!(DECIDE_MD.contains("name: decide"));
-        assert!(DECIDE_MD.contains("specdev-mcp"));
+        assert!(DECIDE_MD.contains("specdev decide"));
         assert!(CODE_HEALTH_MD.contains("name: code-health"));
         assert!(CODE_HEALTH_MD.contains("specdev stats"));
     }

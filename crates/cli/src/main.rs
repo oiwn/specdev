@@ -12,6 +12,8 @@ mod md;
 mod output;
 mod quality;
 mod scan;
+#[cfg(feature = "service")]
+mod service;
 mod skill;
 mod stats;
 mod status;
@@ -35,6 +37,10 @@ enum Error {
     Diagnostic(#[from] diag::Diagnostic),
     #[error("check failed: {0} error(s)")]
     CheckFailed(usize),
+    /// specdev-server is unreachable or answered with an error.
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
+    #[error("{0}")]
+    Service(String),
 }
 
 #[derive(Parser)]
@@ -55,9 +61,9 @@ struct Cli {
 #[derive(Subcommand, Debug, PartialEq)]
 enum Commands {
     /// Scaffold specs/ directory with core spec files, then offer to trust
-    /// this git root for specdev-mcp (~/.specdev/trusted.toml)
+    /// this git root for specdev-server (~/.specdev/trusted.toml)
     Init {
-        /// Trust this directory for specdev-mcp without asking
+        /// Trust this directory for specdev-server without asking
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -103,6 +109,23 @@ enum Commands {
         #[command(subcommand)]
         command: TaskCommands,
     },
+    /// Talk to the local specdev-server
+    #[cfg(feature = "service")]
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommands,
+    },
+    /// Advisory TinyJev decision via specdev-server: a JSON request on stdin
+    /// ({"state": "...", "questions": {...}}), probabilities on stdout
+    #[cfg(feature = "service")]
+    Decide,
+}
+
+#[cfg(feature = "service")]
+#[derive(Subcommand, Debug, PartialEq)]
+enum ServiceCommands {
+    /// Server version, model state, queue, and this directory's project
+    Status,
 }
 
 #[derive(Subcommand, Debug, PartialEq)]
@@ -272,6 +295,12 @@ fn main() {
                 },
             }
         }
+        #[cfg(feature = "service")]
+        Commands::Service { command } => match command {
+            ServiceCommands::Status => service::status(format),
+        },
+        #[cfg(feature = "service")]
+        Commands::Decide => service::decide(format),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");

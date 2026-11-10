@@ -16,12 +16,15 @@ const GIT_HOOK_ENV: [&str; 3] = ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"];
 
 /// A command isolated from any enclosing repository: hook variables removed,
 /// and repository discovery stops at `cwd` (a tempdir is never inside one).
+/// The server socket points at a path that never exists, so no test reaches
+/// a real specdev-server; tests with a fake server override it.
 fn isolated(program: &str, cwd: &Path) -> Command {
     let mut cmd = Command::new(program);
     for var in GIT_HOOK_ENV {
         cmd.env_remove(var);
     }
     cmd.env("GIT_CEILING_DIRECTORIES", cwd.parent().unwrap_or(cwd))
+        .env("SPECDEV_SERVER_SOCKET", cwd.join("no-server.sock"))
         .current_dir(cwd);
     cmd
 }
@@ -1891,15 +1894,7 @@ fn stats_walks_this_repo_and_reports_parse_errors_gently() {
 }
 
 #[test]
-fn decide_is_removed_from_cli() {
-    let tmp = init_tmp();
-    let (_, err, code) = run(tmp.path(), &["decide"]);
-    assert_eq!(code, 2, "clap rejects the removed subcommand");
-    assert!(err.contains("unrecognized subcommand"), "got {err}");
-}
-
-#[test]
-fn sample_project_commands_work_with_mcp_unavailable() {
+fn sample_project_commands_work_without_a_server() {
     let project = init_tmp();
     // Each process runs in the disposable project rather than this repository.
     for args in [
@@ -1908,12 +1903,7 @@ fn sample_project_commands_work_with_mcp_unavailable() {
         vec!["task", "list", "--format", "json"],
         vec!["stats", ".", "--format", "json"],
     ] {
-        let output = isolated(BIN, project.path())
-            .args(args)
-            .env("SPECDEV_MCP_URL", "http://127.0.0.1:1/mcp")
-            .env_remove("SPECDEV_MCP_TOKEN")
-            .output()
-            .unwrap();
+        let output = isolated(BIN, project.path()).args(args).output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -1921,7 +1911,171 @@ fn sample_project_commands_work_with_mcp_unavailable() {
         );
         let _: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     }
-    let (_, err, code) = run(project.path(), &["decide"]);
-    assert_eq!(code, 2);
-    assert!(err.contains("unrecognized subcommand"));
+}
+
+/// A one-connection-per-reply fake specdev-server on a Unix socket. Each
+/// reply is `(status line, JSON body)`; the thread returns the raw requests.
+fn fake_server(
+    dir: &Path,
+    replies: Vec<(&'static str, String)>,
+) -> (std::path::PathBuf, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let socket = dir.join("fake.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, body) in replies {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) =
+                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                request.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut payload = vec![0; length];
+            reader.read_exact(&mut payload).unwrap();
+            request.push_str(&String::from_utf8(payload).unwrap());
+            requests.push(request);
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    (socket, handle)
+}
+
+fn run_with_socket(
+    cwd: &Path,
+    socket: &Path,
+    args: &[&str],
+    stdin: &str,
+) -> (String, String, i32) {
+    use std::io::Write;
+    let mut child = isolated(BIN, cwd)
+        .args(args)
+        .env("SPECDEV_SERVER_SOCKET", socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
+const STATUS_BODY: &str = r#"{"version":"0.1.0","api":"v1","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"0112b05bb7f02bc9","name":"proj","root":"/x/proj"},"project_error":null}"#;
+
+#[test]
+fn service_status_sends_the_root_header_and_renders() {
+    let tmp = TempDir::new().unwrap();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", STATUS_BODY.into()),
+            ("200 OK", STATUS_BODY.into()),
+        ],
+    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["service", "status"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("specdev-server 0.1.0 (api v1)"), "{out}");
+    assert!(
+        out.contains("model: ready on metal, loaded in 911 ms"),
+        "{out}"
+    );
+    assert!(
+        out.contains("queue: 0 waiting of 8, deadline 30 s"),
+        "{out}"
+    );
+    assert!(
+        out.contains("project: proj (/x/proj, id 0112b05bb7f02bc9)"),
+        "{out}"
+    );
+    let (out, _, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "status", "--format", "json"],
+        "",
+    );
+    assert_eq!(code, 0);
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["model"]["state"], "ready");
+    assert_eq!(json["socket"], socket.display().to_string());
+
+    let requests = server.join().unwrap();
+    assert!(requests[0].starts_with("GET /v1/status HTTP/1.1\r\n"));
+    let cwd = tmp.path().canonicalize().unwrap();
+    assert!(
+        requests[0].contains(&format!("specdev-root: {}\r\n", cwd.display())),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
+fn decide_posts_stdin_and_renders_answers() {
+    let tmp = TempDir::new().unwrap();
+    let answer = r#"{"answers":{"ready":{"probabilities":{"false":0.2,"true":0.8},"top":"true","confidence":0.6}}}"#;
+    let (socket, server) = fake_server(tmp.path(), vec![("200 OK", answer.into())]);
+    let request = r#"{"state":"tests pass","questions":{"ready":{"type":"boolean","instructions":"Ready?"}}}"#;
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["decide"], request);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "ready: true (0.80, conf 0.60)");
+    let sent = server.join().unwrap().remove(0);
+    assert!(sent.starts_with("POST /v1/decide HTTP/1.1\r\n"), "{sent}");
+    let body: serde_json::Value =
+        serde_json::from_str(sent.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["state"], "tests pass");
+    assert_eq!(body["questions"]["ready"]["type"], "boolean");
+}
+
+#[test]
+fn service_errors_are_clear() {
+    let tmp = TempDir::new().unwrap();
+    // No server at the default isolated socket.
+    let (_, err, code) = run(tmp.path(), &["service", "status"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("specdev-server is not running"), "{err}");
+    assert!(err.contains("specdev-server serve"), "{err}");
+
+    let busy = r#"{"error":{"code":"busy","message":"busy; retry later"}}"#;
+    let (socket, server) =
+        fake_server(tmp.path(), vec![("503 Service Unavailable", busy.into())]);
+    let request =
+        r#"{"state":"x","questions":{"q":{"type":"boolean","instructions":"?"}}}"#;
+    let (_, err, code) = run_with_socket(tmp.path(), &socket, &["decide"], request);
+    assert_eq!(code, 1);
+    assert!(err.contains("busy; retry later (busy)"), "{err}");
+    server.join().unwrap();
+
+    // A malformed request never reaches the server.
+    let (_, err, code) = run(tmp.path(), &["decide"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("stdin is not a JSON request"), "{err}");
 }

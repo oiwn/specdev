@@ -1,6 +1,5 @@
 mod decide;
 mod http;
-mod output;
 mod server;
 mod worker;
 
@@ -10,8 +9,6 @@ enum Error {
     Decide(String),
     #[error("{0}")]
     Usage(String),
-    #[error("{0}")]
-    Output(String),
 }
 
 #[tokio::main]

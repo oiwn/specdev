@@ -1,6 +1,6 @@
 # Local server
 
-`specdev-server` is optional and independent of the CLI's spec workflow. It keeps the TinyJev decision model loaded and serves it to the `specdev` CLI over HTTP + JSON on a Unix socket that only your user can open. Code stats, outline, and graph queries move here next; see `specs/binaries.md`.
+`specdev-server` is optional and independent of the CLI's spec workflow. It keeps the TinyJev decision model loaded and serves it to the `specdev` CLI over HTTP + JSON on a Unix socket that only your user can open. Code stats, outline, and graph queries move here next.
 
 ## Install and start
 
@@ -84,4 +84,6 @@ Each request is its own connection, and the server handles many at once. One wor
 
 At `info`, the log shows startup settings, model load start, finish, and failure, and one line per request with method, path, status, and time; decide lines add the question count and queue and inference times. Request content (state, questions) and the root header are never logged.
 
-The binary also provides `specdev-server decide` for one-shot JSON input on stdin. It loads cached weights for each run; use the server to reuse the loaded model. `SPECDEV_DECIDE_FORMAT` selects `json` (default), `text`, or `toon`.
+## From the CLI
+
+The `specdev` CLI (default `service` feature) is the client: `specdev service status` shows the server, model, queue, and the current project; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon. See [commands](commands.md#server-commands).

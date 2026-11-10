@@ -2275,7 +2275,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokenizers 0.21.4",
  "tokio",
- "toon-format",
  "tracing",
  "tracing-subscriber",
 ]

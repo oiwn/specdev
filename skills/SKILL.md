@@ -190,7 +190,7 @@ State commands already refuse changes that would fail `check`, so you don't need
 
 ## CLI tools
 
-- `specdev init` — scaffold `specs/` (overview, ctx, roadmap, ideas, cleanup, `tasks/`, `tasks/done/`), `specdev.toml`, and root `CHANGELOG.md`/`AGENTS.md` (append-aware). Safe to re-run. In a git root it also offers to trust the project for `specdev-mcp` (`~/.specdev/trusted.toml`); without a terminal it only prints a hint. Never pass `-y` (trust without asking) unless the user tells you to: trusting is the user's decision.
+- `specdev init` — scaffold `specs/` (overview, ctx, roadmap, ideas, cleanup, `tasks/`, `tasks/done/`), `specdev.toml`, and root `CHANGELOG.md`/`AGENTS.md` (append-aware). Safe to re-run. In a git root it also offers to trust the project for `specdev-server` (`~/.specdev/trusted.toml`); without a terminal it only prints a hint. Never pass `-y` (trust without asking) unless the user tells you to: trusting is the user's decision.
 - `specdev task new|list|show|index|advance|block|set|scope|done|approve` — the task pipeline above.
 - `specdev task approve <id> --note "<confirmed string>"` — the human's approval of a draft; required before `advance` to ready.
 - `specdev task advance <id> [--to <stage>]` — next step, or walk forward to a later stage in one call (every gate checked).

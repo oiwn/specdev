@@ -3,7 +3,7 @@ name: decide
 description: >
   Consult a local Jev-like decision model for small judgments — triage,
   priority, classification, routing, urgency or staleness checks — via
-  `specdev-mcp decide`. Probabilities and confidence are always shown and
+  `specdev decide`. Probabilities and confidence are always shown and
   decisions stay advisory. Experimental: log every use with its outcome to
   learn where the model genuinely helps.
 ---
@@ -40,7 +40,7 @@ forward pass; it does not think out loud and cannot look anything up.
 3. Call it — a JSON request on stdin, answers on stdout:
 
    ```bash
-   SPECDEV_DECIDE_FORMAT=toon specdev-mcp decide <<'EOF'
+   specdev decide --format toon <<'EOF'
    {
      "state": "issue #42: crash on startup when config file is missing",
      "questions": {
@@ -63,11 +63,12 @@ forward pass; it does not think out loud and cannot look anything up.
    EOF
    ```
 
-   Add `--device metal` on a `decide-metal` build. First call downloads the
-   model (1.2 GB, once); after that it runs offline. Prefer `--format toon`
-   (as above): it carries the same probabilities in far fewer tokens —
-   context is the budget. `--format text` gives one human-readable line per
-   question.
+   `specdev decide` asks the running `specdev-server`; if it isn't running,
+   the error says how to start it. Don't start it yourself unless the human
+   asks. Prefer `--format toon` (as above): it carries the same
+   probabilities in far fewer tokens — context is the budget.
+   `--format text` (the default) gives one human-readable line per
+   question; `specdev service status` shows whether the model is ready.
 
 4. Read the answer: per question, `probabilities` per option, `top`, and
    `confidence`; `score` is the expectation when options are levels.
@@ -132,4 +133,4 @@ skill graduates from experimental, and where fine-tuning would pay.
 ## Install
 
 Installed with every other skill by `specdev skill install [--local]`.
-Requires the separate inference binary: `cargo install --path crates/mcp --features decide-metal`. Run `specdev-mcp prepare` explicitly once. These examples use its offline test runner, loading cached weights for each invocation. Set `SPECDEV_MCP_DEVICE=metal` for Metal. For persistent shared inference, connect to the MCP service and call `decide` with the same state/questions request; use `server_status` for readiness. Never treat a probability as task approval.
+Requires a `specdev` built with the default `service` feature and the separate server: `cargo install --path crates/server --features decide-metal`, then `specdev-server prepare` once (explicit model download) and `env SPECDEV_SERVER_DEVICE=metal specdev-server serve`. The server keeps the model loaded and serves every `specdev decide` call over a user-only Unix socket. Never treat a probability as task approval.

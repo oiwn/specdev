@@ -18,12 +18,10 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::qwen3::{
     Config as Qwen3Config, Model as Qwen3Model,
 };
-use serde::Serialize;
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::Error;
-use crate::output::{self, Format, Report};
 
 const MODEL_REPO: &str = "AnkitAI/TinyJev-0.6B";
 
@@ -300,68 +298,6 @@ fn e(err: impl std::fmt::Display) -> Error {
     Error::Decide(err.to_string())
 }
 
-/// One-shot cached inference: a System One-shaped request on stdin
-/// (`{"state": "...", "questions": {...}}`), answers with probabilities on
-/// stdout. Exit 0 on answered decisions; 1 only on usage/load/parse errors.
-pub fn cli(device: DecideDevice, format: Format) -> Result<(), Error> {
-    use std::io::Read;
-    let mut input = String::new();
-    std::io::stdin()
-        .read_to_string(&mut input)
-        .map_err(|err| Error::Usage(format!("reading stdin: {err}")))?;
-    let request: Value = serde_json::from_str(&input).map_err(|err| {
-        Error::Usage(format!("stdin is not a JSON request: {err}"))
-    })?;
-    let state = request
-        .get("state")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::Usage("request needs a string \"state\"".into()))?;
-    let questions = request
-        .get("questions")
-        .filter(|q| q.is_object())
-        .ok_or_else(|| {
-            Error::Usage("request needs a \"questions\" object".into())
-        })?;
-
-    let decide = Decide::load(device)?;
-    let answers = decide.predict(state, questions)?;
-    let answers: serde_json::Map<String, Value> = answers
-        .into_iter()
-        .map(|(qid, probs)| (qid, answer_json(&probs)))
-        .collect();
-    output::emit(&DecideReport { answers }, format)
-}
-
-/// Offline runner output: per-question answers. JSON keeps the full shape
-/// (`{"answers": {qid: {probabilities, top, confidence, score?}}}`); text
-/// compresses to one line per question; toon is the compact agent format.
-#[derive(Serialize)]
-struct DecideReport {
-    answers: serde_json::Map<String, Value>,
-}
-
-impl Report for DecideReport {
-    fn text(&self) -> String {
-        let mut lines = Vec::new();
-        for (qid, answer) in &self.answers {
-            let top = answer["top"].as_str().unwrap_or("?");
-            let top_p = answer["probabilities"]
-                .get(top)
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let conf = answer["confidence"].as_f64().unwrap_or(0.0);
-            if let Some(score) = answer.get("score").and_then(Value::as_f64) {
-                lines.push(format!(
-                    "{qid}: {score:.2} (top {top} at {top_p:.2}, conf {conf:.2})"
-                ));
-            } else {
-                lines.push(format!("{qid}: {top} ({top_p:.2}, conf {conf:.2})"));
-            }
-        }
-        lines.join("\n")
-    }
-}
-
 /// One question's answer shape: per-option probabilities, the top option,
 /// confidence (TypeSafe choice formula), and the expectation when all option
 /// keys are numeric (score questions use "0".."n").
@@ -502,39 +438,5 @@ mod tests {
         ]);
         assert_eq!(score["score"], 1.0, "expectation 0*.25 + 1*.5 + 2*.25");
         assert_eq!(score["confidence"], 0.25);
-    }
-
-    #[test]
-    fn report_renders_each_format() {
-        use crate::output::{Format, render};
-        use serde_json::Map;
-        let mut answers = Map::new();
-        answers.insert(
-            "route".to_string(),
-            answer_json(&[("parser".to_string(), 0.8), ("docs".to_string(), 0.2)]),
-        );
-        answers.insert(
-            "severity".to_string(),
-            answer_json(&[
-                ("0".to_string(), 0.25),
-                ("1".to_string(), 0.5),
-                ("2".to_string(), 0.25),
-            ]),
-        );
-        let report = super::DecideReport { answers };
-
-        let text = render(&report, Format::Text).unwrap();
-        assert_eq!(
-            text,
-            "route: parser (0.80, conf 0.60)\nseverity: 1.00 (top 1 at 0.50, conf 0.25)",
-            "got {text}"
-        );
-
-        let json: serde_json::Value =
-            serde_json::from_str(&render(&report, Format::Json).unwrap()).unwrap();
-        assert_eq!(json["answers"]["route"]["top"], "parser");
-
-        let toon = render(&report, Format::Toon).unwrap();
-        assert!(toon.contains("route"), "got {toon}");
     }
 }

@@ -12,11 +12,22 @@ specdev skill check
 
 `init` creates missing spec files, `specdev.toml`, and root `CHANGELOG.md` and `AGENTS.md`. Existing files are preserved; the managed specdev section in `AGENTS.md` is added only once. Re-run `init` to restore missing scaffold files.
 
-When the directory is a git root that `specdev-mcp` doesn't trust yet, `init` asks `Trust <root> for specdev-mcp? [y/N]`; y records it in `~/.specdev/trusted.toml` (created on first use; `SPECDEV_HOME` moves it), n writes nothing. `init -y` trusts without asking. Without a terminal and without `-y`, `init` prints a hint instead of asking, and an already trusted project is not asked again. See [Project identity](mcp.md#project-identity).
+When the directory is a git root that `specdev-server` doesn't trust yet, `init` asks `Trust <root> for specdev-server? [y/N]`; y records it in `~/.specdev/trusted.toml` (created on first use; `SPECDEV_HOME` moves it), n writes nothing. `init -y` trusts without asking. Without a terminal and without `-y`, `init` prints a hint instead of asking, and an already trusted project is not asked again. See [Project identity](server.md#project-identity).
 
 Omit `--local` to install skills globally. After upgrading the CLI, reinstall the skills; `skill check` reports stale or modified installations. The main skill follows the Agent Skills format and includes examples and a configuration reference.
 
-To install the CLI from a checkout, run `cargo install --path crates/cli`. Default workspace builds select the CLI; it needs neither MCP nor model weights.
+To install the CLI from a checkout, run `cargo install --path crates/cli`. Default workspace builds select the CLI; it needs neither the server nor model weights. The default `service` feature adds the commands that call a running `specdev-server`; build with `--no-default-features` to leave them out.
+
+## Server commands
+
+These talk to a running `specdev-server` over its user-only Unix socket (see [server setup](server.md)). The CLI never starts the server; when it isn't running, they exit 1 with the command that starts it. Each call sends the current directory, so the server knows the project.
+
+```sh
+specdev service status                  # server version, model state, queue, this project
+specdev decide --format toon < q.json   # advisory TinyJev answers for a JSON request
+```
+
+`decide` reads `{"state": "...", "questions": {...}}` on stdin (boolean, choice, or score questions) and prints probabilities, the top answer, and confidence per question. A full queue is a "busy; retry later" error. Results are advisory; they never approve or change tasks.
 
 ## Task workflow
 

@@ -74,7 +74,7 @@ const SPEC_CORE_FILES: [&str; 5] = [
     "cleanup.md",
 ];
 
-/// Scaffold `specs/`, then offer to trust this directory for specdev-mcp.
+/// Scaffold `specs/`, then offer to trust this directory for specdev-server.
 /// The trust step runs on every `init`, also when specs/ is complete.
 pub fn run(yes: bool) -> Result<(), Error> {
     use std::io::IsTerminal;
