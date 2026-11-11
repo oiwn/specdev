@@ -1,6 +1,6 @@
 ---
 id: 0042-cli-call-log
-status: approval
+status: done
 scope: [crates/cli, crates/api, references/cli.md, docs/commands.md, crates/server, docs/server.md, references/config.md, docs/configuration.md, specs/binaries.md]
 created: 2026-11-11
 source: Operator 2026-11-11: log every specdev call per session for later analysis of how agents use the skills
@@ -61,3 +61,5 @@ Call log: every `specdev` call and `specdev-server` request is appended to `~/.s
 - 2026-11-11 advance in-progress/implement → in-progress/verify
 - 2026-11-11 advance in-progress/verify → in-progress/review
 - 2026-11-11 advance in-progress/review → approval
+- 2026-11-11 approved: Accepted 0042: CLI and server call log in ~/.specdev/logs/calls-YYYY-MM.jsonl with full arguments, decide input, status, errors, timing, and shared sessions; opt-out via SPECDEV_CALL_LOG=0 or [log] calls = false.
+- 2026-11-11 advance approval → done

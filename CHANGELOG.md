@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-11 — cli call log
+
+- Call log: every `specdev` call and `specdev-server` request is appended to `~/.specdev/logs/calls-YYYY-MM.jsonl` with full arguments, `decide` input, exit code or status, error text, timing, and a shared session (`SPECDEV_SESSION`, else the project root); off with `SPECDEV_CALL_LOG=0` or `[log] calls = false`.
+- Task `0042-cli-call-log`; source: Operator 2026-11-11: log every specdev call per session for later analysis of how agents use the skills
+
 ## 2026-11-11 — mcp project storage
 
 - Add one in-memory SurrealDB cache to `specdev-server`, with rows keyed by project id.
