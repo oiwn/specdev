@@ -90,6 +90,15 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 
 The global `--format json|toon` flag provides structured output for `check`, `task`, `fmt`, `scan`, `status`, `list`, and `stats`. `init` and `skill` support text output only.
 
+## Call log
+
+Every `specdev` call and every `specdev-server` request is appended as one JSON line to `~/.specdev/logs/calls-YYYY-MM.jsonl` (UTC month; `SPECDEV_HOME` moves it), for later analysis of how agents use specdev. CLI lines (`"source": "cli"`) hold the time, duration in ms, session, working directory, version, the full arguments including prose (`--reason`, `--note`, `--approval`), the `decide` request, the exit code, and the error or refusal text. Server lines (`"source": "server"`) hold method, path, status, duration, session, project root, the request body, and the error message of failed requests. Stdout is not recorded.
+
+- **Session:** `SPECDEV_SESSION` when set; otherwise the project directory. The CLI passes it to the server in the `specdev-session` header, so both sides of a call share it. Set `SPECDEV_SESSION` per agent session to tell sessions apart.
+- **Privacy:** the log keeps full arguments and request bodies. The directory is 0700 and the files 0600; nothing leaves the machine.
+- **Off:** `SPECDEV_CALL_LOG=0` (CLI and server) or `[log] calls = false` in `specdev.toml` (CLI, per project). A failed write never changes a command's output or exit code.
+- No rotation and no analysis command yet; the files are plain JSON lines.
+
 ## Working with an agent
 
 Start from `specs/overview.md` and `specs/ctx.md`. Use context for the current focus, shared constraints, task links, and the next action; keep detailed task plans in their task files. Ideas are possibilities; roadmap entries are work you've decided to pursue.

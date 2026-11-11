@@ -52,7 +52,7 @@ pub fn run(
         if normalized == content {
             report.unchanged += 1;
         } else {
-            fs::write(&path, normalized)?;
+            crate::lock::write_atomic(&path, normalized)?;
             report.changed.push(path.display().to_string());
         }
     }

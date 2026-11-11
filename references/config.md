@@ -94,6 +94,15 @@ max_words = 3000
 - **Kind tables** — `task` (open task files), `ctx`, `overview`, `changelog`; other `specs/*.md` get only the table rule. Metrics per file: lines, words, plan steps (tasks), scope entries (tasks).
 - **`[quality.task]` is the default grade** — limits for tasks that declare no grade.
 
+## `[log]` — the call log
+
+```toml
+[log]
+calls = true   # record every specdev call made in this project
+```
+
+- Calls go to `~/.specdev/logs/calls-YYYY-MM.jsonl` with full arguments; see `references/cli.md` (Call log). `false` stops it for this project; `SPECDEV_CALL_LOG=0` stops it everywhere. Turning it off is the user's choice: don't change it to hide calls.
+
 ## Grades — sizing tasks honestly
 
 A task declares its size with `specdev task set <id> grade <name>`; the name must exist as a `[quality.grade.<name>]` table or `check` errors. `tiny` and `huge` ship by default; defining a table with the same name replaces it, and other built-ins stay. Keys set in a grade win; the rest inherit from `[quality.task]`. A task file's grade sits in its frontmatter (`grade: huge`), visible at the draft review.

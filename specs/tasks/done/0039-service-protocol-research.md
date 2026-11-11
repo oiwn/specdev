@@ -1,6 +1,6 @@
 ---
 id: 0039-service-protocol-research
-status: approval
+status: done
 scope: [specs/tasks/0039-service-protocol-research.md, specs/binaries.md, specs/ideas.md]
 created: 2026-11-10
 source: User 2026-11-10: drop MCP-first; specdev CLI calls a local service for heavy work (stats, SurrealDB cache, AST, call graph, TinyJev); research the protocol first
@@ -86,3 +86,5 @@ Chose HTTP + JSON over a user-only Unix socket (axum `specdev-server`, CLI as th
 - 2026-11-10 advance in-progress/implement → in-progress/verify
 - 2026-11-10 advance in-progress/verify → in-progress/review
 - 2026-11-10 advance in-progress/review → approval
+- 2026-11-11 approved: Accepted 0039, 0040, 0041, 0028: HTTP + JSON over a user-only Unix socket chosen and specs/binaries.md rewritten; MCP replaced by specdev-server with the specdev-api crate; CLI service feature with service status and decide; in-memory SurrealDB cache with project rows and /v1/project/reset.
+- 2026-11-11 advance approval → done

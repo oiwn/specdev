@@ -84,4 +84,13 @@ length_warn = 60
 
 `specdev stats` flags functions at or above these thresholds. These are inspection signals and do not fail a check or justify a refactor by themselves.
 
+## Call log
+
+```toml
+[log]
+calls = true
+```
+
+Every `specdev` call is recorded in `~/.specdev/logs/calls-YYYY-MM.jsonl` (see [call log](commands.md#call-log)). `calls = false` stops recording calls made in this project; `SPECDEV_CALL_LOG=0` stops it everywhere.
+
 See the [agent configuration reference](../references/config.md) for further explanation and configuration recipes. MCP runtime settings are separate environment variables, documented in [MCP setup](mcp.md#settings).

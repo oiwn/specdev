@@ -1,10 +1,10 @@
 ---
 id: 0015-task-priority-ranking
 status: draft
-scope: [src/main.rs, src/decide.rs, src/config.rs, specdev.toml, tests/cli.rs, src/task/cmd.rs]
+scope: [specdev.toml, crates/cli/src/main.rs, crates/server/src/decide.rs, crates/cli/src/config.rs, crates/cli/tests/cli.rs, crates/cli/src/task/cmd.rs]
 created: 2026-10-31
 source: https://github.com/oiwn/specdev/issues/24
-depends: [0013-local-decision-model-spike, 0026-tinyjev-application-research, 0024-mcp-server-bootstrap]
+depends: [0013-local-decision-model-spike, 0024-mcp-server-bootstrap]
 ---
 # Task: task priority ranking
 
@@ -46,3 +46,14 @@ Issue #24, first of the two chokepoints (priority + complexity, both decided). F
 - 2026-10-31 scope add tests/cli.rs — decide module + config, task list --rank wiring, mocked e2e tests; firm up after the spike
 - 2026-10-31 scope add src/task/cmd.rs — task list lives in task/cmd.rs; --rank wiring lands there
 - 2026-11-04 set depends 0013-local-decision-model-spike, 0026-tinyjev-application-research, 0024-mcp-server-bootstrap
+- 2026-11-10 scope rm src/main.rs — workspace split (0023): old src/ paths moved under crates/
+- 2026-11-10 scope rm src/decide.rs — workspace split (0023): old src/ paths moved under crates/
+- 2026-11-10 scope rm src/config.rs — workspace split (0023): old src/ paths moved under crates/
+- 2026-11-10 scope rm tests/cli.rs — workspace split (0023): old src/ paths moved under crates/
+- 2026-11-10 scope rm src/task/cmd.rs — workspace split (0023): old src/ paths moved under crates/
+- 2026-11-10 scope add crates/cli/src/main.rs — workspace split (0023): old src/ paths moved under crates/; still gated on 0026, plan rewritten before approval
+- 2026-11-10 scope add crates/server/src/decide.rs — workspace split (0023): old src/ paths moved under crates/; still gated on 0026, plan rewritten before approval
+- 2026-11-10 scope add crates/cli/src/config.rs — workspace split (0023): old src/ paths moved under crates/; still gated on 0026, plan rewritten before approval
+- 2026-11-10 scope add crates/cli/tests/cli.rs — workspace split (0023): old src/ paths moved under crates/; still gated on 0026, plan rewritten before approval
+- 2026-11-10 scope add crates/cli/src/task/cmd.rs — workspace split (0023): old src/ paths moved under crates/; still gated on 0026, plan rewritten before approval
+- 2026-11-10 set depends 0013-local-decision-model-spike, 0024-mcp-server-bootstrap

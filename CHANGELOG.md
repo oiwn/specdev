@@ -11,6 +11,32 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-11 — mcp project storage
+
+- Add one in-memory SurrealDB cache to `specdev-server`, with rows keyed by project id.
+- Task `0028-mcp-project-storage`; source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
+
+## 2026-11-11 — cli service client
+
+- The CLI's default `service` feature talks to `specdev-server` over its Unix socket: `service status` and `decide`.
+- Task `0041-cli-service-client`; source: User 2026-11-10: specdev CLI with a default feature proxies calls to the local service API over the Unix socket
+
+## 2026-11-11 — remove mcp
+
+- Replace MCP with HTTP + JSON over a user-only Unix socket and rename the service to `specdev-server`.
+- Task `0040-remove-mcp`; source: User 2026-11-10: get rid of MCP; CLI talks to the service over the protocol chosen in 0039; rename the binary
+
+## 2026-11-11 — service protocol research
+
+- Chose HTTP + JSON over a user-only Unix socket (axum `specdev-server`, CLI as the only client), recorded the lifecycle and identity rules, and rewrote `specs/binaries.md` to that contract.
+- Task `0039-service-protocol-research`; source: User 2026-11-10: drop MCP-first; specdev CLI calls a local service for heavy work (stats, SurrealDB cache, AST, call graph, TinyJev); research the protocol first
+
+## 2026-11-10 — 0.4.0 — trust + papercuts (ctx task)
+
+- Closed tasks 0001–0010 (0.4.0 batch + skill-stale), 0013–0018 (decide spike, Metal unlock, decide runtime, rust code stats), 0020 experimental skills, 0021 decide formats, and 0022 MCP/memory research; each has its own entry below.
+- Moved to `specs/roadmap.md`: 0011 Nix flake and 0012 Homebrew tap (drafts, after release 0.5) and the parallel-tasks design (#21.5 + entity registry).
+- Decisions kept: distribution before the parallel-tasks design (2026-10-27). Decision-model work is Rust-native, in-process Candle + TinyJev, never hosted (2026-10-31); since 2026-11-04 it runs in the separate server binary (`specs/binaries.md`).
+
 ## 2026-11-10 — mcp project identity
 
 - Resolve the project for every MCP call from a client-config `X-Specdev-Root` header, serving only roots trusted through `specdev init`.

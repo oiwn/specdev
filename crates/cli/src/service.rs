@@ -102,6 +102,7 @@ impl Report for StatusReport {
 pub fn decide(format: Format) -> Result<(), Error> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
+    crate::calllog::record_stdin(&input);
     let request = parse_request(&input)?;
     let response: DecideResponse =
         Client::from_env()?.post(v1::DECIDE, &request)?;

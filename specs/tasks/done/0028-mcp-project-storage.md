@@ -1,6 +1,6 @@
 ---
 id: 0028-mcp-project-storage
-status: approval
+status: done
 scope: [Cargo.lock, crates/server, docs/server.md, crates/api, crates/cli/src/service.rs, crates/cli/tests/cli.rs]
 created: 2026-11-04
 source: User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning
@@ -46,7 +46,7 @@ depends: [0041-cli-service-client]
 
 ## Manual checks
 
-- [ ] Operator runs `specdev service status` from two projects and sees them as separate records, with `git status` clean in both.
+- [x] Operator runs `specdev service status` from two projects and sees them as separate records, with `git status` clean in both. — user: pasted `service status` from specdev (`project: specdev`, id 0112b05bb7f02bc9, `1 projects`) and exodata (`project: exodata`, id 17e560895d31eee9, `2 projects`), model ready on Metal; agent: `git status --porcelain` in exodata is empty.
 
 ## Context
 
@@ -112,3 +112,5 @@ Add one in-memory SurrealDB cache to `specdev-server`, with rows keyed by projec
 - 2026-11-10 advance in-progress/implement → in-progress/verify
 - 2026-11-10 advance in-progress/verify → in-progress/review
 - 2026-11-10 advance in-progress/review → approval
+- 2026-11-11 approved: Accepted 0039, 0040, 0041, 0028: HTTP + JSON over a user-only Unix socket chosen and specs/binaries.md rewritten; MCP replaced by specdev-server with the specdev-api crate; CLI service feature with service status and decide; in-memory SurrealDB cache with project rows and /v1/project/reset.
+- 2026-11-11 advance approval → done

@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -10,6 +11,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use specdev_api::calllog;
 use specdev_api::trust::{self, IdentityError, Project};
 use specdev_api::v1::{self, DecideRequest, ErrorBody, ErrorDetail, code};
 
@@ -235,19 +237,84 @@ async fn not_found() -> ApiError {
     )
 }
 
-/// One line per request: method, path, status, and time. Bodies and the
-/// root header stay out of logs.
+fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// One tracing line per request: method, path, status, and time; bodies and
+/// the root header stay out of it. The full request (body included) goes to
+/// the user-only call log instead (`specdev_api::calllog`).
 async fn log(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let started = Instant::now();
-    let response = next.run(request).await;
+    let ts_ms = calllog::now_ms();
+    let logging = calllog::enabled();
+    let root = header_text(request.headers(), specdev_api::ROOT_HEADER);
+    let session = header_text(request.headers(), calllog::SESSION_HEADER)
+        .or_else(|| root.clone());
+
+    let (request, body) = if logging {
+        let (parts, body) = request.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, BODY_LIMIT).await else {
+            return ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                code::BAD_REQUEST,
+                format!("request body exceeds {BODY_LIMIT} bytes"),
+            )
+            .into_response();
+        };
+        let text = (!bytes.is_empty())
+            .then(|| String::from_utf8_lossy(&bytes).into_owned());
+        (Request::from_parts(parts, Body::from(bytes)), text)
+    } else {
+        (request, None)
+    };
+
+    let mut response = next.run(request).await;
+    let status = response.status();
     tracing::info!(
         %method,
         path,
-        status = response.status().as_u16(),
+        status = status.as_u16(),
         ms = started.elapsed().as_millis() as u64,
         "request"
     );
+    if !logging {
+        return response;
+    }
+    let mut error = None;
+    if status.is_client_error() || status.is_server_error() {
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap_or_default();
+        error = Some(match serde_json::from_slice::<ErrorBody>(&bytes) {
+            Ok(ErrorBody { error }) => error.message,
+            Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        });
+        response = Response::from_parts(parts, Body::from(bytes));
+    }
+    let record = calllog::ServerCall {
+        source: "server",
+        ts_ms,
+        ms: started.elapsed().as_millis() as u64,
+        version: env!("CARGO_PKG_VERSION").into(),
+        session,
+        root,
+        method: method.to_string(),
+        path,
+        status: status.as_u16(),
+        request: body,
+        error,
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = calllog::append(&record) {
+            tracing::warn!(%error, "call log not written");
+        }
+    });
     response
 }

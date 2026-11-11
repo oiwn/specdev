@@ -9,12 +9,24 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use specdev_api::v1::ErrorBody;
+use specdev_api::v1::{ErrorBody, code};
 
 use crate::Error;
 
 /// Covers the server's default 30 s decide deadline plus a model load.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Attempts and pause for a `busy` server; the server asks for 1 s.
+const BUSY_TRIES: u32 = 10;
+const BUSY_WAIT: Duration = Duration::from_secs(1);
+
+/// A retryable 503: the queue was full. Other 503s (model absent,
+/// storage failed) won't fix themselves by waiting.
+fn is_busy(status: u16, body: &[u8]) -> bool {
+    status == 503
+        && serde_json::from_slice::<ErrorBody>(body)
+            .is_ok_and(|ErrorBody { error }| error.code == code::BUSY)
+}
 
 pub struct Client {
     socket: PathBuf,
@@ -57,7 +69,17 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<T, Error> {
-        let (status, body) = self.exchange(method, path, body)?;
+        // A full decide queue answers 503 `busy`: wait and retry a few
+        // times, so several agents calling at once all get an answer.
+        let mut tries = 0;
+        let (status, body) = loop {
+            let (status, reply) = self.exchange(method, path, body)?;
+            tries += 1;
+            if tries >= BUSY_TRIES || !is_busy(status, &reply) {
+                break (status, reply);
+            }
+            std::thread::sleep(BUSY_WAIT);
+        };
         if (200..300).contains(&status) {
             return serde_json::from_slice(&body).map_err(|err| {
                 Error::Service(format!(
@@ -101,9 +123,11 @@ impl Client {
             Error::Usage(format!("{} is not valid UTF-8", self.root.display()))
         })?;
         let body = body.unwrap_or_default();
+        let session = specdev_api::calllog::session(&self.root);
         let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: {root}\r\n",
-            specdev_api::ROOT_HEADER
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: {root}\r\n{}: {session}\r\n",
+            specdev_api::ROOT_HEADER,
+            specdev_api::calllog::SESSION_HEADER,
         );
         if method == "POST" {
             request.push_str("Content-Type: application/json\r\n");
@@ -185,5 +209,15 @@ mod tests {
         let chunked = b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
         assert_eq!(parse_response(chunked), Some((503, b"{\"a\":1}".to_vec())));
         assert_eq!(parse_response(b"garbage"), None);
+    }
+
+    #[test]
+    fn only_a_full_queue_is_retried() {
+        let busy = br#"{"error":{"code":"busy","message":"busy; retry later"}}"#;
+        let model = br#"{"error":{"code":"model_unavailable","message":"no"}}"#;
+        assert!(is_busy(503, busy));
+        assert!(!is_busy(503, model));
+        assert!(!is_busy(500, busy));
+        assert!(!is_busy(503, b"not json"));
     }
 }

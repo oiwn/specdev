@@ -34,14 +34,14 @@ A 3.x datastore opens without export, but community reports say the SurrealKV 3 
 ## Unchanged
 
 - Default block cache and memtable sizes still scale with host RAM (2.2 GB RSS measured in 0022). Explicit 64 MiB cache and 16 MiB memtable gave 87 MB; keep explicit limits.
-- No in-process Agent Memory library was found; the hosted Agent Memory product stays out of scope. Our own memory layer (0030) is still the path.
+- No in-process Agent Memory library was found; the hosted Agent Memory product stays out of scope. Our own memory layer (service track, "evidence memory") is still the path.
 - A security fix, RUSTSEC-2026-0454, is cited by a community PR as fixed by the 4.0 upgrade (unverified).
 
 ## Implications
 
 - Storage work: pin `surrealdb = "=4.0.1"` with default features off plus `kv-surrealkv`; create databases at compatibility level 4; bootstrap with `DEFINE TABLE ... IF NOT EXISTS`; drop and rebuild on schema mismatch instead of migrating.
 - Re-measure binary size with 4.0.1. 0022 measured roughly 106 MB for the stripped combined binary, before the model code was added.
-- Code and spec search (0029, 0037) and memory (0030) can use one-query full-text, vector, and graph search instead of a separate search engine.
+- Code and spec search and memory (service track units) can use one-query full-text, vector, and graph search instead of a separate search engine.
 - The cloud backend idea in `ideas.md` can use SurrealDB Earth or the remote SDK features (`protocol-ws`, `protocol-http`); check their binary size against embedded-only.
 
 ## Sources

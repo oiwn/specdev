@@ -25,6 +25,9 @@ fn isolated(program: &str, cwd: &Path) -> Command {
     }
     cmd.env("GIT_CEILING_DIRECTORIES", cwd.parent().unwrap_or(cwd))
         .env("SPECDEV_SERVER_SOCKET", cwd.join("no-server.sock"))
+        // Never write to the real ~/.specdev; call-log tests opt back in.
+        .env("SPECDEV_CALL_LOG", "0")
+        .env_remove("SPECDEV_SESSION")
         .current_dir(cwd);
     cmd
 }
@@ -2068,18 +2071,268 @@ fn service_errors_are_clear() {
     assert!(err.contains("specdev-server is not running"), "{err}");
     assert!(err.contains("specdev-server serve"), "{err}");
 
+    // A full queue is retried after the server's 1 s hint.
     let busy = r#"{"error":{"code":"busy","message":"busy; retry later"}}"#;
-    let (socket, server) =
-        fake_server(tmp.path(), vec![("503 Service Unavailable", busy.into())]);
+    let answer = r#"{"answers":{"q":{"probabilities":{"false":0.2,"true":0.8},"top":"true","confidence":0.6}}}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("503 Service Unavailable", busy.into()),
+            ("200 OK", answer.into()),
+        ],
+    );
     let request =
         r#"{"state":"x","questions":{"q":{"type":"boolean","instructions":"?"}}}"#;
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["decide"], request);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "q: true (0.80, conf 0.60)");
+    assert_eq!(server.join().unwrap().len(), 2, "one retry");
+
+    // Other 503s are not retried.
+    let absent =
+        r#"{"error":{"code":"model_unavailable","message":"model absent"}}"#;
+    let second = TempDir::new().unwrap();
+    let (socket, server) = fake_server(
+        second.path(),
+        vec![("503 Service Unavailable", absent.into())],
+    );
     let (_, err, code) = run_with_socket(tmp.path(), &socket, &["decide"], request);
     assert_eq!(code, 1);
-    assert!(err.contains("busy; retry later (busy)"), "{err}");
+    assert!(err.contains("model absent (model_unavailable)"), "{err}");
     server.join().unwrap();
 
     // A malformed request never reaches the server.
     let (_, err, code) = run(tmp.path(), &["decide"]);
     assert_eq!(code, 1);
     assert!(err.contains("stdin is not a JSON request"), "{err}");
+}
+
+/// Several agents in one checkout: parallel `task new` gets distinct
+/// numbers, and parallel state changes all land in the index.
+#[test]
+fn parallel_task_commands_neither_collide_nor_lose_updates() {
+    let tmp = init_tmp();
+    let spawn_all = |args: &dyn Fn(usize) -> Vec<String>| {
+        let children: Vec<_> = (0..8)
+            .map(|i| {
+                isolated(BIN, tmp.path())
+                    .args(args(i))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+
+    spawn_all(&|i| vec!["task".into(), "new".into(), format!("job-{i}")]);
+    let dir = tmp.path().join("specs/tasks");
+    let mut seqs: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("-job-"))
+        .map(|name| name[..4].to_string())
+        .collect();
+    seqs.sort();
+    let expected: Vec<String> = (1..=8).map(|n| format!("{n:04}")).collect();
+    assert_eq!(seqs, expected, "every task got its own number");
+
+    spawn_all(&|i| {
+        ["task", "block", &format!("job-{i}"), "--reason", "parallel"]
+            .map(String::from)
+            .to_vec()
+    });
+    let index = fs::read_to_string(dir.join("_index.md")).unwrap();
+    let blocked = index.split("## Blocked").nth(1).unwrap_or_default();
+    for i in 0..8 {
+        assert!(blocked.contains(&format!("job-{i}")), "job-{i}:\n{index}");
+    }
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "temp files left behind");
+}
+
+/// Run with the call log on, writing under `home`.
+fn run_logged(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (String, String, i32) {
+    let output = isolated(BIN, cwd)
+        .args(args)
+        .env_remove("SPECDEV_CALL_LOG")
+        .env("SPECDEV_HOME", home)
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
+/// Every call-log line under `home`, parsed.
+fn call_log(home: &Path) -> Vec<serde_json::Value> {
+    let Ok(entries) = fs::read_dir(home.join("logs")) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for entry in entries {
+        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+        lines.extend(text.lines().map(|line| serde_json::from_str(line).unwrap()));
+    }
+    lines
+}
+
+#[test]
+fn call_log_records_whole_calls_with_prose_and_timing() {
+    let tmp = init_tmp();
+    let home = TempDir::new().unwrap();
+    run_logged(tmp.path(), home.path(), &["task", "new", "x"], &[]);
+    let (_, err, code) = run_logged(
+        tmp.path(),
+        home.path(),
+        &["task", "block", "x", "--reason", "why it waits"],
+        &[("SPECDEV_SESSION", "abc")],
+    );
+    assert_eq!(code, 0, "{err}");
+    let log = call_log(home.path());
+    assert_eq!(log.len(), 2, "{log:?}");
+    let project = tmp.path().canonicalize().unwrap().display().to_string();
+    assert_eq!(log[0]["source"], "cli");
+    assert_eq!(log[0]["argv"], serde_json::json!(["task", "new", "x"]));
+    assert_eq!(
+        log[0]["session"],
+        project.as_str(),
+        "falls back to the root"
+    );
+    assert_eq!(log[0]["exit"], 0);
+    assert!(log[0]["ms"].is_u64() && log[0]["ts_ms"].is_u64());
+    assert!(log[0].get("error").is_none());
+    assert_eq!(log[1]["argv"][4], "why it waits", "prose kept");
+    assert_eq!(log[1]["session"], "abc");
+
+    let path = fs::read_dir(home.path().join("logs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("calls-") && name.ends_with(".jsonl"),
+        "{name}"
+    );
+}
+
+#[test]
+fn call_log_records_refusals_and_bad_flags() {
+    let tmp = init_tmp();
+    let home = TempDir::new().unwrap();
+    run_logged(tmp.path(), home.path(), &["task", "new", "x"], &[]);
+    let (_, err, code) =
+        run_logged(tmp.path(), home.path(), &["task", "advance", "x"], &[]);
+    assert_eq!(code, 1);
+    let (_, _, bad) =
+        run_logged(tmp.path(), home.path(), &["task", "new", "--nope"], &[]);
+    assert_eq!(bad, 2);
+    let log = call_log(home.path());
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log[1]["exit"], 1);
+    let refusal = log[1]["error"].as_str().unwrap();
+    assert!(err.contains(refusal), "{refusal} / {err}");
+    assert_eq!(log[1]["kind"], "usage");
+    assert_eq!(log[2]["kind"], "clap");
+    assert_eq!(log[2]["exit"], 2);
+    assert!(log[2]["error"].as_str().unwrap().contains("--nope"));
+}
+
+#[test]
+fn call_log_opt_outs_and_write_failures() {
+    let tmp = init_tmp();
+    let home = TempDir::new().unwrap();
+    run_logged(
+        tmp.path(),
+        home.path(),
+        &["task", "list"],
+        &[("SPECDEV_CALL_LOG", "0")],
+    );
+    assert!(call_log(home.path()).is_empty(), "env opt-out");
+
+    let config = tmp.path().join("specdev.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{original}\n[log]\ncalls = false\n")).unwrap();
+    let (_, err, code) =
+        run_logged(tmp.path(), home.path(), &["task", "list"], &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(call_log(home.path()).is_empty(), "config opt-out");
+    fs::write(&config, original).unwrap();
+
+    // A regular file where the log directory should go: logging fails,
+    // the command doesn't.
+    let blocked = home.path().join("blocked");
+    fs::write(&blocked, "").unwrap();
+    let (_, err, code) = run_logged(tmp.path(), &blocked, &["task", "list"], &[]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn call_log_keeps_decide_stdin_and_sends_the_session() {
+    let tmp = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let answer = r#"{"answers":{"q":{"probabilities":{"false":0.2,"true":0.8},"top":"true","confidence":0.6}}}"#;
+    let (socket, server) = fake_server(tmp.path(), vec![("200 OK", answer.into())]);
+    let request =
+        r#"{"state":"x","questions":{"q":{"type":"boolean","instructions":"?"}}}"#;
+    let mut child = isolated(BIN, tmp.path())
+        .arg("decide")
+        .env_remove("SPECDEV_CALL_LOG")
+        .env("SPECDEV_HOME", home.path())
+        .env("SPECDEV_SESSION", "s1")
+        .env("SPECDEV_SERVER_SOCKET", &socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let sent = server.join().unwrap().remove(0);
+    assert!(sent.contains("specdev-session: s1\r\n"), "{sent}");
+    let log = call_log(home.path());
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0]["stdin"], request);
 }

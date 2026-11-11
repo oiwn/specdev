@@ -3,15 +3,7 @@
 
 ## Active
 
-- **0028-mcp-project-storage** — approval — mcp project storage (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
-- **0039-service-protocol-research** — approval — service protocol research (User 2026-11-10: drop MCP-first; specdev CLI calls a local service for heavy work (stats, SurrealDB cache, AST, call graph, TinyJev); research the protocol first)
-- **0040-remove-mcp** — approval — remove mcp (User 2026-11-10: get rid of MCP; CLI talks to the service over the protocol chosen in 0039; rename the binary)
-- **0041-cli-service-client** — approval — cli service client (User 2026-11-10: specdev CLI with a default feature proxies calls to the local service API over the Unix socket)
-
-## Queue
-
-- **0029-mcp-code-spec-indexes** — ready — mcp code spec indexes (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
-- **0033-remove-cli-stats** — ready — remove cli stats (User 2026-11-09: move syn AST tree building into the MCP; remove specdev stats from the CLI)
+- **0042-cli-call-log** — approval — cli call log (Operator 2026-11-11: log every specdev call per session for later analysis of how agents use the skills)
 
 ## Draft
 
@@ -19,14 +11,6 @@
 - **0012-homebrew-tap** — draft — homebrew tap (session 2026-10-27: install via homebrew)
 - **0015-task-priority-ranking** — draft — task priority ranking (https://github.com/oiwn/specdev/issues/24)
 - **0016-task-complexity-hint** — draft — task complexity hint (https://github.com/oiwn/specdev/issues/24)
-- **0026-tinyjev-application-research** — draft — tinyjev application research (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
-- **0027-ast-stats-application-research** — draft — ast stats application research (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
-- **0030-mcp-evidence-memory** — draft — mcp evidence memory (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
-- **0032-release-050** — draft — release 050 (User 2026-11-08: prepare release 0.5)
-- **0034-fix-publish-workflow** — draft — fix publish workflow (User 2026-11-09: fix the publish workflow after the CLI/MCP split; install both binaries from crates.io)
-- **0036-mcp-background-service** — draft — mcp background service (User 2026-11-09: install MCP and run it as a background process (launchd on macOS, systemd on Linux))
-- **0037-mcp-spec-index-overlap** — draft — mcp spec index overlap (User 2026-11-09: split spec search and task scope overlap out of 0029)
-- **0038-skill-specdev-feedback** — draft — skill specdev feedback (User 2026-11-09: update skills so agents in other projects figure out what to add or fix in specdev and record it in a separate specs/specdev.md file)
 
 ## Done
 
@@ -50,5 +34,9 @@
 - **0022-mcp-memory-research** — done — mcp memory research (User discussion 2026-11-03: shared Rust MCP, embedded SurrealDB, TinyJev, graphs/indexes, and agentic memory research)
 - **0023-slim-cli-binary** — done — slim cli binary (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0024-mcp-server-bootstrap** — done — mcp server bootstrap (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
+- **0028-mcp-project-storage** — done — mcp project storage (User 2026-11-04: independent slim CLI and heavy MCP binary; application research, embedded storage, and operator-reviewed workflow learning)
 - **0031-github-pages-website** — done — github pages website (User 2026-11-06: record the agreed Zola + Tailwind landing page and documentation plan as a draft for later)
 - **0035-mcp-project-identity** — done — mcp project identity (User 2026-11-09: fully automatic project identity for MCP tool calls; no path argument per call; trusted folders like Codex)
+- **0039-service-protocol-research** — done — service protocol research (User 2026-11-10: drop MCP-first; specdev CLI calls a local service for heavy work (stats, SurrealDB cache, AST, call graph, TinyJev); research the protocol first)
+- **0040-remove-mcp** — done — remove mcp (User 2026-11-10: get rid of MCP; CLI talks to the service over the protocol chosen in 0039; rename the binary)
+- **0041-cli-service-client** — done — cli service client (User 2026-11-10: specdev CLI with a default feature proxies calls to the local service API over the Unix socket)

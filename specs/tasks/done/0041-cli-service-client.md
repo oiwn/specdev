@@ -1,6 +1,6 @@
 ---
 id: 0041-cli-service-client
-status: approval
+status: done
 scope: [crates/cli, justfile, skills/decide/SKILL.md, skills/SKILL.md, docs/commands.md, Cargo.lock, crates/server, docs/server.md]
 created: 2026-11-10
 source: User 2026-11-10: specdev CLI with a default feature proxies calls to the local service API over the Unix socket
@@ -74,3 +74,5 @@ The CLI's default `service` feature talks to `specdev-server` over its Unix sock
 - 2026-11-10 advance in-progress/implement → in-progress/verify
 - 2026-11-10 advance in-progress/verify → in-progress/review
 - 2026-11-10 advance in-progress/review → approval
+- 2026-11-11 approved: Accepted 0039, 0040, 0041, 0028: HTTP + JSON over a user-only Unix socket chosen and specs/binaries.md rewritten; MCP replaced by specdev-server with the specdev-api crate; CLI service feature with service status and decide; in-memory SurrealDB cache with project rows and /v1/project/reset.
+- 2026-11-11 advance approval → done

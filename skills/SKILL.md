@@ -190,19 +190,14 @@ State commands already refuse changes that would fail `check`, so you don't need
 
 ## CLI tools
 
-- `specdev init` — scaffold `specs/` (overview, ctx, roadmap, ideas, cleanup, `tasks/`, `tasks/done/`), `specdev.toml`, and root `CHANGELOG.md`/`AGENTS.md` (append-aware). Safe to re-run. In a git root it also offers to trust the project for `specdev-server` (`~/.specdev/trusted.toml`); without a terminal it only prints a hint. Never pass `-y` (trust without asking) unless the user tells you to: trusting is the user's decision.
-- `specdev task new|list|show|index|advance|block|set|scope|done|approve` — the task pipeline above.
-- `specdev task approve <id> --note "<confirmed string>"` — the human's approval of a draft; required before `advance` to ready.
-- `specdev task advance <id> [--to <stage>]` — next step, or walk forward to a later stage in one call (every gate checked).
-- `specdev task done <id>... [--approval "<confirmed string>"] [--dry-run]` — close one or several accepted tasks; checks them all before writing anything.
-- `specdev task scope <id> add <path>... --reason "..."` — several paths in one call. `specdev task scope <id> rm <path> [--reason "..."]` drops one entry (also logged).
-- `specdev check [--staged] [--verbose]` — everything above.
-- `specdev fmt [<file>...] [--check]` — normalize Markdown in `specs/` and open task files: soft-wrap paragraphs, `-` bullets, blank lines around headings. Code, tables, links, and `^^^`/`&&&` lines stay as written. Explicit paths must be inside that set — `fmt` never touches unrelated files. `--check` reports without writing and exits 1 when something needs formatting (CI/hooks).
-- `specdev scan` — `^^^`/`&&&` remarks across `specs/` and open task files, open vs resolved.
-- `specdev status` — health summary: markers, ctx progress, ctx warnings.
-- `specdev list [--stats]` — spec files with header and size; `--stats` adds headings, checkboxes, remarks, words, code blocks, tables.
-- `specdev skill install [--local]` / `specdev skill check` — install or check this skill.
-- `--format json|toon` (global) — machine-readable output for `check`, `task`, `scan`, `status`, `list`, `fmt`.
+Every command, flag, gate, and exit code is in `references/cli.md`; read it before using a command you haven't used in this session. The everyday ones:
+
+- `specdev check` — everything above; `specdev status` and `specdev scan` for health and open remarks.
+- `specdev task show <id>` / `specdev task list` — state and next step / the queue.
+- `specdev task advance <id> [--to <stage>]`, `specdev task scope <id> add <path>... --reason "..."`, `specdev task done <id>... --approval "..."` — the pipeline above.
+- `specdev fmt` — normalize spec Markdown instead of re-wrapping by hand.
+- `specdev init` — never pass `-y` (trust for `specdev-server` without asking) unless the user tells you to: trusting is the user's decision.
+- `--format json|toon` (global) — machine-readable output.
 
 ## Formatting specs
 

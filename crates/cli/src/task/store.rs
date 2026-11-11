@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::diag::Diagnostic;
+use crate::lock::write_atomic;
 
 use super::{Status, Task};
 
@@ -72,13 +73,12 @@ impl TaskStore {
     }
 
     pub fn write_task(&self, task: &Task) -> Result<(), Error> {
-        fs::write(&task.path, task.render())?;
-        Ok(())
+        write_atomic(&task.path, task.render())
     }
 
     pub fn write_index(&self) -> Result<PathBuf, Error> {
         let path = self.dir.join(INDEX_FILE);
-        fs::write(&path, self.render_index())?;
+        write_atomic(&path, self.render_index())?;
         Ok(path)
     }
 

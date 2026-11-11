@@ -2,11 +2,13 @@
 //! JSON over a user-only Unix socket. Both sides use these types, paths, and
 //! rules, so the wire format has one definition.
 //!
+//! - [`calllog`]: the call log both binaries append to.
 //! - [`paths`]: `~/.specdev`, the socket path, and root-relative path checks.
 //! - [`trust`]: which project a request is for, from the trusted roots that
 //!   `specdev init` writes.
 //! - [`v1`]: request, response, and error bodies of the `/v1` routes.
 
+pub mod calllog;
 pub mod paths;
 pub mod trust;
 pub mod v1;

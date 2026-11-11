@@ -76,7 +76,7 @@ pub fn done(
                 changelog = insert_entry(&changelog, &c.entry);
             }
         }
-        fs::write(&changelog_path, changelog)?;
+        crate::lock::write_atomic(&changelog_path, changelog)?;
         let store = TaskStore::open(root)?;
         fs::create_dir_all(store.done_dir())?;
         for c in &closing {

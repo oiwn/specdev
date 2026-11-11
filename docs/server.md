@@ -85,9 +85,12 @@ Each request is its own connection, and the server handles many at once. One wor
 - `SPECDEV_SERVER_QUEUE_CAPACITY`: waiting decide requests, default `8` (1 to 1024).
 - `SPECDEV_SERVER_TIMEOUT_SECONDS`: decide deadline, default `30` (1 to 3600).
 - `SPECDEV_SERVER_LOG`: stderr log filter, default `info`. Takes a level (`debug`) or a `target=level` list. `RUST_LOG` is ignored.
+- `SPECDEV_CALL_LOG`: `0` turns off the call log.
 - `HF_HOME`: model cache root.
 
-At `info`, the log shows startup settings, model load start, finish, and failure, and one line per request with method, path, status, and time; decide lines add the question count and queue and inference times. Request content (state, questions) and the root header are never logged.
+At `info`, the log shows startup settings, model load start, finish, and failure, and one line per request with method, path, status, and time; decide lines add the question count and queue and inference times. Request content (state, questions) and the root header are never in this log.
+
+The separate call log, `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (user-only), gets one line per request with the full request body, status, duration, session (`specdev-session` header, else the root header), and the error message of failed requests. The CLI writes its own lines to the same files. See [call log](commands.md#call-log).
 
 ## From the CLI
 

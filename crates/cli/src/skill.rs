@@ -8,6 +8,7 @@ use crate::diag::Diagnostic;
 const SKILL_MD: &str = include_str!("../../../skills/SKILL.md");
 const EXAMPLES_MD: &str = include_str!("../../../references/examples.md");
 const CONFIG_MD: &str = include_str!("../../../references/config.md");
+const CLI_MD: &str = include_str!("../../../references/cli.md");
 const DECIDE_MD: &str = include_str!("../../../skills/decide/SKILL.md");
 const CODE_HEALTH_MD: &str = include_str!("../../../skills/code-health/SKILL.md");
 const META_FILENAME: &str = "specdev.meta";
@@ -17,6 +18,7 @@ const SPECDEV_FILES: &[(&str, &str)] = &[
     ("SKILL.md", SKILL_MD),
     ("references/examples.md", EXAMPLES_MD),
     ("references/config.md", CONFIG_MD),
+    ("references/cli.md", CLI_MD),
 ];
 
 /// One bundled skill: its directory name under `.agents/skills/` and its
@@ -360,6 +362,9 @@ mod tests {
         let config =
             std::fs::read_to_string(target.join("references/config.md")).unwrap();
         assert!(config.contains("[quality.grade."), "got {config:?}");
+        let cli =
+            std::fs::read_to_string(target.join("references/cli.md")).unwrap();
+        assert!(cli.contains("specdev task advance"), "got {cli:?}");
     }
 
     #[test]

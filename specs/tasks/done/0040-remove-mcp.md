@@ -1,6 +1,6 @@
 ---
 id: 0040-remove-mcp
-status: approval
+status: done
 scope: [Cargo.toml, Cargo.lock, crates/mcp, crates/cli/src/trust.rs, docs/mcp.md, README.md, crates/server, crates/api, docs/server.md, crates/cli/Cargo.toml, .mcp.json, docs/getting-started.md, website/scripts/content.sh, website/templates/page.html, website/templates/index.html]
 created: 2026-11-10
 source: User 2026-11-10: get rid of MCP; CLI talks to the service over the protocol chosen in 0039; rename the binary
@@ -93,3 +93,5 @@ Replace MCP with HTTP + JSON over a user-only Unix socket and rename the service
 - 2026-11-10 advance in-progress/implement → in-progress/verify
 - 2026-11-10 advance in-progress/verify → in-progress/review
 - 2026-11-10 advance in-progress/review → approval
+- 2026-11-11 approved: Accepted 0039, 0040, 0041, 0028: HTTP + JSON over a user-only Unix socket chosen and specs/binaries.md rewritten; MCP replaced by specdev-server with the specdev-api crate; CLI service feature with service status and decide; in-memory SurrealDB cache with project rows and /v1/project/reset.
+- 2026-11-11 advance approval → done

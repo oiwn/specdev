@@ -37,6 +37,7 @@ Environment:
   SPECDEV_SERVER_QUEUE_CAPACITY  waiting decide requests, default 8 (1..1024)
   SPECDEV_SERVER_TIMEOUT_SECONDS decide deadline, default 30 (1..3600)
   SPECDEV_SERVER_LOG             stderr log filter, default info
+  SPECDEV_CALL_LOG               0 turns off the call log ($SPECDEV_HOME/logs/calls-YYYY-MM.jsonl)
   HF_HOME                        Hugging Face cache";
 
 pub async fn run() -> Result<()> {
@@ -140,7 +141,7 @@ async fn serve() -> Result<()> {
         _ => return Err("SPECDEV_SERVER_PRELOAD must be 0 or 1".into()),
     };
     let path = specdev_api::paths::socket_path();
-    let (listener, inode) = bind(&path)?;
+    let bound = bind(&path)?;
     let storage = Storage::open().await;
     let (inference, worker) = Inference::spawn(Config {
         device,
@@ -160,10 +161,18 @@ async fn serve() -> Result<()> {
     // The router owns the only `Inference` handle. It drops when `serve`
     // returns, which closes the queue and lets the worker thread exit.
     let app = crate::http::App { inference, storage };
+    let Bound {
+        listener,
+        inode,
+        _lock: lock,
+    } = bound;
     let served = axum::serve(listener, crate::http::router(app))
         .with_graceful_shutdown(shutdown_signal())
         .await;
     remove_own_socket(&path, inode);
+    // Released only after the socket is gone, so a new server never
+    // races the old one's cleanup.
+    drop(lock);
     served?;
     worker.join().map_err(|_| "inference worker panicked")?;
     Ok(())
@@ -180,9 +189,8 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
-/// Bind the socket, replacing a stale one. Returns the listener and the
-/// socket's inode, so shutdown removes only the file it created.
-fn bind(path: &Path) -> Result<(tokio::net::UnixListener, u64)> {
+/// Take the instance lock and bind the socket, replacing a stale one.
+fn bind(path: &Path) -> Result<Bound> {
     if path.as_os_str().len() > MAX_SOCKET_PATH {
         return Err(format!(
             "socket path is longer than {MAX_SOCKET_PATH} bytes: {}; set SPECDEV_SERVER_SOCKET to a shorter path",
@@ -198,6 +206,27 @@ fn bind(path: &Path) -> Result<(tokio::net::UnixListener, u64)> {
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
+    }
+    // The lock makes "is a server running?" atomic: two servers started at
+    // once can't both see a stale socket and both replace it. The kernel
+    // drops the lock when the process exits; the file itself stays.
+    let lock_path = path.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("opening {}: {error}", lock_path.display()))?;
+    if let Err(error) = lock.try_lock() {
+        return Err(match error {
+            std::fs::TryLockError::WouldBlock => {
+                format!("specdev-server is already running on {}", path.display())
+                    .into()
+            }
+            std::fs::TryLockError::Error(error) => {
+                format!("locking {}: {error}", lock_path.display()).into()
+            }
+        });
     }
     match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_socket() => {
@@ -225,7 +254,19 @@ fn bind(path: &Path) -> Result<(tokio::net::UnixListener, u64)> {
         .map_err(|error| format!("binding {}: {error}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let inode = std::fs::symlink_metadata(path)?.ino();
-    Ok((listener, inode))
+    Ok(Bound {
+        listener,
+        inode,
+        _lock: lock,
+    })
+}
+
+/// The listening socket plus what shutdown needs: the socket's inode, so
+/// only our own file is removed, and the instance lock, held until exit.
+struct Bound {
+    listener: tokio::net::UnixListener,
+    inode: u64,
+    _lock: std::fs::File,
 }
 
 fn remove_own_socket(path: &PathBuf, inode: u64) {

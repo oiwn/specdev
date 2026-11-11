@@ -2,12 +2,14 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 
+mod calllog;
 mod check;
 mod config;
 mod diag;
 mod fmt;
 mod init;
 mod list;
+mod lock;
 mod md;
 mod output;
 mod quality;
@@ -230,7 +232,14 @@ enum SkillCommands {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let call = calllog::Call::start();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            call.finish_clap(&err);
+            err.exit();
+        }
+    };
     let format = cli.format;
     let result = match cli.command {
         Commands::Init { yes } => {
@@ -242,7 +251,13 @@ fn main() {
             check::run(Path::new(""), staged, verbose, format)
         }
         Commands::Fmt { files, check } => {
-            fmt::run(Path::new(""), &files, check, format)
+            let root = Path::new("");
+            let lock = if check {
+                Ok(None)
+            } else {
+                lock::ProjectLock::acquire(root)
+            };
+            lock.and_then(|_lock| fmt::run(root, &files, check, format))
         }
         Commands::List { stats } => list::run(stats, format),
         Commands::Stats { paths } => stats::run(Path::new(""), &paths, format),
@@ -251,50 +266,7 @@ fn main() {
                 SkillCommands::Install { local } => skill::install(local),
                 SkillCommands::Check => skill::check(),
             }),
-        Commands::Task { command } => {
-            let root = Path::new("");
-            match command {
-                TaskCommands::New { slug } => task::cmd::new(root, &slug, format),
-                TaskCommands::List => task::cmd::list(root, format),
-                TaskCommands::Show { id } => task::cmd::show(root, &id, format),
-                TaskCommands::Index => task::cmd::index(root, format),
-                TaskCommands::Done {
-                    ids,
-                    approval,
-                    dry_run,
-                } => task::done::done(
-                    root,
-                    &ids,
-                    approval.as_deref(),
-                    dry_run,
-                    format,
-                ),
-                TaskCommands::Advance { id, to } => {
-                    task::state::advance(root, &id, to.as_deref(), format)
-                }
-                TaskCommands::Block { id, reason } => {
-                    task::state::block(root, &id, &reason, format)
-                }
-                TaskCommands::Approve { id, note } => {
-                    task::state::approve(root, &id, note.as_deref(), format)
-                }
-                TaskCommands::Set { id, field, value } => {
-                    task::state::set(root, &id, &field, &value, format)
-                }
-                TaskCommands::Scope { id, action } => match action {
-                    ScopeAction::Add { paths, reason } => {
-                        task::state::scope_add(root, &id, &paths, &reason, format)
-                    }
-                    ScopeAction::Rm { path, reason } => task::state::scope_rm(
-                        root,
-                        &id,
-                        &path,
-                        reason.as_deref(),
-                        format,
-                    ),
-                },
-            }
-        }
+        Commands::Task { command } => run_task(command, format),
         #[cfg(feature = "service")]
         Commands::Service { command } => match command {
             ServiceCommands::Status => service::status(format),
@@ -302,9 +274,58 @@ fn main() {
         #[cfg(feature = "service")]
         Commands::Decide => service::decide(format),
     };
+    call.finish(result.as_ref().err());
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+fn run_task(command: TaskCommands, format: Format) -> Result<(), Error> {
+    let root = Path::new("");
+    // Commands that write hold the project lock for their whole
+    // read-modify-write; see `lock.rs`.
+    let writes = !matches!(
+        command,
+        TaskCommands::List
+            | TaskCommands::Show { .. }
+            | TaskCommands::Done { dry_run: true, .. }
+    );
+    let _lock = if writes {
+        lock::ProjectLock::acquire(root)?
+    } else {
+        None
+    };
+    match command {
+        TaskCommands::New { slug } => task::cmd::new(root, &slug, format),
+        TaskCommands::List => task::cmd::list(root, format),
+        TaskCommands::Show { id } => task::cmd::show(root, &id, format),
+        TaskCommands::Index => task::cmd::index(root, format),
+        TaskCommands::Done {
+            ids,
+            approval,
+            dry_run,
+        } => task::done::done(root, &ids, approval.as_deref(), dry_run, format),
+        TaskCommands::Advance { id, to } => {
+            task::state::advance(root, &id, to.as_deref(), format)
+        }
+        TaskCommands::Block { id, reason } => {
+            task::state::block(root, &id, &reason, format)
+        }
+        TaskCommands::Approve { id, note } => {
+            task::state::approve(root, &id, note.as_deref(), format)
+        }
+        TaskCommands::Set { id, field, value } => {
+            task::state::set(root, &id, &field, &value, format)
+        }
+        TaskCommands::Scope { id, action } => match action {
+            ScopeAction::Add { paths, reason } => {
+                task::state::scope_add(root, &id, &paths, &reason, format)
+            }
+            ScopeAction::Rm { path, reason } => {
+                task::state::scope_rm(root, &id, &path, reason.as_deref(), format)
+            }
+        },
     }
 }
 

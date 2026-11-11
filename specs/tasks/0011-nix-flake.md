@@ -9,7 +9,7 @@ source: session 2026-10-27: install via nix
 
 ## Plan
 
-- [ ] `flake.nix` at the repo root: `rustPlatform.buildRustPackage` from the crate source with `cargoLock.lockFile = ./Cargo.lock`, exposing `packages.aarch64-darwin`/`x86_64-darwin`/`x86_64-linux` (std flake schema), plus a `devShell` with the stable Rust toolchain
+- [ ] `flake.nix` at the repo root: `rustPlatform.buildRustPackage` from the workspace with `cargoLock.lockFile = ./Cargo.lock` and `cargoBuildFlags = ["-p" "specdev"]`, so the default package is the light CLI only. Expose `packages.aarch64-darwin`/`x86_64-darwin`/`x86_64-linux` (std flake schema), an opt-in `specdev-server` package, plus a `devShell` with the stable Rust toolchain
 - [ ] Generate `flake.lock`; ignore Nix build symlinks (`result`) in `.gitignore`
 - [ ] README: `nix run github:oiwn/specdev` and the dev-shell line in Install
 - [ ] Verify what's verifiable locally; the rest is a Manual check
@@ -28,7 +28,7 @@ source: session 2026-10-27: install via nix
 
 ## Context
 
-2026-11-04 follow-up: the agreed CLI/MCP split is in `specs/binaries.md`, with publishing in 0034 (0025 retired). 2026-11-10: the background service 0036 waits for 0039's protocol and lifecycle choice, and 0040 removes MCP and renames the service binary. Reconcile workspace build/install paths before implementing this draft; preserve lightweight CLI installation and make the separate MCP binary/model setup opt-in.
+2026-11-10: the workspace is `crates/cli` (`specdev`), `crates/server` (`specdev-server`), and `crates/api` (`specdev-api`); contract in `specs/binaries.md`, publishing in 0034. Keep CLI installation light and the server and its model setup opt-in. Comes after release 0.5 (roadmap).
 
 Source: user request 2026-10-27 ("install via homebrew or nix"). No Cargo-tree or CI changes — the flake builds from the repo as-is. `cargoLock` keeps the build hermetic against the committed lockfile.
 

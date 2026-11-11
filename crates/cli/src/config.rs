@@ -94,6 +94,21 @@ pub struct Config {
     pub scope: ScopeConfig,
     pub quality: Quality,
     pub stats: Stats,
+    pub log: Log,
+}
+
+/// `[log]`: the call log in `~/.specdev/logs/` (see `specdev_api::calllog`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// Record every specdev call in this project; on by default.
+    pub calls: bool,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self { calls: true }
+    }
 }
 
 /// `specdev stats` thresholds. Signal only: hotspots are flagged in output,
@@ -333,6 +348,13 @@ mod tests {
         assert_eq!(c.pipeline.max_attempts, 5);
         assert_eq!(c.task, TaskDef::default());
         assert_eq!(c.quality, Quality::default());
+    }
+
+    #[test]
+    fn call_log_defaults_on_and_can_be_turned_off() {
+        assert!(Config::default().log.calls);
+        assert!(!Config::parse("[log]\ncalls = false\n").unwrap().log.calls);
+        assert!(Config::parse("[log]\nother = 1\n").is_err());
     }
 
     #[test]

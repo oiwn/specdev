@@ -20,6 +20,7 @@ fn command(home: &Path) -> Command {
     command
         .env("SPECDEV_HOME", home)
         .env_remove("SPECDEV_SERVER_SOCKET")
+        .env_remove("SPECDEV_CALL_LOG")
         .env("SPECDEV_SERVER_DEVICE", "cpu")
         .env("SPECDEV_SERVER_PRELOAD", "0")
         .env("HF_HOME", home.join("empty-model-cache"));
@@ -29,8 +30,13 @@ fn command(home: &Path) -> Command {
 impl Server {
     /// Start on `home/specdev-server.sock`; `home` also holds the trust file.
     fn start(home: &Path) -> Self {
+        Self::start_with(home, &[])
+    }
+
+    fn start_with(home: &Path, env: &[(&str, &str)]) -> Self {
         let log = home.join("server.log");
         let child = command(home)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
@@ -285,6 +291,120 @@ fn stale_socket_is_replaced_and_a_second_server_is_refused() {
         200,
         "first server unaffected"
     );
+}
+
+#[test]
+fn servers_started_together_on_a_stale_socket_leave_exactly_one() {
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("specdev-server.sock");
+    // A SIGKILLed server leaves a stale socket; its instance lock is freed.
+    let mut crashed = Server::start(home.path());
+    let mut child = crashed.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(socket.exists());
+
+    let mut children: Vec<Child> = (0..4)
+        .map(|_| {
+            command(home.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    // Losers exit quickly with "already running"; the winner keeps serving.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut refused = 0;
+    while refused < 3 {
+        assert!(Instant::now() < deadline, "only {refused} of 3 refused");
+        for child in &mut children {
+            if let Some(status) = child.try_wait().unwrap()
+                && !status.success()
+                && child.stderr.is_some()
+            {
+                let mut stderr = String::new();
+                child
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stderr)
+                    .unwrap();
+                assert!(stderr.contains("already running"), "{stderr}");
+                refused += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut running: Vec<Child> = children
+        .into_iter()
+        .filter_map(|mut child| {
+            child.try_wait().unwrap().is_none().then_some(child)
+        })
+        .collect();
+    assert_eq!(running.len(), 1, "exactly one server keeps running");
+    let winner = Server {
+        child: running.pop(),
+        socket,
+        log: home.path().join("server.log"),
+    };
+    while UnixStream::connect(&winner.socket).is_err() {
+        assert!(Instant::now() < deadline, "winner never listened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(winner.get("/v1/status", "").0, 200);
+}
+
+/// Call-log lines under `home`, waiting up to 2 s for `count` of them
+/// (the server appends off the request path).
+fn call_log(home: &Path, count: usize) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut lines = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(home.join("logs")) {
+            for entry in entries {
+                let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+                lines.extend(
+                    text.lines().map(|line| serde_json::from_str(line).unwrap()),
+                );
+            }
+        }
+        if lines.len() >= count || Instant::now() >= deadline {
+            return lines;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn requests_go_to_the_call_log_with_session_body_and_error() {
+    let home = tempfile::TempDir::new().unwrap();
+    let server = Server::start(home.path());
+    assert_eq!(server.get("/v1/status", "specdev-session: s1\r\n").0, 200);
+    let (status, _, _) = server.call("POST", "/v1/decide", "", "{not json");
+    assert_eq!(status, 400);
+
+    let log = call_log(home.path(), 2);
+    assert_eq!(log.len(), 2, "{log:?}");
+    let status_line = log.iter().find(|l| l["path"] == "/v1/status").unwrap();
+    assert_eq!(status_line["source"], "server");
+    assert_eq!(status_line["method"], "GET");
+    assert_eq!(status_line["status"], 200);
+    assert_eq!(status_line["session"], "s1");
+    assert!(status_line["ms"].is_u64());
+    let decide = log.iter().find(|l| l["path"] == "/v1/decide").unwrap();
+    assert_eq!(decide["status"], 400);
+    assert_eq!(decide["request"], "{not json");
+    assert!(decide["error"].as_str().is_some_and(|e| !e.is_empty()));
+}
+
+#[test]
+fn call_log_off_writes_nothing() {
+    let home = tempfile::TempDir::new().unwrap();
+    let server = Server::start_with(home.path(), &[("SPECDEV_CALL_LOG", "0")]);
+    assert_eq!(server.get("/v1/status", "").0, 200);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!home.path().join("logs").exists());
 }
 
 #[test]
