@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use crate::Error;
 use crate::diag::Diagnostic;
 
-const SKILL_MD: &str = include_str!("../../../skills/SKILL.md");
-const EXAMPLES_MD: &str = include_str!("../../../references/examples.md");
-const CONFIG_MD: &str = include_str!("../../../references/config.md");
-const CLI_MD: &str = include_str!("../../../references/cli.md");
-const DECIDE_MD: &str = include_str!("../../../skills/decide/SKILL.md");
-const CODE_HEALTH_MD: &str = include_str!("../../../skills/code-health/SKILL.md");
+// `crates/cli/skills` and `crates/cli/references` are symlinks to the
+// repository's root folders, so the published crate carries the files.
+const SKILL_MD: &str = include_str!("../skills/SKILL.md");
+const EXAMPLES_MD: &str = include_str!("../references/examples.md");
+const CONFIG_MD: &str = include_str!("../references/config.md");
+const CLI_MD: &str = include_str!("../references/cli.md");
+const DECIDE_MD: &str = include_str!("../skills/decide/SKILL.md");
+const CODE_HEALTH_MD: &str = include_str!("../skills/code-health/SKILL.md");
 const META_FILENAME: &str = "specdev.meta";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -42,6 +42,10 @@ pub enum LogEvent {
     Blocked {
         reason: String,
     },
+    /// The task closed without being done (`task drop`).
+    Dropped {
+        reason: String,
+    },
     /// The human's approval of a draft, recorded by `task approve`; the
     /// draft → ready gate requires it (since the task last entered draft).
     DraftApproved {
@@ -108,6 +112,7 @@ impl fmt::Display for LogEvent {
                 write!(f, "scope rm {path}")
             }
             Self::Blocked { reason } => write!(f, "blocked: {reason}"),
+            Self::Dropped { reason } => write!(f, "dropped: {reason}"),
             Self::DraftApproved { note } if note.is_empty() => {
                 write!(f, "draft approved")
             }
@@ -210,6 +215,11 @@ impl FromStr for LogEvent {
         }
         if let Some(reason) = s.strip_prefix("blocked: ") {
             return Ok(Self::Blocked {
+                reason: reason.to_string(),
+            });
+        }
+        if let Some(reason) = s.strip_prefix("dropped: ") {
+            return Ok(Self::Dropped {
                 reason: reason.to_string(),
             });
         }
@@ -326,6 +336,9 @@ mod tests {
             },
             LogEvent::Blocked {
                 reason: "plan was wrong".to_string(),
+            },
+            LogEvent::Dropped {
+                reason: "superseded by 0073".to_string(),
             },
             LogEvent::DraftApproved {
                 note: String::new(),

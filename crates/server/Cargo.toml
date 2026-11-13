@@ -1,14 +1,17 @@
 [package]
 name = "specdev-server"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Local specdev service: TinyJev inference over HTTP + JSON on a user-only Unix socket"
+description = "Local specdev service: Rust code stats and TinyJev inference over HTTP + JSON on a user-only Unix socket"
+repository = "https://github.com/oiwn/specdev"
+readme = "../../docs/server.md"
+keywords = ["specs", "agent", "code-metrics", "local-server"]
+categories = ["command-line-utilities", "development-tools"]
 
 [features]
 default = ["decide"]
 decide = []
-decide-metal = ["candle-core/metal", "candle-nn/metal"]
 
 [dependencies]
 candle-core = "0.11"
@@ -24,7 +27,13 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 specdev-api = { version = "0.1.0", path = "../api" }
-surrealdb = { version = "=4.0.1", default-features = false, features = ["kv-mem"] }
+syn = { version = "2", default-features = false, features = ["parsing", "full", "visit", "printing"] }
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# Apple Silicon builds always include Metal; it is the default device there.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+candle-core = { version = "0.11", features = ["metal"] }
+candle-nn = { version = "0.11", features = ["metal"] }

@@ -7,12 +7,23 @@ State: in progress
 - [x] Housekeeping: archive the 0.4.0 ctx task, refresh the roadmap and stale drafts
 - [x] Merge the remaining service, research, and release tasks into one track
 - [x] Batch acceptance for 0039, 0040, 0041, 0028
-- [ ] Work the track unit by unit; operator commits at each checkpoint, first milestone release 0.5
-- [ ] Track machinery design (`specs/tracks.md`): operator review with `^^^`, then decide when to build `specdev track`
+- [x] Track machinery design (`specs/tracks.md`): simplified after operator review; built inside the track
+- [ ] Work the track's release units in one run (approved 2026-11-11); operator checks and commits at the end, then publishes 0.5
 
 ## Context
 
-Active track: `specs/tracks/specdev-service.md` (a hand-run continuous task; plan, decisions, and units live there). Contract: `specs/binaries.md`.
+Active track: `specs/tracks/specdev-service.md` (plan, decisions, and units live there). Contract: `specs/binaries.md`.
+
+## Open
+
+- Check that the names `specdev-api` and `specdev-server` are free on crates.io before publishing.
+- Release notes must name the breaking changes: `specdev stats` needs a running server; the `decide-metal` cargo feature is gone.
+- `website/content/docs/` still describes the MCP era; refresh it before a Pages deploy.
+- Remove the stale `specdev` MCP server entry from the operator's Claude Code config (it fails to connect).
+- Run `cargo agents sync` to review agent plugins after the dependency changes.
+- Review the track e2e test appended to `crates/cli/tests/cli.rs` (added with a shell heredoc, not the edit tool).
+- `specs/overview.md` is at 1899 words against its 1500 limit; trim or move detail out.
+- Task 0012 has a scope entry for a path that doesn't exist (`packaging/homebrew/specdev.rb`).
 
 ## Inbox
 
@@ -20,4 +31,4 @@ New ideas for the track go here; "refresh the track" moves them into the track f
 
 ## Next
 
-Start the track's first unit, "stats cache".
+The release units have landed in the working tree (six checkpoints in the track). Operator: review, commit, then publish (track unit "publish 0.5 — operator").

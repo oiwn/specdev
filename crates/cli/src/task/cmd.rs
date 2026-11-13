@@ -162,8 +162,9 @@ fn next_step(position: Position) -> &'static str {
             "Show the result; once the user accepts it, resolve ## Manual checks (agent/user evidence or waiver) and run `specdev task done <id> --approval \"<their words>\"` before the PR commit."
         }
         (Status::Done, _) => "Done.",
+        (Status::Dropped, _) => "Dropped: closed without being done.",
         (Status::Blocked, _) => {
-            "Blocked: the human decides — back to a stage, or back to draft."
+            "Blocked: the human decides — back to a stage, back to draft, or `task drop` if it won't be done."
         }
     }
 }

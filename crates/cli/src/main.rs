@@ -17,9 +17,11 @@ mod scan;
 #[cfg(feature = "service")]
 mod service;
 mod skill;
+#[cfg(feature = "service")]
 mod stats;
 mod status;
 mod task;
+mod track;
 mod trust;
 mod vcs;
 
@@ -96,9 +98,13 @@ enum Commands {
         #[arg(long)]
         stats: bool,
     },
-    /// Per-function code stats for Rust sources (complexity, nesting, length)
+    /// Per-function code stats for Rust sources (complexity, nesting, length),
+    /// parsed and cached by specdev-server
+    #[cfg(feature = "service")]
     Stats {
-        /// Files or directories to analyze; directories are walked for .rs files
+        /// Files or directories inside the project, relative to the current
+        /// directory (default: the current directory); directories are
+        /// walked for .rs files
         paths: Vec<PathBuf>,
     },
     /// Manage the specdev agent skill
@@ -110,6 +116,11 @@ enum Commands {
     Task {
         #[command(subcommand)]
         command: TaskCommands,
+    },
+    /// Manage tracks (continuous tasks) in specs/tracks/
+    Track {
+        #[command(subcommand)]
+        command: TrackCommands,
     },
     /// Talk to the local specdev-server
     #[cfg(feature = "service")]
@@ -126,8 +137,35 @@ enum Commands {
 #[cfg(feature = "service")]
 #[derive(Subcommand, Debug, PartialEq)]
 enum ServiceCommands {
+    /// Start specdev-server in the background; logs go to ~/.specdev/logs/server.log
+    Start,
+    /// Stop the running specdev-server
+    Stop,
     /// Server version, model state, queue, and this directory's project
     Status,
+}
+
+#[derive(Subcommand, Debug, PartialEq)]
+enum TrackCommands {
+    /// Create specs/tracks/<slug>.md from the track template
+    New {
+        /// Lowercase words joined by dashes, e.g. socket-service
+        slug: String,
+    },
+    /// List open tracks with their current unit and last checkpoint
+    List,
+    /// Show a track: goal, current unit, acceptance, and recent checkpoints
+    Show {
+        /// Track slug (the file name without .md)
+        slug: String,
+    },
+    /// Record a checkpoint: a dated line in the track and a CHANGELOG entry
+    Checkpoint {
+        /// Track slug (the file name without .md)
+        slug: String,
+        /// What landed, in one line
+        summary: String,
+    },
 }
 
 #[derive(Subcommand, Debug, PartialEq)]
@@ -188,6 +226,18 @@ enum TaskCommands {
         #[arg(long)]
         approval: Option<String>,
         /// Show what would be closed, or why not, without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Close tasks that won't be done: log the reason, move them to done/; no CHANGELOG entry
+    Drop {
+        /// Task ids, sequence numbers, or slugs; all are checked before any is dropped
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Why the task won't be done (e.g. "superseded by 0073"), recorded in each task's log
+        #[arg(long)]
+        reason: String,
+        /// Show what would be dropped, or why not, without writing anything
         #[arg(long)]
         dry_run: bool,
     },
@@ -260,6 +310,7 @@ fn main() {
             lock.and_then(|_lock| fmt::run(root, &files, check, format))
         }
         Commands::List { stats } => list::run(stats, format),
+        #[cfg(feature = "service")]
         Commands::Stats { paths } => stats::run(Path::new(""), &paths, format),
         Commands::Skill { command } => output::require_text("skill", format)
             .and_then(|()| match command {
@@ -267,8 +318,11 @@ fn main() {
                 SkillCommands::Check => skill::check(),
             }),
         Commands::Task { command } => run_task(command, format),
+        Commands::Track { command } => run_track(command, format),
         #[cfg(feature = "service")]
         Commands::Service { command } => match command {
+            ServiceCommands::Start => service::start(format),
+            ServiceCommands::Stop => service::stop(format),
             ServiceCommands::Status => service::status(format),
         },
         #[cfg(feature = "service")]
@@ -290,6 +344,7 @@ fn run_task(command: TaskCommands, format: Format) -> Result<(), Error> {
         TaskCommands::List
             | TaskCommands::Show { .. }
             | TaskCommands::Done { dry_run: true, .. }
+            | TaskCommands::Drop { dry_run: true, .. }
     );
     let _lock = if writes {
         lock::ProjectLock::acquire(root)?
@@ -306,6 +361,11 @@ fn run_task(command: TaskCommands, format: Format) -> Result<(), Error> {
             approval,
             dry_run,
         } => task::done::done(root, &ids, approval.as_deref(), dry_run, format),
+        TaskCommands::Drop {
+            ids,
+            reason,
+            dry_run,
+        } => task::drop::drop(root, &ids, &reason, dry_run, format),
         TaskCommands::Advance { id, to } => {
             task::state::advance(root, &id, to.as_deref(), format)
         }
@@ -326,6 +386,27 @@ fn run_task(command: TaskCommands, format: Format) -> Result<(), Error> {
                 task::state::scope_rm(root, &id, &path, reason.as_deref(), format)
             }
         },
+    }
+}
+
+fn run_track(command: TrackCommands, format: Format) -> Result<(), Error> {
+    let root = Path::new("");
+    let writes = matches!(
+        command,
+        TrackCommands::New { .. } | TrackCommands::Checkpoint { .. }
+    );
+    let _lock = if writes {
+        lock::ProjectLock::acquire(root)?
+    } else {
+        None
+    };
+    match command {
+        TrackCommands::New { slug } => track::cmd::new(root, &slug, format),
+        TrackCommands::List => track::cmd::list(root, format),
+        TrackCommands::Show { slug } => track::cmd::show(root, &slug, format),
+        TrackCommands::Checkpoint { slug, summary } => {
+            track::cmd::checkpoint(root, &slug, &summary, format)
+        }
     }
 }
 
@@ -474,6 +555,35 @@ mod tests {
             }
         );
         assert!(cli(&["task", "done"]).is_err(), "an id is required");
+        assert_eq!(
+            task(&["task", "drop", "3", "5", "--reason", "superseded by 0007"]),
+            TaskCommands::Drop {
+                ids: vec!["3".into(), "5".into()],
+                reason: "superseded by 0007".into(),
+                dry_run: false
+            }
+        );
+        assert!(cli(&["task", "drop", "3"]).is_err(), "--reason is required");
+    }
+
+    #[test]
+    fn parses_track_commands() {
+        let track = |args: &[&str]| match cli(args).unwrap() {
+            Commands::Track { command } => command,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(track(&["track", "list"]), TrackCommands::List);
+        assert_eq!(
+            track(&["track", "checkpoint", "svc", "unit one landed"]),
+            TrackCommands::Checkpoint {
+                slug: "svc".into(),
+                summary: "unit one landed".into()
+            }
+        );
+        assert!(
+            cli(&["track", "checkpoint", "svc"]).is_err(),
+            "summary needed"
+        );
     }
 
     #[test]

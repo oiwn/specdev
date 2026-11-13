@@ -43,6 +43,7 @@ fn all_positions() -> Vec<Position> {
         at(Approval, None),
         at(Done, None),
         at(Blocked, None),
+        at(Dropped, None),
     ]
 }
 
@@ -94,7 +95,12 @@ pub fn path(from: Position, to: Position) -> Option<Vec<Position>> {
 
 /// Whether a task in `status` may be blocked.
 pub fn can_block(status: Status) -> bool {
-    !matches!(status, Status::Done | Status::Blocked)
+    !status.is_closed() && status != Status::Blocked
+}
+
+/// Whether a task in `status` may be dropped: any open task, blocked too.
+pub fn can_drop(status: Status) -> bool {
+    !status.is_closed()
 }
 
 /// The state a task's `## Log` replays to.
@@ -285,6 +291,22 @@ pub fn replay(task: &Task) -> (Replayed, Vec<Diagnostic>) {
                 };
                 state.blocked_reason = Some(reason.clone());
             }
+            LogEvent::Dropped { .. } => {
+                if !can_drop(state.position.status) {
+                    error(
+                        "log-transition",
+                        format!(
+                            "`{entry}`: a `{}` task can't be dropped",
+                            state.position
+                        ),
+                    );
+                }
+                state.position = Position {
+                    status: Status::Dropped,
+                    stage: None,
+                };
+                state.blocked_reason = None;
+            }
             LogEvent::DraftApproved { .. } => {
                 if state.position.status != Status::Draft {
                     error(
@@ -417,7 +439,13 @@ mod tests {
             assert!(!is_legal(pos(from), pos(to)), "{from} → {to}");
         }
         assert!(!can_block(Status::Done));
+        assert!(!can_block(Status::Dropped));
         assert!(can_block(Status::Approval));
+        assert!(can_drop(Status::Blocked));
+        assert!(!can_drop(Status::Done));
+        assert!(!can_drop(Status::Dropped));
+        assert!(targets(pos("dropped")).is_empty());
+        assert_eq!(next(pos("dropped")), None);
     }
 
     #[test]
@@ -628,5 +656,30 @@ mod tests {
         ));
         assert_eq!(codes(&diags), ["log-transition"]);
         assert_eq!(state.blocked_reason.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn drop_from_open_statuses_only() {
+        let (state, diags) = replay(&task(
+            "dropped",
+            &[
+                "2026-10-03 created: x",
+                "2026-10-03 blocked: waiting",
+                "2026-10-04 dropped: superseded by 0002",
+            ],
+        ));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(state.position, pos("dropped"));
+        assert_eq!(state.blocked_reason, None);
+
+        let (_, diags) = replay(&task(
+            "dropped",
+            &[
+                "2026-10-03 created: x",
+                "2026-10-03 dropped: a",
+                "2026-10-03 dropped: b",
+            ],
+        ));
+        assert_eq!(codes(&diags), ["log-transition"]);
     }
 }

@@ -66,6 +66,10 @@ max_words = 2500
 max_plan_steps = 12
 max_scope = 12
 
+[quality.track]
+max_lines = 300
+max_words = 3000
+
 [quality.ctx]
 max_lines = 120
 max_words = 600
@@ -179,6 +183,8 @@ pub struct Quality {
     /// Flag Markdown tables and ASCII box diagrams.
     pub forbid_tables: bool,
     pub task: Limits,
+    /// Open track files in `specs/tracks/`.
+    pub track: Limits,
     pub ctx: Limits,
     pub overview: Limits,
     pub changelog: Limits,
@@ -224,6 +230,7 @@ struct RawQuality {
     errors: bool,
     forbid_tables: bool,
     task: Limits,
+    track: Limits,
     ctx: Limits,
     overview: Limits,
     changelog: Limits,
@@ -242,6 +249,7 @@ impl From<RawQuality> for Quality {
             errors: raw.errors,
             forbid_tables: raw.forbid_tables,
             task: raw.task.or(d.task),
+            track: raw.track.or(d.track),
             ctx: raw.ctx.or(d.ctx),
             overview: raw.overview.or(d.overview),
             changelog: raw.changelog.or(d.changelog),
@@ -288,6 +296,7 @@ impl Default for Quality {
             errors: false,
             forbid_tables: false,
             task: grade(150, 1000, 8, 6),
+            track: Limits::size(300, 3000),
             ctx: Limits::size(120, 600),
             overview: Limits::size(200, 1500),
             changelog: Limits::size(400, 3000),

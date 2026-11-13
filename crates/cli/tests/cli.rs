@@ -1163,6 +1163,49 @@ fn block_set_and_scope_commands() {
     assert!(json["log"][0].as_str().unwrap().ends_with("set source x"));
 }
 
+#[test]
+fn drop_closes_open_tasks_without_a_changelog_entry() {
+    let (tmp, file) = drafted();
+    let dir = tmp.path();
+    step(dir, &["task", "advance", "x"]);
+    step(dir, &["task", "block", "x", "--reason", "waiting"]);
+    step(dir, &["task", "new", "y"]);
+    let changelog = fs::read_to_string(dir.join("CHANGELOG.md")).unwrap();
+    let drop = ["task", "drop", "x", "y", "--reason", "superseded by 0003"];
+
+    // A bad id stops the whole batch; a dry run writes nothing.
+    refused(
+        dir,
+        &file,
+        &["task", "drop", "x", "nope", "--reason", "r"],
+        "nothing dropped",
+    );
+    let out = step(dir, &[&drop[..], &["--dry-run"]].concat());
+    assert!(out.contains("Would drop"), "got {out}");
+    assert!(file.exists());
+
+    let out = step(dir, &drop);
+    assert!(out.contains("0001-x — blocked → dropped"), "got {out}");
+    assert!(out.contains("0002-y — draft → dropped"), "got {out}");
+    assert!(!file.exists());
+    let x = fs::read_to_string(dir.join("specs/tasks/done/0001-x.md")).unwrap();
+    assert!(x.contains("status: dropped\n"), "got {x}");
+    assert!(!x.contains("blocked_reason"), "got {x}");
+    assert!(x.contains(" dropped: superseded by 0003\n"), "got {x}");
+    assert!(dir.join("specs/tasks/done/0002-y.md").exists());
+    let index = fs::read_to_string(dir.join("specs/tasks/_index.md")).unwrap();
+    assert!(index.contains("## Dropped\n"), "got {index}");
+    assert!(!index.contains("## Done\n"), "got {index}");
+    assert_eq!(
+        fs::read_to_string(dir.join("CHANGELOG.md")).unwrap(),
+        changelog
+    );
+
+    let (_, err, code) = run(dir, &["task", "drop", "x", "--reason", "again"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("archived in done/"), "got {err}");
+}
+
 /// Run git in `dir` (isolated from this repository); must succeed.
 fn git(dir: &Path, args: &[&str]) {
     let out = isolated("git", dir)
@@ -1845,55 +1888,60 @@ fn fmt_normalizes_specs_and_check_flags_unformatted() {
 }
 
 #[test]
-fn stats_flags_hotspots_and_exits_zero() {
+fn stats_asks_the_server_and_applies_project_thresholds() {
     let tmp = TempDir::new().unwrap();
-    let src = tmp.path().join("src");
-    fs::create_dir_all(&src).unwrap();
-    // cc = 1 + if + && + three arms = 6; nesting = if > match = 2; length = 5.
-    fs::write(
-        src.join("lib.rs"),
-        "fn hot(a: bool, b: bool) -> u32 {\n    if a && b {\n        match a {\n            true => 1,\n            false if b => 2,\n            _ => 3,\n        }\n    } else {\n        0\n    }\n}\n\nfn calm() {}\n",
-    )
-    .unwrap();
-    // A tight specdev.toml so the fixture actually trips thresholds.
+    // A tight specdev.toml so the reply actually trips thresholds.
     fs::write(
         tmp.path().join("specdev.toml"),
-        "[stats.rust]\ncomplexity_warn = 5\nnesting_warn = 2\nlength_warn = 5\n",
+        "[stats.rust]\ncomplexity_warn = 5\nnesting_warn = 2\nlength_warn = 50\n",
     )
     .unwrap();
+    let reply = r#"{"files":[{"path":"src/lib.rs","functions":[{"name":"hot","line":1,"complexity":6,"nesting":2,"length":11},{"name":"calm","line":13,"complexity":1,"nesting":0,"length":1}],"parse_error":null},{"path":"src/broken.rs","functions":[],"parse_error":"parse error: expected `)`"}]}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![("200 OK", reply.into()), ("200 OK", reply.into())],
+    );
 
-    let (out, _, code) = run(tmp.path(), &["stats", "src"]);
-    assert_eq!(code, 0, "stats is a signal, never a gate: {out}");
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["stats", "src"], "");
+    assert_eq!(code, 0, "stats is a signal, never a gate: {out}{err}");
     assert!(out.contains("src/lib.rs: 2 fns, max cc 6"), "got {out}");
-    assert!(out.contains("! hot  cc 6  nest 2  len 11"), "got {out}");
+    assert!(
+        out.contains("! hot:1  cc 6  nest 2  len 11  (complexity, nesting)"),
+        "got {out}"
+    );
+    assert!(out.contains("? parse error"), "got {out}");
     assert!(out.contains("1 hotspot(s)"), "got {out}");
 
-    let (json, _, code) = run(tmp.path(), &["stats", "src", "--format", "json"]);
+    let (json, _, code) =
+        run_with_socket(tmp.path(), &socket, &["stats", "--format", "json"], "");
     assert_eq!(code, 0);
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let fns = v["files"][0]["functions"].as_array().unwrap();
-    let hot = fns.iter().find(|f| f["name"] == "hot").unwrap();
+    let hot = &v["files"][0]["functions"][0];
     assert_eq!(hot["complexity"], 6);
-    assert_eq!(hot["nesting"], 2);
-    assert_eq!(hot["length"], 11);
-}
+    assert_eq!(
+        hot["hotspots"],
+        serde_json::json!(["complexity", "nesting"])
+    );
+    assert_eq!(v["files"][0]["total_functions"], 2);
 
-#[test]
-fn stats_walks_this_repo_and_reports_parse_errors_gently() {
-    // Self-run over the crate's own sources.
-    let root = env!("CARGO_MANIFEST_DIR");
-    let (out, _, code) = run(Path::new(root), &["stats", "src"]);
-    assert_eq!(code, 0);
-    assert!(out.contains("src/main.rs:"), "got {out}");
-    assert!(out.contains("fn(s)"), "got {out}");
+    let requests = server.join().unwrap();
+    assert!(requests[0].starts_with("POST /v1/code/stats HTTP/1.1\r\n"));
+    assert!(
+        requests[0].ends_with(r#"{"paths":["src"]}"#),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[1].ends_with(r#"{"paths":["."]}"#),
+        "no path means the current directory: {}",
+        requests[1]
+    );
 
-    // A file that does not parse is a finding, not a failure.
-    let tmp = TempDir::new().unwrap();
-    fs::write(tmp.path().join("broken.rs"), "fn a( {").unwrap();
-    fs::write(tmp.path().join("notes.txt"), "not rust").unwrap();
-    let (out, _, code) = run(tmp.path(), &["stats", "."]);
-    assert_eq!(code, 0, "got {out}");
-    assert!(out.contains("parse error"), "got {out}");
+    // No server: the error names the command that starts one.
+    let (_, err, code) = run(tmp.path(), &["stats", "src"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("specdev-server is not running"), "{err}");
 }
 
 #[test]
@@ -1904,7 +1952,7 @@ fn sample_project_commands_work_without_a_server() {
         vec!["check", "--format", "json"],
         vec!["status", "--format", "json"],
         vec!["task", "list", "--format", "json"],
-        vec!["stats", ".", "--format", "json"],
+        vec!["track", "list", "--format", "json"],
     ] {
         let output = isolated(BIN, project.path()).args(args).output().unwrap();
         assert!(
@@ -1991,7 +2039,7 @@ fn run_with_socket(
     )
 }
 
-const STATUS_BODY: &str = r#"{"version":"0.1.0","api":"v1","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"0112b05bb7f02bc9","name":"proj","root":"/x/proj"},"project_error":null,"storage":{"engine":"mem","schema":1,"projects":2,"files":0,"items":0,"error":null}}"#;
+const STATUS_BODY: &str = r#"{"version":"0.1.0","api":"v1","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"0112b05bb7f02bc9","name":"proj","root":"/x/proj"},"project_error":null,"cache":{"projects":2,"files":1,"functions":0}}"#;
 
 #[test]
 fn service_status_sends_the_root_header_and_renders() {
@@ -2020,7 +2068,7 @@ fn service_status_sends_the_root_header_and_renders() {
         "{out}"
     );
     assert!(
-        out.contains("storage: mem (schema 1), 2 projects, 0 files, 0 items"),
+        out.contains("cache: 2 projects, 1 file, 0 functions"),
         "{out}"
     );
     let (out, _, code) = run_with_socket(
@@ -2069,7 +2117,52 @@ fn service_errors_are_clear() {
     let (_, err, code) = run(tmp.path(), &["service", "status"]);
     assert_eq!(code, 1);
     assert!(err.contains("specdev-server is not running"), "{err}");
-    assert!(err.contains("specdev-server serve"), "{err}");
+    assert!(err.contains("specdev service start"), "{err}");
+
+    // `status` reports the missing server and still succeeds; so does `stop`.
+    let project = init_tmp();
+    let (out, _, code) = run(project.path(), &["status"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Server: not running (start with `specdev service start`)"),
+        "{out}"
+    );
+    let (out, _, code) = run(tmp.path(), &["service", "stop"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("specdev-server not running"), "{out}");
+
+    // `start` explains a missing binary and one that dies at startup, with
+    // the tail of its log.
+    let home = TempDir::new().unwrap();
+    let missing = tmp.path().join("no-such-server");
+    let (_, err, code) = run_env(
+        tmp.path(),
+        &["service", "start"],
+        &[
+            ("SPECDEV_HOME", home.path()),
+            ("SPECDEV_SERVER_BIN", &missing),
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("cargo install specdev-server"), "{err}");
+    let dying = tmp.path().join("dying-server");
+    fs::write(&dying, "#!/bin/sh\necho 'boom: no model' >&2\nexit 3\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dying, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (_, err, code) = run_env(
+        tmp.path(),
+        &["service", "start"],
+        &[
+            ("SPECDEV_HOME", home.path()),
+            ("SPECDEV_SERVER_BIN", &dying),
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("exited at startup"), "{err}");
+    assert!(err.contains("boom: no model"), "{err}");
+    assert!(home.path().join("logs/server.log").exists());
 
     // A full queue is retried after the server's 1 s hint.
     let busy = r#"{"error":{"code":"busy","message":"busy; retry later"}}"#;
@@ -2335,4 +2428,103 @@ fn call_log_keeps_decide_stdin_and_sends_the_session() {
     let log = call_log(home.path());
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!(log[0]["stdin"], request);
+}
+
+#[test]
+fn track_new_list_show_checkpoint() {
+    let project = init_tmp();
+    let dir = project.path();
+    let (out, err, code) = run(dir, &["track", "list"]);
+    assert_eq!((code, out.trim()), (0, "No tracks."), "{err}");
+
+    let (out, err, code) = run(dir, &["track", "new", "socket-service"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("specs/tracks/socket-service.md"), "{out}");
+    let (_, err, code) = run(dir, &["track", "new", "socket-service"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("already exists"), "{err}");
+    let (_, err, code) = run(dir, &["track", "new", "Bad Slug"]);
+    assert_eq!(code, 1, "{err}");
+
+    let path = dir.join("specs/tracks/socket-service.md");
+    let scaffold = fs::read_to_string(&path).unwrap();
+    let body = scaffold
+        .replace("## Goal\n", "## Goal\n\nServe the API on a socket.\n")
+        .replace(
+            "## Units\n",
+            "## Units\n\n### bind the socket\n\n- [x] bind\n- [ ] permissions\n\n### routes\n\n- [ ] status\n",
+        );
+    fs::write(&path, &body).unwrap();
+
+    let (out, _, code) = run(dir, &["track", "list"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("socket-service — current: bind the socket (2 units left)"),
+        "{out}"
+    );
+    let (out, _, code) = run(dir, &["track", "show", "socket-service"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Goal:        Serve the API on a socket."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Current:     bind the socket (1/2 steps done)"),
+        "{out}"
+    );
+    assert!(out.contains("Later:       routes"), "{out}");
+    let (json, _, _) = run(
+        dir,
+        &["track", "show", "socket-service", "--format", "json"],
+    );
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["current"]["plan"]["total"], 2);
+    let (_, err, code) = run(dir, &["track", "show", "nope"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("open tracks: socket-service"), "{err}");
+
+    let (out, err, code) = run(
+        dir,
+        &["track", "checkpoint", "socket-service", "socket bound"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("socket bound"), "{out}");
+    let after = fs::read_to_string(&path).unwrap();
+    let (kept, added) = after.split_once("## Checkpoints\n").unwrap();
+    assert_eq!(kept, body.split_once("## Checkpoints\n").unwrap().0);
+    assert!(added.starts_with("\n- 20"), "{added}");
+    assert!(added.trim_end().ends_with("— socket bound"), "{added}");
+    run(dir, &["track", "checkpoint", "socket-service", "routes up"]);
+    let changelog = fs::read_to_string(dir.join("CHANGELOG.md")).unwrap();
+    assert!(
+        changelog
+            .contains("— socket service\n\n- socket bound\n- routes up\n- Track `socket-service`\n"),
+        "{changelog}"
+    );
+    let (out, _, _) = run(dir, &["track", "show", "socket-service"]);
+    assert!(out.contains("— routes up\n  - "), "newest first: {out}");
+
+    // check, fmt, scan, and status all see the track.
+    let (out, _, code) = run(dir, &["check"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("socket-service.md"), "clean track: {out}");
+    let (out, _, _) = run(dir, &["status"]);
+    assert!(
+        out.contains("Tracks:\n  socket-service — current: bind the socket"),
+        "{out}"
+    );
+    fs::write(&path, "# Track: x\n* hard\n  wrapped\n\n^^^ why?\n").unwrap();
+    let (out, _, code) = run(dir, &["check"]);
+    assert_eq!(code, 0, "warnings only: {out}");
+    assert!(
+        out.contains("warning[track-section]: missing `## Goal`"),
+        "{out}"
+    );
+    assert!(out.contains("warning[unformatted]"), "{out}");
+    let (out, _, _) = run(dir, &["scan"]);
+    assert!(out.contains("tracks/socket-service.md"), "{out}");
+    assert!(out.contains("why?"), "{out}");
+    let (out, _, code) = run(dir, &["fmt"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("socket-service.md"), "{out}");
 }

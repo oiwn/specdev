@@ -1,10 +1,17 @@
-//! Commands served by `specdev-server` (the `service` feature). The CLI
-//! never starts the server; when it isn't running, these commands fail with
-//! the command that starts it.
+//! Commands served by `specdev-server` (the `service` feature), plus
+//! `service start|stop`, which run and stop it. Nothing else starts the
+//! server: when it isn't running, the other commands fail with the command
+//! that starts it.
 
 mod client;
 
+use std::fs;
 use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -13,6 +20,250 @@ use specdev_api::v1::{self, DecideRequest, DecideResponse, Status};
 use crate::Error;
 use crate::output::{self, Format, Report};
 pub use client::Client;
+
+/// The server binary's name; see `server_binary` for where it is found.
+const SERVER_BIN: &str = "specdev-server";
+
+/// The server's log under `~/.specdev/` when started by `service start`.
+const SERVER_LOG: &str = "logs/server.log";
+
+/// How long `start` waits for the socket and `stop` for it to go away.
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(15);
+const POLL: Duration = Duration::from_millis(50);
+
+/// How long `specdev status` waits for the server's answer.
+const PRESENCE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// `specdev service start`: run `specdev-server serve` in the background,
+/// detached from this terminal, and wait until it answers.
+pub fn start(format: Format) -> Result<(), Error> {
+    let client = Client::from_env()?;
+    let log = specdev_api::paths::home().join(SERVER_LOG);
+    if client.is_running() {
+        let status: Status = client.get(v1::STATUS)?;
+        return output::emit(
+            &lifecycle("already running", &client, status, &log),
+            format,
+        );
+    }
+
+    if let Some(dir) = log.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&log)?;
+    let bin = server_binary();
+    let mut child = Command::new(&bin)
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        // Its own process group: Ctrl-C in this terminal doesn't reach it.
+        .process_group(0)
+        .spawn()
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => Error::Service(format!(
+                "`{}` not found (looked next to specdev and on PATH); install it with `cargo install {SERVER_BIN}`",
+                bin.display()
+            )),
+            _ => Error::Service(format!("starting {}: {err}", bin.display())),
+        })?;
+
+    let deadline = Instant::now() + LIFECYCLE_TIMEOUT;
+    while !client.is_running() {
+        if let Some(exit) = child.try_wait()? {
+            return Err(Error::Service(format!(
+                "{SERVER_BIN} exited at startup ({exit}); see {}{}",
+                log.display(),
+                log_tail(&log)
+            )));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Service(format!(
+                "{SERVER_BIN} did not answer within {} s; see {}",
+                LIFECYCLE_TIMEOUT.as_secs(),
+                log.display()
+            )));
+        }
+        std::thread::sleep(POLL);
+    }
+    let status: Status = client.get(v1::STATUS)?;
+    output::emit(&lifecycle("started", &client, status, &log), format)
+}
+
+/// `SPECDEV_SERVER_BIN` when set, else the binary next to this one, else
+/// whatever `PATH` finds.
+fn server_binary() -> PathBuf {
+    if let Some(bin) = std::env::var_os("SPECDEV_SERVER_BIN")
+        && !bin.is_empty()
+    {
+        return PathBuf::from(bin);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(SERVER_BIN)))
+        .filter(|sibling| sibling.is_file())
+        .unwrap_or_else(|| PathBuf::from(SERVER_BIN))
+}
+
+/// The last lines of the server log, for a startup failure message.
+fn log_tail(log: &Path) -> String {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().rev().take(5).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let tail: Vec<&str> = lines.into_iter().rev().collect();
+    format!(":\n{}", tail.join("\n"))
+}
+
+/// `specdev service stop`: ask the server to shut down and wait until its
+/// socket is gone.
+pub fn stop(format: Format) -> Result<(), Error> {
+    let client = Client::from_env()?;
+    let socket = client.socket().display().to_string();
+    if !client.is_running() {
+        return output::emit(
+            &StopReport {
+                state: "not running",
+                socket,
+            },
+            format,
+        );
+    }
+    let _: v1::Shutdown = client.post(v1::SHUTDOWN, &Value::Null)?;
+    let deadline = Instant::now() + LIFECYCLE_TIMEOUT;
+    while client.is_running() || client.socket().exists() {
+        if Instant::now() >= deadline {
+            return Err(Error::Service(format!(
+                "{SERVER_BIN} is still shutting down after {} s (a running inference finishes first)",
+                LIFECYCLE_TIMEOUT.as_secs()
+            )));
+        }
+        std::thread::sleep(POLL);
+    }
+    output::emit(
+        &StopReport {
+            state: "stopped",
+            socket,
+        },
+        format,
+    )
+}
+
+fn lifecycle(
+    state: &'static str,
+    client: &Client,
+    status: Status,
+    log: &Path,
+) -> StartReport {
+    StartReport {
+        state,
+        version: status.version,
+        device: status.model.device,
+        model: status.model.state,
+        socket: client.socket().display().to_string(),
+        log: log.display().to_string(),
+    }
+}
+
+#[derive(Serialize)]
+struct StartReport {
+    /// `started` or `already running`.
+    state: &'static str,
+    version: String,
+    device: String,
+    /// Model state: `absent`, `loading`, `ready`, or `failed`.
+    model: String,
+    socket: String,
+    /// Where `service start` sends the server's output.
+    log: String,
+}
+
+impl Report for StartReport {
+    fn text(&self) -> String {
+        format!(
+            "{SERVER_BIN} {} {} on {} (model {} on {})\nlog: {}",
+            self.version,
+            self.state,
+            self.socket,
+            self.model,
+            self.device,
+            self.log
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct StopReport {
+    /// `stopped` or `not running`.
+    state: &'static str,
+    socket: String,
+}
+
+impl Report for StopReport {
+    fn text(&self) -> String {
+        format!("{SERVER_BIN} {} ({})", self.state, self.socket)
+    }
+}
+
+/// Whether the server is up, for `specdev status`. Never an error: a
+/// missing or slow server is just reported.
+#[derive(Serialize)]
+pub struct Presence {
+    pub running: bool,
+    pub version: Option<String>,
+    pub device: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Presence {
+    pub fn line(&self) -> String {
+        match (&self.version, &self.error) {
+            (Some(version), _) => format!(
+                "up ({SERVER_BIN} {version}, {})",
+                self.device.as_deref().unwrap_or("?")
+            ),
+            (None, Some(error)) => format!("not answering ({error})"),
+            (None, None) => {
+                "not running (start with `specdev service start`)".into()
+            }
+        }
+    }
+}
+
+pub fn presence() -> Presence {
+    let mut presence = Presence {
+        running: false,
+        version: None,
+        device: None,
+        error: None,
+    };
+    let Ok(client) = Client::from_env() else {
+        return presence;
+    };
+    if !client.is_running() {
+        return presence;
+    }
+    presence.running = true;
+    match client
+        .with_timeout(PRESENCE_TIMEOUT)
+        .get::<Status>(v1::STATUS)
+    {
+        Ok(status) => {
+            presence.version = Some(status.version);
+            presence.device = Some(status.model.device);
+        }
+        Err(error) => presence.error = Some(error.to_string()),
+    }
+    presence
+}
 
 /// `specdev service status`: server, model, queue, and this directory's
 /// project as the server sees it.
@@ -44,7 +295,7 @@ impl Report for StatusReport {
             queue,
             project,
             project_error,
-            storage,
+            cache,
         } = &self.status;
         let mut lines = vec![format!(
             "specdev-server {version} (api {api}) on {}",
@@ -78,22 +329,23 @@ impl Report for StatusReport {
             (None, Some(error)) => format!("project: none ({error})"),
             (None, None) => "project: none".to_string(),
         });
-        if let Some(storage) = storage {
-            lines.push(match &storage.error {
-                Some(error) => {
-                    format!("storage: {} failed ({error})", storage.engine)
-                }
-                None => format!(
-                    "storage: {} (schema {}), {} projects, {} files, {} items",
-                    storage.engine,
-                    storage.schema,
-                    storage.projects,
-                    storage.files,
-                    storage.items
-                ),
-            });
+        if let Some(cache) = cache {
+            lines.push(format!(
+                "cache: {}, {}, {}",
+                count(cache.projects, "project"),
+                count(cache.files, "file"),
+                count(cache.functions, "function")
+            ));
         }
         lines.join("\n")
+    }
+}
+
+fn count(n: u64, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
     }
 }
 

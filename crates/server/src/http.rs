@@ -1,6 +1,7 @@
 //! The `/v1` routes. Every error is an HTTP status plus
 //! `{"error": {"code", "message"}}` (see `specdev_api::v1::code`).
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
@@ -14,18 +15,22 @@ use axum::{Json, Router};
 use specdev_api::calllog;
 use specdev_api::trust::{self, IdentityError, Project};
 use specdev_api::v1::{self, DecideRequest, ErrorBody, ErrorDetail, code};
+use tokio::sync::Notify;
 
-use crate::store::Storage;
+use crate::code::CodeError;
+use crate::store::Store;
 use crate::worker::{DecideError, Inference};
 
 /// Request bodies above this are refused before parsing.
 const BODY_LIMIT: usize = 65_536;
 
-/// Shared by every route; both parts are cheap clones of shared handles.
+/// Shared by every route; every part is a cheap clone of a shared handle.
 #[derive(Clone)]
 pub struct App {
     pub inference: Inference,
-    pub storage: Storage,
+    pub store: Store,
+    /// Notified by `POST /v1/shutdown`; `serve` waits on it.
+    pub shutdown: Arc<Notify>,
 }
 
 pub fn router(app: App) -> Router {
@@ -34,6 +39,8 @@ pub fn router(app: App) -> Router {
         .route(v1::PROJECT, get(project))
         .route(v1::PROJECT_RESET, post(reset))
         .route(v1::DECIDE, post(decide))
+        .route(v1::CODE_STATS, post(code_stats))
+        .route(v1::SHUTDOWN, post(shutdown))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn(log))
@@ -128,6 +135,22 @@ impl From<DecideError> for ApiError {
     }
 }
 
+impl From<CodeError> for ApiError {
+    fn from(error: CodeError) -> Self {
+        let message = error.to_string();
+        match error {
+            CodeError::Path(_) => {
+                Self::new(StatusCode::BAD_REQUEST, code::BAD_REQUEST, message)
+            }
+            CodeError::Internal(_) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code::INTERNAL,
+                message,
+            ),
+        }
+    }
+}
+
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
         let status = match rejection {
@@ -158,27 +181,11 @@ fn resolve_project(headers: &HeaderMap) -> Result<Project, IdentityError> {
         .and_then(|trusted| trust::resolve(header, &trusted))
 }
 
-/// Resolve the project and record it in the cache. A cache failure is
-/// logged, never an identity error: the project is still known.
-async fn known_project(
-    app: &App,
-    headers: &HeaderMap,
-) -> Result<Project, IdentityError> {
+/// Resolve the project and record it in the cache.
+fn known_project(app: &App, headers: &HeaderMap) -> Result<Project, IdentityError> {
     let project = resolve_project(headers)?;
-    if let Ok(store) = app.storage.store()
-        && let Err(error) = store.touch(&project).await
-    {
-        tracing::warn!(%error, "project row not recorded");
-    }
+    app.store.touch(&project);
     Ok(project)
-}
-
-fn storage_error(message: String) -> ApiError {
-    ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        code::STORAGE_UNAVAILABLE,
-        message,
-    )
 }
 
 /// Status never fails on identity: it reports the project or why there is
@@ -186,7 +193,7 @@ fn storage_error(message: String) -> ApiError {
 async fn status(State(app): State<App>, headers: HeaderMap) -> Json<v1::Status> {
     let (project, project_error) = match headers.get(specdev_api::ROOT_HEADER) {
         None => (None, None),
-        Some(_) => match known_project(&app, &headers).await {
+        Some(_) => match known_project(&app, &headers) {
             Ok(project) => (Some(project), None),
             Err(error) => (None, Some(error.to_string())),
         },
@@ -198,7 +205,7 @@ async fn status(State(app): State<App>, headers: HeaderMap) -> Json<v1::Status> 
         queue: app.inference.queue(),
         project,
         project_error,
-        storage: Some(app.storage.status().await),
+        cache: Some(app.store.counts()),
     })
 }
 
@@ -206,17 +213,16 @@ async fn project(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<Project>, ApiError> {
-    Ok(Json(known_project(&app, &headers).await?))
+    Ok(Json(known_project(&app, &headers)?))
 }
 
-/// Drop the project's cached rows; they rebuild on the next request.
+/// Drop the project's cache; it rebuilds on the next request.
 async fn reset(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<Project>, ApiError> {
     let project = resolve_project(&headers)?;
-    let store = app.storage.store().map_err(storage_error)?;
-    store.reset(&project.id).await.map_err(storage_error)?;
+    app.store.reset(&project.id);
     tracing::info!(project = %project.id, "project cache reset");
     Ok(Json(project))
 }
@@ -227,6 +233,31 @@ async fn decide(
 ) -> Result<Json<v1::DecideResponse>, ApiError> {
     let Json(request) = body?;
     Ok(Json(app.inference.decide(request).await?))
+}
+
+/// Rust code stats for paths spelled relative to the caller's working
+/// directory (the root header), served from the per-file cache.
+async fn code_stats(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Result<Json<v1::CodeStatsRequest>, JsonRejection>,
+) -> Result<Json<v1::CodeStats>, ApiError> {
+    let project = known_project(&app, &headers)?;
+    let Json(request) = body?;
+    // `known_project` accepted the header, so it is present and valid.
+    let base = header_text(&headers, specdev_api::ROOT_HEADER).unwrap_or_default();
+    let stats =
+        crate::code::stats(&app.store, &project, base.trim().into(), request.paths)
+            .await?;
+    Ok(Json(stats))
+}
+
+/// Stop the server gracefully: this reply and requests in flight finish
+/// first. Anyone who can reach the user-only socket may ask.
+async fn shutdown(State(app): State<App>) -> Json<v1::Shutdown> {
+    tracing::info!("shutdown requested");
+    app.shutdown.notify_one();
+    Json(v1::Shutdown { stopping: true })
 }
 
 async fn not_found() -> ApiError {

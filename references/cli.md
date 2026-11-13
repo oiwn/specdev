@@ -8,7 +8,7 @@ Every command and flag of the `specdev` CLI, for agents. `SKILL.md` says when to
 - `--format text|json|toon` works on every command; default `text`. Use `json` or `toon` when you parse the output. `init` and `skill` accept only `text`.
 - Exit codes: `0` success; `1` error, refusal, or `check`/`fmt --check` failure. Errors go to stderr as `error: …`.
 - Task ids accept the full id (`0007-status-freshness`), the number (`7` or `0007`), or the slug (`status-freshness`).
-- Commands that write task files (`task` subcommands except `list`, `show`, and `done --dry-run`; `fmt` without `--check`) wait for each other through a lock on `specs/tasks/`, so several agents in one project folder can run them at once. Every rewrite replaces the file in one step; nobody sees half a file.
+- Commands that write task or track files (`task` subcommands except `list`, `show`, and `done --dry-run`; `track new` and `track checkpoint`; `fmt` without `--check`) wait for each other through a lock on `specs/tasks/`, so several agents in one project folder can run them at once. Every rewrite replaces the file in one step; nobody sees half a file.
 - specdev never runs project commands (tests, builds, lints), never writes to git, and never launches agents. You run the commands; specdev checks the ticked boxes.
 
 ## Setup and skill
@@ -19,15 +19,20 @@ Every command and flag of the `specdev` CLI, for agents. `SKILL.md` says when to
 
 ## Inspecting specs
 
-- `specdev check [--staged] [--verbose]` — validates task files and their logs, `_index.md`, scope, ctx, size limits, formatting, and the local skill. Errors exit 1, warnings don't. `--staged` checks only staged files against the scope, as warnings (pre-commit hook use). `--verbose` lists every size warning instead of summarizing those for unchanged files. Run it once per logical step, not after every state command.
-- `specdev status` — health summary: open remarks, ctx progress, ctx warnings, archive nudge (a nudge means ask the user, not archive).
-- `specdev scan` — `^^^` remarks across `specs/` and open task files, open vs resolved (`&&&` answered).
+- `specdev check [--staged] [--verbose]` — validates task files and their logs, `_index.md`, scope, ctx, tracks (`track-section`: a missing `## Goal`, `## Units`, or `## Checkpoints`), size limits, formatting, and the local skill. Errors exit 1, warnings don't. `--staged` checks only staged files against the scope, as warnings (pre-commit hook use). `--verbose` lists every size warning instead of summarizing those for unchanged files. Run it once per logical step, not after every state command.
+- `specdev status` — health summary: open remarks, ctx progress, open tracks with their current unit, whether `specdev-server` is up, ctx warnings, archive nudge (a nudge means ask the user, not archive).
+- `specdev scan` — `^^^` remarks across `specs/`, open task files, and open tracks, open vs resolved (`&&&` answered).
 - `specdev list [--stats]` — spec files with header and size. `--stats` adds headings, checkboxes, remarks, words, code blocks, and tables per file.
-- `specdev fmt [FILES...] [--check]` — normalizes Markdown in `specs/*.md` and open task files: joins hard-wrapped paragraphs, `-` bullets, one blank line around headings. Code, tables, links, and `^^^`/`&&&` lines stay as written. Explicit FILES must be inside that set; anything else is refused before any write. `--check` writes nothing and exits 1 if a file would change.
+- `specdev fmt [FILES...] [--check]` — normalizes Markdown in `specs/*.md`, open task files, and open tracks: joins hard-wrapped paragraphs, `-` bullets, one blank line around headings. Code, tables, links, and `^^^`/`&&&` lines stay as written. Explicit FILES must be inside that set; anything else is refused before any write. `--check` writes nothing and exits 1 if a file would change.
 
-## Code stats
+## Tracks
 
-- `specdev stats [PATHS...]` — per-function stats for Rust sources: complexity, nesting, length. Directories are walked for `.rs` files; pass at least one path (no paths gives an empty report). Hotspots and parse errors are findings, not failures. Thresholds come from `[stats.rust]` in `specdev.toml`. Planned: this becomes a call to `specdev-server` in 0.5 and then needs a running server.
+A track is `specs/tracks/<slug>.md`: plain Markdown you edit, open while the file is in that folder. Only `track checkpoint` writes it, and only the `## Checkpoints` section.
+
+- `specdev track new <slug>` — creates the file from the template (Goal, State, Decisions, Units, Acceptance pre-filled with the project defaults, Learned, Checkpoints). Refused if it exists. Only when the user asks for a track.
+- `specdev track list` — open tracks: current unit (the first `###` under `## Units`), units left, last checkpoint.
+- `specdev track show <slug>` — goal, current unit with its checkbox progress, later units, Acceptance progress, open `^^^` count, the last three checkpoints, and the next step.
+- `specdev track checkpoint <slug> "<summary>"` — adds `- YYYY-MM-DD — <summary>` at the top of `## Checkpoints` and a `CHANGELOG.md` entry (a day's checkpoints of one track share one entry while it is the newest). One line, no gates: run the Acceptance and update the track first. Never touches git.
 
 ## Tasks
 
@@ -44,13 +49,17 @@ A task file is `specs/tasks/<id>.md`: frontmatter and `## Log` are owned by spec
 - `specdev task advance <id> [--to <target>]` — moves to the next status or stage. Without `--to`: draft → ready → implement → verify → review → approval; fix → verify. `--to` takes `draft`, `ready`, `approval`, or a stage (`implement`, `verify`, `review`, `fix`); a later stage is walked step by step with every gate checked, and nothing is written if a gate fails. Never walks out of draft. Required from approval and blocked.
   - Gates: draft → ready needs no open `^^^` and a recorded approval; ready → implement needs no other task in progress or approval; implement → verify needs every Plan box ticked; verify → review needs every Acceptance box ticked; review → approval needs `## Review`. Entering fix past `max_attempts` blocks the task instead (exit 0 with a note).
 - `specdev task block <id> --reason "…"` — blocks from any open status for a real obstacle (not for waiting on review or merge). The user decides where it goes next with `advance --to`.
+- `specdev task drop <ids...> --reason "…" [--dry-run]` — closes tasks that won't be done (superseded, duplicate, out of date) from any open status, blocked included: logs `dropped: <reason>`, sets status `dropped`, moves each file to `specs/tasks/done/`, regenerates `_index.md` (listed under Dropped). No gates and no `CHANGELOG.md` entry. All tasks are checked before any is written. Run it only when the user decided to drop the task; never block a task as a stand-in.
 - `specdev task done <ids...> [--approval "<confirmed string>"] [--dry-run]` — closes accepted tasks from approval: logs the approval, moves each file to `specs/tasks/done/`, writes a dated `CHANGELOG.md` entry from its `## Summary`, regenerates `_index.md`. All tasks are checked before any is written. Refused while `## Manual checks` has unticked boxes or `## Summary` is missing. `--dry-run` shows what would close, or why not, and writes nothing. Never touches git.
 
 ## Server commands
 
-Need the `service` cargo feature (on by default) and a running `specdev-server`. The CLI never starts the server; when it isn't running, these exit 1 with the command that starts it (`specdev-server serve`). Each call sends the current directory so the server knows the project; the project must be trusted (`specdev init`).
+Need the `service` cargo feature (on by default) and, except for `service start`, a running `specdev-server`. When it isn't running, they exit 1 with the command that starts it (`specdev service start`). Each call sends the current directory so the server knows the project; `stats` needs the project to be trusted (`specdev init`).
 
-- `specdev service status` — server version, model state and device, decide queue, this directory's project, and cache counts.
+- `specdev service start` — starts `specdev-server` in the background and waits until it answers; prints version, device, and the log path (`~/.specdev/logs/server.log`). Already running: says so, exit 0. The binary is `SPECDEV_SERVER_BIN`, else the one next to `specdev`, else on `PATH`.
+- `specdev service stop` — asks the server to shut down and waits until its socket is gone. Not running: says so, exit 0. Other projects and agents share the server: stop it only when the user asks.
+- `specdev service status` — server version, model state and device, decide queue, this directory's project, and cache counts (projects, files, functions).
+- `specdev stats [PATHS...]` — per-function stats for Rust sources: complexity, nesting, length, first line. Paths are files or directories inside the project, relative to the current directory; no path means the current directory. Directories are walked for `.rs` files, skipping `target/`, dot-directories, and symlinks. The server parses and caches per file; the CLI flags hotspots against `[stats.rust]` in `specdev.toml`. Hotspots and parse errors are findings, not failures; a path outside the project or a missing one is an error.
 - `specdev decide` — reads `{"state": "…", "questions": {…}}` on stdin (boolean, choice, or score questions; 1 to 8 per request) and prints probabilities, the top answer, and confidence per question. A full queue is retried automatically (up to 10 times, 1 s apart). Answers are advisory: they never approve, block, or change anything. See the `decide` skill for the request format.
 
 ## Call log
@@ -61,5 +70,6 @@ Every `specdev` call and every `specdev-server` request is appended as one JSON 
 
 - `SPECDEV_HOME` — moves `~/.specdev` (trust file, server socket, call log).
 - `SPECDEV_SERVER_SOCKET` — the server's socket path (default `$SPECDEV_HOME/specdev-server.sock`).
+- `SPECDEV_SERVER_BIN` — the server binary `service start` runs.
 - `SPECDEV_SESSION` — names the session in the call log; default is the project directory. Also sent to the server.
 - `SPECDEV_CALL_LOG` — `0` turns the call log off.

@@ -76,6 +76,10 @@ max_words = 2500
 max_plan_steps = 12
 max_scope = 12
 
+[quality.track]
+max_lines = 300
+max_words = 3000
+
 [quality.ctx]
 max_lines = 120
 max_words = 600
@@ -91,7 +95,7 @@ max_words = 3000
 
 - **`errors`** — `false` (default): quality violations are warnings. `true`: they become errors — and the state commands' safety net then also refuses changes that would add one (e.g. a `scope add` past `max_scope`).
 - **`forbid_tables`** — flag Markdown tables and ASCII box diagrams in `specs/` and task files; they read badly in terminal editors.
-- **Kind tables** — `task` (open task files), `ctx`, `overview`, `changelog`; other `specs/*.md` get only the table rule. Metrics per file: lines, words, plan steps (tasks), scope entries (tasks).
+- **Kind tables** — `task` (open task files), `track` (open tracks in `specs/tracks/`), `ctx`, `overview`, `changelog`; other `specs/*.md` get only the table rule. Metrics per file: lines, words, plan steps (tasks), scope entries (tasks).
 - **`[quality.task]` is the default grade** — limits for tasks that declare no grade.
 
 ## `[log]` — the call log

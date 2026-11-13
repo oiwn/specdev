@@ -38,7 +38,7 @@ pub type QuestionProbs = (String, Vec<(String, f64)>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecideDevice {
     Cpu,
-    /// macOS GPU via Metal; needs the `decide-metal` feature.
+    /// macOS GPU via Metal; compiled in on Apple Silicon only.
     Metal,
 }
 

@@ -56,6 +56,10 @@ max_words = 2500
 max_plan_steps = 12
 max_scope = 12
 
+[quality.track]
+max_lines = 300
+max_words = 3000
+
 [quality.ctx]
 max_lines = 120
 max_words = 600
@@ -69,7 +73,7 @@ max_lines = 400
 max_words = 3000
 ```
 
-Quality findings are warnings unless `errors = true`. `forbid_tables` flags Markdown tables and ASCII box diagrams in specs and task files.
+Quality findings are warnings unless `errors = true`. `forbid_tables` flags Markdown tables and ASCII box diagrams in specs, task files, and tracks. `[quality.track]` applies to open tracks in `specs/tracks/`.
 
 Task grades let a task declare a different size budget with `specdev task set <id> grade <name>`. Define additional grades under `[quality.grade.<name>]`. Grade values override the task defaults; omitted values inherit from `[quality.task]`. Prefer smaller tasks with dependencies over routinely raising limits.
 
@@ -82,7 +86,7 @@ nesting_warn = 4
 length_warn = 60
 ```
 
-`specdev stats` flags functions at or above these thresholds. These are inspection signals and do not fail a check or justify a refactor by themselves.
+`specdev stats` flags functions at or above these thresholds. The metrics come from `specdev-server`; the CLI applies the thresholds. These are inspection signals and do not fail a check or justify a refactor by themselves.
 
 ## Call log
 
@@ -93,4 +97,4 @@ calls = true
 
 Every `specdev` call is recorded in `~/.specdev/logs/calls-YYYY-MM.jsonl` (see [call log](commands.md#call-log)). `calls = false` stops recording calls made in this project; `SPECDEV_CALL_LOG=0` stops it everywhere.
 
-See the [agent configuration reference](../references/config.md) for further explanation and configuration recipes. MCP runtime settings are separate environment variables, documented in [MCP setup](mcp.md#settings).
+See the [agent configuration reference](../references/config.md) for further explanation and configuration recipes. Server runtime settings are separate environment variables, documented in [server setup](server.md#settings).

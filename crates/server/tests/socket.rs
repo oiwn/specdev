@@ -230,7 +230,7 @@ fn project_comes_from_root_header_and_trust_file() {
 }
 
 #[test]
-fn storage_records_projects_and_reset_drops_one() {
+fn cache_records_projects_and_reset_drops_one() {
     let home = tempfile::TempDir::new().unwrap();
     let roots = ["one", "two"].map(|name| home.path().join(name));
     let mut trust = String::new();
@@ -241,12 +241,8 @@ fn storage_records_projects_and_reset_drops_one() {
     std::fs::write(home.path().join("trusted.toml"), trust).unwrap();
     let server = Server::start(home.path());
     let header = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
-    let projects = || server.get("/v1/status", "").1["storage"]["projects"].clone();
+    let projects = || server.get("/v1/status", "").1["cache"]["projects"].clone();
 
-    let (_, body) = server.get("/v1/status", "");
-    assert_eq!(body["storage"]["engine"], "mem");
-    assert_eq!(body["storage"]["schema"], 1);
-    assert!(body["storage"]["error"].is_null());
     assert_eq!(projects(), 0);
 
     // Resolving a project records it once, however often it is asked for.
@@ -264,6 +260,117 @@ fn storage_records_projects_and_reset_drops_one() {
     let (status, _, body) =
         server.call("POST", "/v1/project/reset", &header(&other), "");
     assert_eq!((status, error_code(&body)), (403, "untrusted"));
+}
+
+#[test]
+fn code_stats_are_cached_per_file_and_follow_edits() {
+    let home = tempfile::TempDir::new().unwrap();
+    let root = home.path().join("proj");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "fn hot(a: bool, b: bool) -> u32 {\n    if a && b { 1 } else { 0 }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/calm.rs"), "fn calm() {}\n").unwrap();
+    std::fs::write(root.join("target/gen.rs"), "fn gen() {}\n").unwrap();
+    std::fs::write(home.path().join("outside.rs"), "fn out() {}\n").unwrap();
+    std::fs::write(
+        home.path().join("trusted.toml"),
+        format!("[[root]]\npath = \"{}\"\n", root.display()),
+    )
+    .unwrap();
+    let server = Server::start(home.path());
+    let header = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let stats = |dir: &Path, paths: Value| {
+        let body = json!({ "paths": paths }).to_string();
+        let (status, _, body) =
+            server.call("POST", "/v1/code/stats", &header(dir), &body);
+        (status, body)
+    };
+    let cache = || server.get("/v1/status", "").1["cache"].clone();
+
+    // A directory walk: sorted, `target/` skipped, raw metrics only.
+    let (status, body) = stats(&root, json!(["."]));
+    assert_eq!(status, 200, "{body}");
+    let files = body["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{body}");
+    assert_eq!(files[0]["path"], "src/calm.rs");
+    assert_eq!(files[1]["path"], "src/lib.rs");
+    let hot = &files[1]["functions"][0];
+    assert_eq!(
+        (&hot["name"], &hot["line"], &hot["complexity"]),
+        (&json!("hot"), &json!(1), &json!(3))
+    );
+    assert!(hot.get("hotspots").is_none());
+    assert_eq!(cache()["files"], 2);
+    assert_eq!(cache()["parses"], 2);
+
+    // The same request again parses nothing; so does a subdirectory caller.
+    stats(&root, json!(["."]));
+    let (_, body) = stats(&root.join("src"), json!(["lib.rs"]));
+    assert_eq!(body["files"][0]["path"], "lib.rs");
+    assert_eq!(cache()["parses"], 2);
+
+    // An edit re-parses that file only; a broken file is a finding.
+    std::fs::write(root.join("src/calm.rs"), "fn calm( {\n// longer now\n")
+        .unwrap();
+    let (status, body) = stats(&root, json!(["src"]));
+    assert_eq!(status, 200);
+    let calm = &body["files"][0];
+    assert!(
+        calm["parse_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("parse error")
+    );
+    assert_eq!(cache()["parses"], 3);
+
+    // A deleted file leaves the cache on the next walk.
+    std::fs::remove_file(root.join("src/calm.rs")).unwrap();
+    let (_, body) = stats(&root, json!(["src"]));
+    assert_eq!(body["files"].as_array().unwrap().len(), 1);
+    assert_eq!(cache()["files"], 1);
+
+    // Paths stay inside the project.
+    for bad in ["../outside.rs", "/etc/hosts", "src/missing.rs", ""] {
+        let (status, body) = stats(&root, json!([bad]));
+        assert_eq!((status, error_code(&body)), (400, "bad_request"), "{bad}");
+    }
+    std::os::unix::fs::symlink(
+        home.path().join("outside.rs"),
+        root.join("link.rs"),
+    )
+    .unwrap();
+    let (status, body) = stats(&root, json!(["link.rs"]));
+    assert_eq!((status, error_code(&body)), (400, "bad_request"));
+    let (status, body) = stats(home.path(), json!(["."]));
+    assert_eq!((status, error_code(&body)), (403, "untrusted"));
+
+    // Reset drops the project's files.
+    server.call("POST", "/v1/project/reset", &header(&root), "");
+    assert_eq!(cache()["files"], 0);
+}
+
+#[test]
+fn shutdown_route_stops_the_server_and_removes_the_socket() {
+    let home = tempfile::TempDir::new().unwrap();
+    let mut server = Server::start(home.path());
+    let (status, _, body) = server.call("POST", "/v1/shutdown", "", "");
+    assert_eq!((status, &body["stopping"]), (200, &json!(true)));
+    let mut child = server.child.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        if let Some(exit) = child.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline, "shutdown timeout");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(exit.success(), "exit status {exit}");
+    assert!(!server.socket.exists(), "shutdown removes the socket");
 }
 
 #[test]

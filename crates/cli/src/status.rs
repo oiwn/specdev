@@ -76,6 +76,11 @@ pub fn run(root: &Path, format: Format) -> Result<(), Error> {
         });
     }
 
+    report.tracks = crate::track::cmd::summaries(root)?;
+    #[cfg(feature = "service")]
+    {
+        report.server = Some(crate::service::presence());
+    }
     report.warnings = spec_diagnostics(root)?;
     output::emit(&report, format)
 }
@@ -178,6 +183,12 @@ fn root_file_diagnostics(root: &Path) -> Vec<Diagnostic> {
 struct StatusReport {
     core: Vec<CoreFile>,
     extra: Vec<ExtraFile>,
+    /// Open tracks in `specs/tracks/`.
+    tracks: Vec<crate::track::cmd::TrackSummary>,
+    /// Whether specdev-server answers; absent in builds without `service`.
+    #[cfg(feature = "service")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<crate::service::Presence>,
     open: usize,
     resolved: usize,
     warnings: Vec<Diagnostic>,
@@ -249,10 +260,20 @@ impl Report for StatusReport {
                 }
             }
         }
+        if !self.tracks.is_empty() {
+            out.push("\nTracks:".to_string());
+            for track in &self.tracks {
+                out.push(format!("  {}", track.line()));
+            }
+        }
         out.push(format!(
             "\nMarkers: {} open, {} resolved",
             self.open, self.resolved
         ));
+        #[cfg(feature = "service")]
+        if let Some(server) = &self.server {
+            out.push(format!("Server: {}", server.line()));
+        }
         if !self.warnings.is_empty() {
             out.push("\nWarnings:".to_string());
             for w in &self.warnings {

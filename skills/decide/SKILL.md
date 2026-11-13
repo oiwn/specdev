@@ -64,8 +64,7 @@ forward pass; it does not think out loud and cannot look anything up.
    ```
 
    `specdev decide` asks the running `specdev-server`; if it isn't running,
-   the error says how to start it. Don't start it yourself unless the human
-   asks. Prefer `--format toon` (as above): it carries the same
+   the error says how to start it (`specdev service start`). Prefer `--format toon` (as above): it carries the same
    probabilities in far fewer tokens — context is the budget.
    `--format text` (the default) gives one human-readable line per
    question; `specdev service status` shows whether the model is ready.
@@ -133,4 +132,4 @@ skill graduates from experimental, and where fine-tuning would pay.
 ## Install
 
 Installed with every other skill by `specdev skill install [--local]`.
-Requires a `specdev` built with the default `service` feature and the separate server: `cargo install --path crates/server --features decide-metal`, then `specdev-server prepare` once (explicit model download) and `env SPECDEV_SERVER_DEVICE=metal specdev-server serve`. The server keeps the model loaded and serves every `specdev decide` call over a user-only Unix socket. Never treat a probability as task approval.
+Requires a `specdev` built with the default `service` feature and the separate server: `cargo install specdev-server`, then `specdev-server prepare` once (explicit model download) and `specdev service start` (Metal is the default device on Apple Silicon). The server keeps the model loaded and serves every `specdev decide` call over a user-only Unix socket. Never treat a probability as task approval.

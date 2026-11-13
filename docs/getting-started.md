@@ -10,7 +10,7 @@ Install with a recent stable Rust toolchain:
 cargo install specdev
 ```
 
-From a repository checkout, use `cargo install --path crates/cli`. The CLI works without the MCP server or model weights.
+From a repository checkout, use `cargo install --path crates/cli`. The spec workflow works without the server or model weights.
 
 ## Set up your project
 
@@ -27,7 +27,7 @@ specdev skill install --local
 
 Describe your project in `specs/overview.md`. Put the current focus, shared context, task links, and next action in `specs/ctx.md`. Ask your agent to read both before planning or changing code.
 
-For well-defined work, ask your agent to create a task with a plan, scope, and acceptance checks. Review the draft, let the agent implement and verify it, then accept the result. Small direct fixes do not require a task file.
+For well-defined work, ask your agent to create a task with a plan, scope, and acceptance checks. Review the draft, let the agent implement and verify it, then accept the result. Small direct fixes do not require a task file. For longer work in one area, ask for a track: one file the agent works unit by unit, stopping at checkpoints for your check and commit.
 
 ## Check the work
 
@@ -39,6 +39,6 @@ specdev check
 
 The CLI checks the recorded state. Your agent runs the project's builds and tests. See [commands and task workflow](commands.md) for the full pipeline and [configuration](configuration.md) to tailor checks to your project.
 
-## Optional local inference
+## Optional local server
 
-The separate `specdev-server` adds local advisory decision-model inference. It is optional; the CLI and spec workflow stand on their own. Follow [server setup](server.md) when you need it.
+The separate `specdev-server` adds Rust code stats (`specdev stats`) and local advisory decision-model inference (`specdev decide`). It is optional; the spec workflow stands on its own. Install it with `cargo install specdev-server` and start it with `specdev service start`; see [server setup](server.md).

@@ -4,6 +4,7 @@
 
 pub mod cmd;
 pub mod done;
+pub mod drop;
 mod frontmatter;
 mod id;
 mod log;
@@ -68,9 +69,15 @@ str_enum!(Status, "status" {
     Approval => "approval",
     Done => "done",
     Blocked => "blocked",
+    Dropped => "dropped",
 });
 
 impl Status {
+    /// Finished for good, done or dropped: the file belongs in `done/`.
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Done | Self::Dropped)
+    }
+
     /// Current work: in progress, or waiting for the user's acceptance.
     pub fn is_active(self) -> bool {
         matches!(self, Self::InProgress | Self::Approval)

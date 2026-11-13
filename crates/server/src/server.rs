@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::decide::DecideDevice;
-use crate::store::Storage;
+use crate::store::Store;
 use crate::worker::{Config, Inference};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -27,12 +27,13 @@ specdev-server [serve|prepare|--version]
 serve (default): serve the v1 API over the user-only Unix socket
 prepare: download the TinyJev model into the Hugging Face cache
 
-Clients: the specdev CLI (`specdev service status`, `specdev decide`).
+Clients: the specdev CLI (`specdev service start|stop|status`, `specdev stats`,
+`specdev decide`).
 
 Environment:
   SPECDEV_HOME                   moves ~/.specdev (socket and trust file)
   SPECDEV_SERVER_SOCKET          socket path (default $SPECDEV_HOME/specdev-server.sock)
-  SPECDEV_SERVER_DEVICE          cpu (default) or metal
+  SPECDEV_SERVER_DEVICE          cpu or metal (default: metal on Apple Silicon, else cpu)
   SPECDEV_SERVER_PRELOAD         1 (default) loads the model at startup; 0 on first decide
   SPECDEV_SERVER_QUEUE_CAPACITY  waiting decide requests, default 8 (1..1024)
   SPECDEV_SERVER_TIMEOUT_SECONDS decide deadline, default 30 (1..3600)
@@ -63,10 +64,20 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
+/// Metal is compiled in on Apple Silicon (a target-specific dependency
+/// feature) and is the default there; everything else defaults to the CPU.
+const DEFAULT_DEVICE: DecideDevice =
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        DecideDevice::Metal
+    } else {
+        DecideDevice::Cpu
+    };
+
 fn device() -> Result<DecideDevice> {
     match std::env::var("SPECDEV_SERVER_DEVICE").as_deref() {
         Ok("metal") => Ok(DecideDevice::Metal),
-        Ok("cpu") | Err(_) => Ok(DecideDevice::Cpu),
+        Ok("cpu") => Ok(DecideDevice::Cpu),
+        Err(_) => Ok(DEFAULT_DEVICE),
         _ => Err("SPECDEV_SERVER_DEVICE must be cpu or metal".into()),
     }
 }
@@ -142,7 +153,6 @@ async fn serve() -> Result<()> {
     };
     let path = specdev_api::paths::socket_path();
     let bound = bind(&path)?;
-    let storage = Storage::open().await;
     let (inference, worker) = Inference::spawn(Config {
         device,
         capacity,
@@ -160,14 +170,19 @@ async fn serve() -> Result<()> {
     );
     // The router owns the only `Inference` handle. It drops when `serve`
     // returns, which closes the queue and lets the worker thread exit.
-    let app = crate::http::App { inference, storage };
+    let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
+    let app = crate::http::App {
+        inference,
+        store: Store::default(),
+        shutdown: shutdown.clone(),
+    };
     let Bound {
         listener,
         inode,
         _lock: lock,
     } = bound;
     let served = axum::serve(listener, crate::http::router(app))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown))
         .await;
     remove_own_socket(&path, inode);
     // Released only after the socket is gone, so a new server never
@@ -178,13 +193,15 @@ async fn serve() -> Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+/// Ctrl-C, SIGTERM, or `POST /v1/shutdown` (which notifies `requested`).
+async fn shutdown_signal(requested: std::sync::Arc<tokio::sync::Notify>) {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate =
         signal(SignalKind::terminate()).expect("install SIGTERM handler");
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {},
         _ = terminate.recv() => {},
+        _ = requested.notified() => {},
     }
     tracing::info!("shutting down");
 }

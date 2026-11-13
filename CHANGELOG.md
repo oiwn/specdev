@@ -11,6 +11,16 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-11 — specdev service — server, code stats, TinyJev
+
+- remove SurrealDB: the server cache is plain in-memory maps; release server binary 54.3 MB → 8.4 MB; status reports `cache` counts instead of `storage`
+- track machinery: `specdev track new|list|show|checkpoint`; `check`, `fmt`, `scan`, and `status` cover `specs/tracks/`; new `[quality.track]` limits
+- code stats on the server: `POST /v1/code/stats` parses Rust with syn and caches per file; `specdev stats` is now a service client (breaking: needs a running server) and no longer builds syn into the CLI
+- service start and stop: `specdev service start|stop`, `POST /v1/shutdown`, a `Server:` line in `specdev status`; Metal is compiled in and the default on Apple Silicon (`decide-metal` feature removed)
+- skill and docs: the skill teaches tracks and the friction log (`specs/specdev.md`); CLI reference, code-health and decide skills, docs, README, overview, and binaries match the 0.5 commands
+- release 0.5 prepared: CLI 0.5.0 and specdev-server 0.2.0, all three crates pass `cargo publish --dry-run`, both binaries and the skills installed and checked end to end; publishing is the operator's step
+- Track `specdev-service`
+
 ## 2026-11-11 — cli call log
 
 - Call log: every `specdev` call and `specdev-server` request is appended to `~/.specdev/logs/calls-YYYY-MM.jsonl` with full arguments, `decide` input, exit code or status, error text, timing, and a shared session (`SPECDEV_SESSION`, else the project root); off with `SPECDEV_CALL_LOG=0` or `[log] calls = false`.

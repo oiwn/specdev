@@ -20,14 +20,32 @@ To install the CLI from a checkout, run `cargo install --path crates/cli`. Defau
 
 ## Server commands
 
-These talk to a running `specdev-server` over its user-only Unix socket (see [server setup](server.md)). The CLI never starts the server; when it isn't running, they exit 1 with the command that starts it. Each call sends the current directory, so the server knows the project.
+These talk to `specdev-server` over its user-only Unix socket (see [server setup](server.md)). `service start` runs it in the background; the other commands need it running and otherwise exit 1 with the command that starts it. Each call sends the current directory, so the server knows the project.
 
 ```sh
-specdev service status                  # server version, model state, queue, this project
+specdev service start                   # run specdev-server in the background
+specdev service status                  # server version, model state, queue, this project, cache
+specdev stats crates/cli/src            # per-function Rust complexity, nesting, and length
 specdev decide --format toon < q.json   # advisory TinyJev answers for a JSON request
+specdev service stop                    # shut the server down
 ```
 
+`stats` takes files or directories inside the project, relative to the current directory (default: the current directory). The server parses and caches the metrics per file; the CLI flags hotspots against `[stats.rust]` in `specdev.toml` and prints them as `name:line`. Hotspots are inspection candidates, not automatic refactoring decisions; they and parse errors never fail the command. The project must be trusted (`specdev init`).
+
 `decide` reads `{"state": "...", "questions": {...}}` on stdin (boolean, choice, or score questions) and prints probabilities, the top answer, and confidence per question. A full queue is a "busy; retry later" error. Results are advisory; they never approve or change tasks.
+
+## Tracks
+
+A track is a continuous task: ongoing work in one area kept in one plain Markdown file, `specs/tracks/<slug>.md`, that the agent rewrites in place. It has no frontmatter, stages, or scope. The agent works the first unit under `## Units`, runs the shared `## Acceptance`, updates the file, records a checkpoint, and stops for your check and commit. A track is open while its file is in `specs/tracks/`; close one by moving or deleting the file.
+
+```sh
+specdev track new socket-service                          # scaffold the file
+specdev track list                                        # open tracks, current unit, last checkpoint
+specdev track show socket-service                         # goal, progress, recent checkpoints, next step
+specdev track checkpoint socket-service "socket bound"    # dated line + CHANGELOG entry
+```
+
+`track checkpoint` is the only command that writes a track, and only its `## Checkpoints` section; it has no gates. `check`, `fmt`, `scan`, and `status` cover open tracks. Use tasks for a single change that needs its own approval; a task can run alongside a track.
 
 ## Task workflow
 
@@ -70,6 +88,7 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 - `task scope <id> add <path>... --reason "..."` adds paths; `task scope <id> rm <path> [--reason "..."]` removes one.
 - `task set <id> <field> <value>` sets `source`, `grade`, `depends`, or configured extra fields. Dependencies are comma-separated IDs; an empty value clears a field.
 - `task block <id> --reason "..."` records an obstacle; the human decides where work resumes.
+- `task drop <ids...> --reason "..."` closes tasks that won't be done (superseded, duplicate) from any open status: status `dropped`, moved to `specs/tasks/done/`, no CHANGELOG entry.
 - `task done <ids...> --approval "..." --dry-run` previews batch closure. Every task must pass before any closes.
 - `task index` regenerates `specs/tasks/_index.md`.
 
@@ -79,16 +98,16 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 
 `specdev check --staged` is intended for pre-commit hooks. Scope findings are warnings there. In the working tree, scope findings are warnings by default; `[task] explicit_only = false` makes them errors and requires explicit task tracking for changes.
 
-`specdev fmt [<file>...]` formats specs and open task files: soft-wrapped paragraphs, consistent bullets, and spacing around headings. Code, links, tables, and remark lines remain intact. Explicit paths must be within the supported spec set. Add `--check` to report formatting differences without writing.
+`specdev fmt [<file>...]` formats specs, open task files, and open tracks: soft-wrapped paragraphs, consistent bullets, and spacing around headings. Code, links, tables, and remark lines remain intact. Explicit paths must be within the supported spec set. Add `--check` to report formatting differences without writing.
 
 ## Inspect
 
-- `specdev status` reports spec health, remarks, and context plan progress.
-- `specdev scan` finds human remarks and adjacent agent answers in specs and open task files.
+- `specdev status` reports spec health, remarks, context plan progress, open tracks, and whether the server is up.
+- `specdev scan` finds human remarks and adjacent agent answers in specs, open task files, and open tracks.
 - `specdev list [--stats]` lists spec files; `--stats` adds Markdown metrics.
-- `specdev stats <paths...>` reports per-function Rust complexity, nesting, and length. Hotspots are inspection candidates, not automatic refactoring decisions. Parse/read errors can fail the command; hotspot thresholds do not.
+- `specdev stats [paths...]` reports Rust code stats from the server; see [server commands](#server-commands).
 
-The global `--format json|toon` flag provides structured output for `check`, `task`, `fmt`, `scan`, `status`, `list`, and `stats`. `init` and `skill` support text output only.
+The global `--format json|toon` flag provides structured output for `check`, `task`, `track`, `fmt`, `scan`, `status`, `list`, `stats`, `service`, and `decide`. `init` and `skill` support text output only.
 
 ## Call log
 

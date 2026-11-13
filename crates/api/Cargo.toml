@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Shared contract between the specdev CLI and specdev-server: v1 types, socket path, project trust"
+repository = "https://github.com/oiwn/specdev"
+readme = "../../docs/server.md"
+keywords = ["specs", "agent", "api"]
+categories = ["development-tools"]
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

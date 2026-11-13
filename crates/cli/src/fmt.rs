@@ -89,14 +89,14 @@ fn resolve_targets(
         Ok(targets)
     } else {
         Err(Error::Usage(format!(
-            "fmt covers only specs/*.md and open task files; not {}",
+            "fmt covers only specs/*.md, open task files, and open tracks; not {}",
             rejected.join(", ")
         )))
     }
 }
 
-/// `specs/*.md` and the open task files `specs/tasks/*.md` (no generated
-/// `_` files, nothing in `done/`).
+/// `specs/*.md`, the open task files `specs/tasks/*.md`, and the open
+/// tracks `specs/tracks/*.md` (no generated `_` files, nothing in `done/`).
 pub fn default_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let specs = root.join("specs");
     if !specs.is_dir() {
@@ -109,6 +109,7 @@ pub fn default_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
     if tasks.is_dir() {
         files.extend(markdown_in(&tasks)?);
     }
+    files.extend(crate::track::files(root)?);
     Ok(files)
 }
 

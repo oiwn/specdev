@@ -91,16 +91,31 @@ impl TaskStore {
                 .filter(|t| statuses.contains(&t.front.status))
                 .collect()
         };
-        let mut done: Vec<&Task> = self.done.iter().collect();
-        done.extend(in_group(&[Status::Done]));
-        done.sort_by_key(|t| t.front.id.clone());
+        // Archived tasks split by how they closed; everything else in done/
+        // (even a wrong status) lists as done.
+        let archived = |dropped: bool| -> Vec<&Task> {
+            let status = if dropped {
+                Status::Dropped
+            } else {
+                Status::Done
+            };
+            let mut tasks: Vec<&Task> = self
+                .done
+                .iter()
+                .filter(|t| (t.front.status == Status::Dropped) == dropped)
+                .chain(in_group(&[status]))
+                .collect();
+            tasks.sort_by_key(|t| t.front.id.clone());
+            tasks
+        };
 
         let groups = [
             ("Active", in_group(&[Status::InProgress, Status::Approval])),
             ("Queue", in_group(&[Status::Ready])),
             ("Draft", in_group(&[Status::Draft])),
             ("Blocked", in_group(&[Status::Blocked])),
-            ("Done", done),
+            ("Done", archived(false)),
+            ("Dropped", archived(true)),
         ];
 
         let mut out = format!("{INDEX_HEADER}\n# Tasks\n");
@@ -137,7 +152,7 @@ fn queue_rank(status: Status) -> u8 {
         Status::Ready => 1,
         Status::Draft => 2,
         Status::Blocked => 3,
-        Status::Done => 4,
+        Status::Done | Status::Dropped => 4,
     }
 }
 

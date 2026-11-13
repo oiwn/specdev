@@ -1,7 +1,7 @@
 # specdev experiment kit — decision-model probes from the decide skill (0020).
 # Recipes pipe a JSON request into `specdev decide`, which asks the running
-# specdev-server (start it with `specdev-server serve`; choose the device
-# there, e.g. `env SPECDEV_SERVER_DEVICE=metal specdev-server serve`).
+# specdev-server (start it with `specdev service start`; Metal is the default
+# device on Apple Silicon, `SPECDEV_SERVER_DEVICE=cpu` forces the CPU).
 #
 # The experiment: log every answer with its outcome, one line per probe in
 # decisions.log — `date | probe | answer (p, conf) | RIGHT/WRONG/UNSURE`.
@@ -70,10 +70,10 @@ jev-issue n:
         | jq -Rs '{state: ., questions: {kind: {type: "choice", instructions: "What kind of issue is this?", criteria: {bug: "something behaves wrongly", feature: "a new capability", chore: "cleanup, tooling, or hygiene", question: "asks or explores without demanding change"}}, heat: {type: "score", instructions: "How much friction is behind this issue?", criteria: ["none", "mild", "annoying", "painful"]}}}' \
         | specdev decide --format toon
 
-# What to do with a file's worst hotspot: just jev-hotspot src/task/transition.rs
+# What to do with a file's worst hotspot: just jev-hotspot crates/cli/src/task/transition.rs
 jev-hotspot f:
     #!/bin/sh
     set -e
-    specdev stats "$1" --format json | jq -r '.files[0].functions[0] | "Function \(.name) in a Rust codebase: cyclomatic complexity \(.complexity), nesting depth \(.nesting), \(.length) lines long."' \
+    specdev stats "$1" --format json | jq -r '.files[0].functions | max_by(.complexity) | "Function \(.name) in a Rust codebase: cyclomatic complexity \(.complexity), nesting depth \(.nesting), \(.length) lines long."' \
         | jq -Rs '{state: ., questions: {action: {type: "choice", instructions: "What should be done with this function?", criteria: {refactor: "split it before touching it again", note: "record in cleanup notes, fix when next touched", leave: "the complexity is essential to the problem"}}}}' \
         | specdev decide

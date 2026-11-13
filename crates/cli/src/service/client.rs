@@ -20,8 +20,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 const BUSY_TRIES: u32 = 10;
 const BUSY_WAIT: Duration = Duration::from_secs(1);
 
-/// A retryable 503: the queue was full. Other 503s (model absent,
-/// storage failed) won't fix themselves by waiting.
+/// A retryable 503: the queue was full. Other 503s (model absent) won't
+/// fix themselves by waiting.
 fn is_busy(status: u16, body: &[u8]) -> bool {
     status == 503
         && serde_json::from_slice::<ErrorBody>(body)
@@ -47,6 +47,16 @@ impl Client {
 
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// The same client with a different read and write timeout.
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        Self { timeout, ..self }
+    }
+
+    /// Whether something accepts connections on the socket.
+    pub fn is_running(&self) -> bool {
+        UnixStream::connect(&self.socket).is_ok()
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
@@ -110,7 +120,7 @@ impl Client {
             match err.kind() {
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
                     Error::Service(format!(
-                        "specdev-server is not running (no server at {}); start it with `specdev-server serve`",
+                        "specdev-server is not running (no server at {}); start it with `specdev service start`",
                         self.socket.display()
                     ))
                 }
@@ -152,7 +162,7 @@ impl Client {
         match err.kind() {
             ErrorKind::WouldBlock | ErrorKind::TimedOut => Error::Service(format!(
                 "specdev-server did not answer within {} s",
-                self.timeout.as_secs()
+                self.timeout.as_secs_f32()
             )),
             _ => Error::Service(format!(
                 "talking to specdev-server at {}: {err}",

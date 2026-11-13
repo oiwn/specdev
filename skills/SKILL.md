@@ -7,9 +7,10 @@ description: >
   its right home (changelog/roadmap/ideas/overview), address user remarks
   marked with ^^^ and answer with &&&. Drive task files in specs/tasks/
   through the specdev CLI (task new/advance/scope/done, check) instead of
-  editing their state by hand. Trigger when the user asks to work on specs,
-  continue from specs, pick up or create a task, address remarks, compress
-  specs, or when entering a project with a specs/ directory.
+  editing their state by hand, and work tracks in specs/tracks/ (continuous
+  tasks) unit by unit with checkpoints. Trigger when the user asks to work on
+  specs, continue from specs, pick up or create a task or track, address
+  remarks, compress specs, or when entering a project with a specs/ directory.
 ---
 
 Teaches the agent to work with project specs as the primary planning, coordination, and memory surface. Specs are Markdown files in a `specs/` directory. The agent reads them, updates them, and uses them as context before writing code. The `specdev` CLI owns the structured parts (task state, logs, indexes) and checks everything; the agent owns the prose.
@@ -32,7 +33,7 @@ Hold these at all times. They exist because agents silently drift on exactly the
 When entering a project, or when the user says "continue from specs":
 
 1. Read `specs/overview.md` (durable project backdrop + gotchas).
-2. Read `specs/ctx.md` (the current focus). If it points at a task file, read that file and run `specdev task show <id>` for its state and next step.
+2. Read `specs/ctx.md` (the current focus). If it points at a task file, read that file and run `specdev task show <id>` for its state and next step. If it points at a track, read the track and run `specdev track show <slug>`.
 3. Run `specdev check` to see what is broken or drifting before you change anything.
 4. If there is no active work (`ctx.md` is just the `# Current Task Context` header and no task is in progress), ask the user what to do, or take the next item from `specs/roadmap.md` or the task queue (`specdev task list`). The header-only state is valid, not an error.
 5. Read `specs/ideas.md` only for brainstorming or roadmap work, or when `ctx.md` points there. Don't read `specs/cleanup.md` unless the user asks.
@@ -44,11 +45,13 @@ Content is routed by *when* it lives. This keeps `ctx.md` and task files clean.
 
 - **`specs/ctx.md`** — the current focus: a pointer to the active task file and the next action, or a design/fuzzy task with its own checkbox plan. No history.
 - **`specs/tasks/<id>.md`** — one task, sized to land as one commit: plan, scope, acceptance, review, log.
-- **`CHANGELOG.md`** (root) — finished work. `specdev task done` writes entries for task files; ctx tasks are moved here by hand under the archival gate.
+- **`specs/tracks/<slug>.md`** — a track: ongoing work in one area, rewritten in place, worked unit by unit (see "Tracks").
+- **`CHANGELOG.md`** (root) — finished work. `specdev task done` and `specdev track checkpoint` write entries; ctx tasks are moved here by hand under the archival gate.
 - **`specs/roadmap.md`** — committed future direction.
 - **`specs/ideas.md`** — noted but not-now ideas.
 - **`specs/overview.md`** — architecture, data flow, durable knowledge, gotchas and quirks.
 - **`specs/cleanup.md`** — code smells and refactors spotted.
+- **`specs/specdev.md`** — friction with specdev itself (see "Friction log"). Created on first use.
 
 `CHANGELOG.md` and `AGENTS.md` live at the project root, not under `specs/`. Content routing does not expand the user's edit scope: if the user limits edits to named files, record follow-ups in the active task and leave other files untouched.
 
@@ -61,8 +64,9 @@ Content matures in one direction, then archives: `ideas.md` (uncommitted) → `r
 - An idea moves to `roadmap.md` when decided; a roadmap item becomes active work when picked up.
 - **Tasks are explicit.** Never create a task file (or any other specdev record) unless the user asks for one — "create a task for X", "track this". Small fixes are direct edits plus normal verification: no task, no log, no CHANGELOG churn. Don't create structure to please `check`; a working-tree `out-of-scope` finding is a warning for exactly that reason.
 - When the user asks for a task, small well-defined work (one commit) becomes a **task file** through the pipeline below; a roadmap item bigger than one commit is split into several task files ordered by `depends`. Projects that want a task for every small change set `[task] explicit_only = false` in `specdev.toml` (which also makes out-of-scope an error).
+- Work that is a sequence of changes in one area ("build the socket service", "rework the importer") fits a **track** better than many small tasks. Suggest one when you see that shape; create it only when the user agrees.
 - Design work and big, fuzzy work run directly in **`ctx.md`** with a checkbox plan.
-- When nothing is active, the next item comes from `roadmap.md` or the task queue.
+- When nothing is active, the next item comes from `roadmap.md`, the task queue, or an open track (`specdev track list`).
 
 ## ctx.md — the current focus (soft template)
 
@@ -87,6 +91,38 @@ State: <not started | in progress | blocked>
 - `## Plan` steps are children, not the task: completing one is never permission to reset or archive.
 - `## Findings` (optional): compact research, decisions, results. Never delete without explicit reset intent.
 - Tick boxes (`[ ]` -> `[x]`) as you implement, with surgical edits.
+
+## Tracks
+
+A track is a continuous task: `specs/tracks/<slug>.md`, plain Markdown that you edit. No frontmatter, no log, no stages, no scope. It is open while the file sits in `specs/tracks/`; the user closes one by moving or deleting it. One approval covers the track; the user's check at each checkpoint is the review.
+
+```md
+# Track: <title>
+
+## Goal
+## State          short bullets: what exists now
+## Decisions      short bullets: what was decided and why
+## Units          one ### per unit, in work order; the first is current
+## Acceptance     shared checkboxes — exact commands, run at every checkpoint
+## Learned        facts measured along the way
+## Checkpoints    dated one-liners, newest first — written by specdev
+```
+
+- **Unit:** `### <name>`, a goal line, Plan checkboxes, a few note bullets. Size it as one reviewable step (about one commit). Later units carry only goal and constraints; write their Plan when they become current.
+- **Rewrite, don't append.** When a decision changes, replace the old text. Keep State and Decisions to about 15 bullets each; move durable facts to `overview.md`. History is `## Checkpoints` and git.
+- **The loop:** work only the current unit and tick its Plan → run every Acceptance command → rewrite State, delete the finished unit's section → `specdev track checkpoint <slug> "<what landed>"` → stop and show the user what changed.
+- **Stop at every checkpoint**, even when the next unit is obvious, unless the user said to run several units through. Then checkpoint after each unit anyway and stop at the end.
+- `track checkpoint` adds the dated line and a CHANGELOG entry and gates nothing: never call it for a unit whose Acceptance you didn't run, and never write `## Checkpoints` lines by hand.
+- New ideas mid-unit go to `ctx.md` under `## Inbox`; on "refresh the track", move them into units, decisions, or Learned and delete them from ctx.
+- While a track is active, `ctx.md` is the one-line focus plus a pointer to the track and the next action. A task can run alongside a track when one change needs its own approval.
+- Git stays with the user: they commit at checkpoints.
+
+## Friction log
+
+When specdev itself gets in the way — a missing command, a confusing rule or refusal, a check that misfires, a bug — add an entry to `specs/specdev.md` in that project and keep working inside the rules. Never work around a refusal by editing state.
+
+- Entry: date, what you were doing, what happened, the evidence (command and output), and a suggestion. A few lines.
+- Not for bugs in the project, and no approval needed per entry. Tell the user in one line that you logged it.
 
 ## Task files and the pipeline
 
@@ -143,6 +179,8 @@ grade: huge
 
 **Blocked** means a real obstacle stops progress: a missing decision, a broken dependency, an exhausted repair budget. Waiting for review, acceptance, a merge, or a deploy is *not* blocked. `specdev task block <id> --reason "..."` from any open stage; the user decides where it goes next: `specdev task advance <id> --to <draft|ready|implement|verify|review|fix>`.
 
+**Dropped** means the user decided the task won't be done: superseded, duplicate, or out of date. `specdev task drop <ids...> --reason "superseded by 0073"` works from any open status, blocked included; it logs the reason, moves the file to `specs/tasks/done/`, and writes no CHANGELOG entry. Never block a task as a stand-in for "won't do".
+
 ## Approval and closing
 
 **Formal approval strings.** The log records a formal statement, not the user's casual words. You write it; the user agrees or disagrees.
@@ -194,8 +232,10 @@ Every command, flag, gate, and exit code is in `references/cli.md`; read it befo
 
 - `specdev check` — everything above; `specdev status` and `specdev scan` for health and open remarks.
 - `specdev task show <id>` / `specdev task list` — state and next step / the queue.
-- `specdev task advance <id> [--to <stage>]`, `specdev task scope <id> add <path>... --reason "..."`, `specdev task done <id>... --approval "..."` — the pipeline above.
+- `specdev task advance <id> [--to <stage>]`, `specdev task scope <id> add <path>... --reason "..."`, `specdev task done <id>... --approval "..."` — the pipeline above; `specdev task drop <id>... --reason "..."` closes tasks the user decided not to do.
+- `specdev track list` / `specdev track show <slug>` — open tracks, the current unit, and the next step; `specdev track checkpoint <slug> "<summary>"` after a unit lands; `specdev track new <slug>` when the user asks for a track.
 - `specdev fmt` — normalize spec Markdown instead of re-wrapping by hand.
+- `specdev stats [paths]` — Rust code stats from `specdev-server`; if it says the server isn't running, `specdev service start` starts it (`specdev service stop` stops it).
 - `specdev init` — never pass `-y` (trust for `specdev-server` without asking) unless the user tells you to: trusting is the user's decision.
 - `--format json|toon` (global) — machine-readable output.
 

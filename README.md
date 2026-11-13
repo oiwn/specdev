@@ -7,7 +7,7 @@
 
 Specification-driven development for humans and coding agents.
 
-Keep agentic development grounded in Markdown specs: shared context, explicit task plans, and checked progress. A small CLI manages task state, an agent skill guides the workflow, and an optional local server provides decision-model inference.
+Keep agentic development grounded in Markdown specs: shared context, explicit plans, and checked progress. A small CLI manages structured state, an agent skill guides the workflow, and an optional local server provides Rust code stats and decision-model inference.
 
 ## Get started
 
@@ -29,6 +29,7 @@ Ask your agent to read the specs, plan a task, or continue the current work. The
 specdev task new improve-search     # Draft a task
 specdev task list                   # See the work queue
 specdev task show 1                 # Inspect a task and its next step
+specdev track list                  # See open tracks and their current unit
 specdev check                      # Check spec and task consistency
 specdev status                     # See current spec health
 specdev fmt                        # Format the specs
@@ -44,15 +45,25 @@ The CLI manages task status, scope, and history while preserving task prose. It 
 - **`specs/overview.md`** describes the project, architecture, and durable knowledge.
 - **`specs/ideas.md`** collects general ideas; **`specs/roadmap.md`** holds work you've decided to pursue.
 - **`specs/tasks/`** holds task plans, scope, acceptance checks, and history. Accepted tasks move to `tasks/done/`, with a summary in **`CHANGELOG.md`**.
+- **`specs/tracks/`** holds tracks: ongoing work in one area, kept in one file that is rewritten in place and worked unit by unit.
 - **`specs/cleanup.md`** holds code cleanup notes.
 
 Tasks follow `draft -> ready -> implement -> verify -> review -> approval -> done`, with a `fix` loop for failures or revisions. You approve the plan and accept the result; commands maintain the structured state. Small fixes can stay direct edits without a task file.
+
+Tracks are the lighter way to run longer work: the agent works the current unit, runs the shared acceptance commands, records a checkpoint with `specdev track checkpoint`, and stops for your check and commit. No stages, no per-change approval.
 
 ## CLI and optional server
 
 **`specdev`** works on local files without a server or model. The bundled skill teaches agents how to work with those specs and tasks.
 
-**`specdev-server`** runs separately and keeps a local decision model loaded across requests. The CLI talks to it over HTTP + JSON on a Unix socket that only your user can open; there is no network port. Decision results include probabilities and confidence and remain advisory. Model downloads are explicit.
+**`specdev-server`** runs separately. It computes per-function Rust code stats (complexity, nesting, length), cached per file, and keeps a local decision model loaded across requests. The CLI talks to it over HTTP + JSON on a Unix socket that only your user can open; there is no network port. Decision results include probabilities and confidence and remain advisory. Model downloads are explicit.
+
+```sh
+cargo install specdev-server
+specdev service start               # run it in the background
+specdev stats src                   # code stats for this project
+specdev service stop
+```
 
 See [server setup](docs/server.md) for installation, startup, and the API.
 

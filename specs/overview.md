@@ -4,7 +4,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Architecture
 
-- `crates/cli/src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `stats`, `skill`, `task`; global `--format text|json|toon`; crate-level `Error`.
+- `crates/cli/src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `skill`, `task`, `track`, and with the `service` feature `service`, `stats`, `decide`; global `--format text|json|toon`; crate-level `Error`.
 - `crates/cli/src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
 - `crates/cli/src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
 - `crates/cli/src/output.rs` — `Format` and the `Report` trait; renders commands as text, JSON, or TOON.
@@ -18,8 +18,12 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
   - `crates/cli/src/task/cmd.rs` — `task new|list|show|index`.
   - `crates/cli/src/task/state.rs` — `task advance|block|set|scope`: frontmatter + `## Log` only, stage gates, and a before/after `check` safety net.
   - `crates/cli/src/task/done.rs` — `task done`: approval → done, archive to `done/`, CHANGELOG entry from `## Summary`, index.
+  - `crates/cli/src/task/drop.rs` — `task drop`: any open status → dropped, archive to `done/`, no CHANGELOG.
 - `crates/cli/src/check.rs` — `specdev check [--staged]`: task contract, log consistency, one active task, index freshness, scope vs changed files, quality gate, `unformatted`, plus the spec warnings from `status`. Errors exit 1.
-- `crates/cli/src/stats.rs` — `specdev stats <paths...>`: per-fn complexity/nesting/length via `syn`; hotspots flagged against `[stats.rust]`, signal only. Errors exit 1.
+- `crates/cli/src/track.rs` — tracks (`specs/tracks/*.md`, plain Markdown, no frontmatter): parse through `md`, `with_checkpoint` (the only write, `## Checkpoints` only), `track-section` diagnostics.
+  - `crates/cli/src/track/cmd.rs` — `track new|list|show|checkpoint`; a day's checkpoints of one track share one CHANGELOG entry while it is the newest.
+- `crates/cli/src/service.rs` — the server client commands: `service start|stop|status`, `decide`, and `presence` for `status`; `service/client.rs` is the std-only HTTP client.
+- `crates/cli/src/stats.rs` — `specdev stats [paths...]`: asks the server for raw per-fn metrics and flags hotspots against `[stats.rust]`; signal only.
 - `crates/cli/src/vcs.rs` — changed files from the `git` CLI (read-only).
 - `crates/cli/src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
 - `crates/cli/src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
@@ -30,7 +34,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - `crates/cli/src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
 - `skills/SKILL.md` — the shipped skill; `references/examples.md` — bundled examples.
 - `crates/api` (`specdev-api`) — the CLI/server contract: v1 bodies and route paths (`v1.rs`), `~/.specdev` and socket paths plus root-relative path checks (`paths.rs`), trusted roots and project resolution (`trust.rs`).
-- `crates/server` (`specdev-server`) — independently versioned service on a user-only Unix socket: `server.rs` (commands, env, socket bind/stale cleanup/shutdown), `http.rs` (axum `/v1` routes, error bodies), `worker.rs` (bounded queue, one inference thread), `store.rs` (in-memory SurrealDB cache, typed methods only), `decide.rs` (TinyJev/Candle). CPU always available; Metal is a package feature.
+- `crates/server` (`specdev-server`) — independently versioned service on a user-only Unix socket: `server.rs` (commands, env, socket bind/stale cleanup/shutdown), `http.rs` (axum `/v1` routes, error bodies), `worker.rs` (bounded queue, one inference thread), `store.rs` (the cache: plain in-memory maps per project), `code.rs` (syn stats engine, file walk, per-file cache by mtime + size), `decide.rs` (TinyJev/Candle). Metal is compiled in and the default on Apple Silicon; CPU elsewhere.
 - `crates/cli/tests/cli.rs` — end-to-end binary tests.
 
 ## Build & test
@@ -44,17 +48,19 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Task pipeline rules (as implemented)
 
-- **Transitions** (`transition::is_legal`): draft ⇄ ready; ready → implement; implement → verify; verify → review | fix; review → fix | approval; fix → verify; approval → fix | done; blocked → draft | ready | any stage. Blocking is the `Blocked` log event, legal from any status but done/blocked.
+- **Transitions** (`transition::is_legal`): draft ⇄ ready; ready → implement; implement → verify; verify → review | fix; review → fix | approval; fix → verify; approval → fix | done; blocked → draft | ready | any stage. Blocking is the `Blocked` log event, legal from any status but done/blocked/dropped. Dropping is the `Dropped` event, legal from any open status; `dropped` is terminal like `done`.
 - **Replay**: `created` comes first and its title and date must match the file; `scope approved` only while ready and required before ready → in-progress; `ready → draft` drops the approval; scope add/rm count only after approval (draft scope is free); `set` events are informational (`source`/`depends` aren't compared). `draft approved` (`task approve`) is legal only in draft and cleared by re-entering draft; the gate itself is enforced by `advance`, not replay, so logs from before 0.4.0 stay valid.
 - **`advance`** without `--to` takes the happy-path successor (draft → ready → implement → verify → review → approval; fix → verify); from approval and blocked `--to` is required. `--to` takes a status or a bare stage name.
 - **Gates**: no open `^^^` and a recorded `task approve` for draft → ready; all Plan boxes ticked for implement → verify; all Acceptance boxes for verify → review; one active task (in-progress or approval). Entering fix past `max_attempts` blocks the task instead, exit 0 with a note.
 - **Safety net**: every state command runs `check::task_diagnostics` before and after on a copy and refuses if the change adds errors (exact diagnostic match). Any `log-*` error beforehand refuses outright.
 - **`set`**: empty value clears and logs `set <field> ""`; `depends` values resolve through `TaskStore::find`. Scope paths can't contain `, ` or ` — ` (log separators).
 - **`task done`**: only from approval; refuses while `## Manual checks` has unticked boxes or `## Summary` is missing (first prose line becomes the CHANGELOG entry). Write order: archived file → remove old → CHANGELOG → index, computed and checked first; the entry goes above the newest dated `##` heading.
+- **`task drop`**: closes tasks that won't be done, with a required `--reason`; no gates, no CHANGELOG entry, archived to `done/` with status `dropped`. Shares the archive write with `done` (`done::archive`).
 - **Completeness** (`scope-empty`, `plan-empty`, `acceptance-empty`) is a warning in draft and blocked, an error otherwise. A missing `_index.md` is fine while there are no tasks.
 - **Scope check**: only with exactly one active task. Exempt: anything under `specs/`, `[scope] always_allowed` globs; a plain entry covers its subtree. `--staged` → warnings; working tree → errors, unless `[task] explicit_only = true` (the default) — then warnings too, so small direct fixes don't force task creation (#19). No git → one `scope-skipped` warning. Changed files = `git diff HEAD` + untracked, so earlier commits of a multi-commit task aren't re-checked; before the first commit every file counts.
-- **Quality gate**: kinds task (open task files), ctx, overview, changelog; other `specs/*.md` get only the table rule. Defaults: task 150 lines / 8 plan steps / 6 scope, ctx 120, overview 200, changelog 400. Warnings unless `[quality] errors = true`. Omitted keys in a kind's table keep their defaults; `0` turns a limit off. Diagrams = plain/`text` code blocks with box-drawing characters or `+--`/`--+`; arrows alone don't count.
-- **`fmt`**: joins a paragraph's lines (not across hard breaks or `^^^`/`&&&` lines; blockquotes untouched), `*`/`+` bullets → `-` (task items found from the parent `List`, since comrak emits `TaskItem`), one blank line around ATX headings except right after frontmatter. Covers `specs/*.md` + open task files, same set as the `unformatted` warning.
+- **Quality gate**: kinds task (open task files), track (open tracks), ctx, overview, changelog; other `specs/*.md` get only the table rule. Defaults: task 150 lines / 8 plan steps / 6 scope, track 300, ctx 120, overview 200, changelog 400. Warnings unless `[quality] errors = true`. Omitted keys in a kind's table keep their defaults; `0` turns a limit off. Diagrams = plain/`text` code blocks with box-drawing characters or `+--`/`--+`; arrows alone don't count.
+- **`fmt`**: joins a paragraph's lines (not across hard breaks or `^^^`/`&&&` lines; blockquotes untouched), `*`/`+` bullets → `-` (task items found from the parent `List`, since comrak emits `TaskItem`), one blank line around ATX headings except right after frontmatter. Covers `specs/*.md`, open task files, and open tracks, the same set as the `unformatted` warning and `scan`.
+- **Tracks** have no state machine: a file in `specs/tracks/` is open, `track checkpoint` gates nothing, and there is no scope check against a track. Design: `specs/tracks.md`.
 
 ## Dependencies
 
@@ -65,9 +71,9 @@ Keep the tree small; justify any addition in the change that adds it.
 - `chrono` (`clock`, `std`) — local dates.
 - `glob` 0.3 (zero deps) — scope matching with `require_literal_separator`; `globset` rejected (regex + aho-corasick).
 - `clap`, `thiserror`. Frontmatter is a hand-written flat-YAML parser; no YAML crate.
-- `syn` + `proc-macro2` (span-locations) (0014) — Rust AST parsing for `specdev stats`; pure-Rust. Rejected: tree-sitter (C toolchain), rustc crates (unstable), hand lexer (fragile). syn's `printing` is on for `Spanned` (span lines).
+- `syn` + `proc-macro2` (span-locations) (0014) — Rust AST parsing for code stats; server-only since 0.5; pure-Rust. Rejected: tree-sitter (C toolchain), rustc crates (unstable), hand lexer (fragile). syn's `printing` is on for `Spanned` (span lines).
 - Git: the `git` CLI, read-only; no `git2`/`gix` (C build, large tree, can diverge from the user's git). Revisit only for bulk history access or no-git environments; then prefer `gix`.
-- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` — server-only in-process TinyJev inference and explicit preparation. `axum` (`http1`, `json`, `tokio`) and `tokio` serve HTTP + JSON on a Unix socket and bound the work; `rmcp` was dropped with MCP (0040). `tracing-subscriber` (`fmt`, `ansi`; no regex `env-filter`) prints server logs. `surrealdb` `=4.0.1` (default features off, `kv-mem`; BSL 1.1 core) is the in-memory cache for projects and the code index (0028); it adds about 5 to 6 minutes to a cold debug build. The CLI has none of these; it shares only `specdev-api` (serde, serde_json, toml, thiserror, all already in its tree).
+- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` — server-only in-process TinyJev inference and explicit preparation. `axum` (`http1`, `json`, `tokio`) and `tokio` serve HTTP + JSON on a Unix socket and bound the work; `rmcp` was dropped with MCP (0040). `tracing-subscriber` (`fmt`, `ansi`; no regex `env-filter`) prints server logs. `surrealdb` was removed on 2026-11-11 (it held only project rows and cost 46 MB of binary and minutes of build time); the cache is `std` maps until a feature needs a database. The CLI has none of these; it shares only `specdev-api` (serde, serde_json, toml, thiserror, all already in its tree).
 
 ## Gotchas / Knowledge
 
@@ -78,10 +84,11 @@ Keep the tree small; justify any addition in the change that adds it.
 - The git environment passes through unchanged so `--staged` inside a hook reads the hook's `GIT_INDEX_FILE`. E2e tests run every spawned command through `isolated()` (hook variables stripped, `GIT_CEILING_DIRECTORIES` set) and point `HOME` at a tempdir for skill tests.
 - Test fixtures needing trailing spaces (Markdown hard breaks) use `concat!` with escapes — editors strip them from multi-line literals.
 - comrak counts `1. [x]` as a task item (GFM); `md` counts only bullet-list task items.
-- Workspace tests remain model-free. Inference rebuilds Qwen3 model state per call from shared weights because its cache reset is private. Metal requires both candle-core/metal and candle-nn/metal. Numerical parity was established; golden fixtures, parity runners and Python reference tooling were removed at the operator's request.
+- Workspace tests remain model-free. Inference rebuilds Qwen3 model state per call from shared weights because its cache reset is private. Metal requires both candle-core/metal and candle-nn/metal; they are target-specific dependency features for `aarch64` macOS, not a cargo feature, and socket tests force `SPECDEV_SERVER_DEVICE=cpu`. Numerical parity was established; golden fixtures, parity runners and Python reference tooling were removed at the operator's request.
 - Server logs ignore `RUST_LOG` so a shell-wide setting doesn't flood them; use `SPECDEV_SERVER_LOG`.
 - macOS limits a socket path to 103 bytes; the server refuses longer paths with a hint to set `SPECDEV_SERVER_SOCKET`. The server's worker thread exits only after the router (the last `Inference` handle) drops, which `axum::serve` does on graceful shutdown.
-- SurrealDB recurses deeply: debug builds overflow tokio's 2 MiB thread stacks. The server builds its runtime with 8 MiB stacks (`STACK` in `main.rs`), and store tests run on a big-stack thread. Debug builds also print a harmless macOS linker note (`__eh_frame` over 16 MB).
+- Code stats paths are relative to the `specdev-root` header's directory (the caller's cwd), not the project root; the cache key is the path relative to the canonical root. The server never reads `specdev.toml`: thresholds are applied in the CLI.
+- `service start` can't be covered end to end from the CLI's tests (they can't name the server binary); they cover the failure paths through `SPECDEV_SERVER_BIN`, and the shutdown route is covered in `crates/server/tests/socket.rs`.
 - Socket tests must not bind listeners in the test process: on macOS, close-on-exec is set after `socket()`, so a server spawned by a parallel test can inherit the listener. Make a stale socket by SIGKILLing a real server.
 - Log diagnostics have no line numbers (`LogEntry` doesn't keep its source line).
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.

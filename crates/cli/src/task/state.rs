@@ -215,6 +215,9 @@ fn parse_target(s: &str) -> Result<Position, Error> {
         (Status::Done, _) => Err(usage(
             "finish an accepted task with `specdev task done <id>`",
         )),
+        (Status::Dropped, _) => Err(usage(
+            "close a task that won't be done with `specdev task drop <id> --reason \"...\"`",
+        )),
         (Status::InProgress, None) => Err(usage(
             "`in-progress` needs a stage: implement, verify, review, or fix",
         )),
@@ -496,7 +499,7 @@ pub fn block(
 const RESERVED: [(&str, &str); 7] = [
     ("id", "ids are fixed at creation"),
     ("created", "fixed at creation"),
-    ("status", "use `task advance` or `task block`"),
+    ("status", "use `task advance`, `task block`, or `task drop`"),
     ("stage", "use `task advance`"),
     ("scope", "use `task scope <id> add|rm`"),
     ("attempts", "bumped by `task advance --to fix`"),
@@ -688,7 +691,14 @@ mod tests {
         ] {
             assert_eq!(parse_target(input).unwrap().to_string(), want);
         }
-        for bad in ["blocked", "done", "in-progress", "ready/fix", "doing"] {
+        for bad in [
+            "blocked",
+            "done",
+            "dropped",
+            "in-progress",
+            "ready/fix",
+            "doing",
+        ] {
             assert!(parse_target(bad).is_err(), "{bad}");
         }
     }

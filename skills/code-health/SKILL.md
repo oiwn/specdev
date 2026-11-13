@@ -20,11 +20,16 @@ and what sticks.
 - **After implementing, before verify:** `specdev stats <the paths you changed>`
 - **At review:** the diff's files first; hotspots you just introduced
   matter more than legacy ones.
-- **Periodically:** `specdev stats src/` over the whole tree.
+- **Periodically:** `specdev stats` over the whole tree.
 - **Whenever a file feels heavy** — measure before judging.
 
-The command walks directories for `.rs` files, always exits 0, and gates
-nothing. Prefer `specdev stats --format toon` when reading the numbers
+The stats come from `specdev-server`, which parses and caches them per
+file: if the command says the server isn't running, start it with
+`specdev service start`. Paths are relative to the current directory and
+must be inside the project; hotspots print as `name:line`.
+
+The command walks directories for `.rs` files (skipping `target/`), exits
+0 on hotspots and parse errors, and gates nothing. Prefer `specdev stats --format toon` when reading the numbers
 yourself: the same data in far fewer tokens — context is the budget. JSON
 (`--format json`) is there for tooling that needs it.
 
@@ -74,4 +79,6 @@ For each project:
 ## Install
 
 Installed with every other skill by `specdev skill install [--local]`.
-Works with any specdev build (stats ships by default).
+Needs a `specdev` built with the default `service` feature and a running
+`specdev-server` (`cargo install specdev-server`, then
+`specdev service start`).

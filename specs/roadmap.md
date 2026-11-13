@@ -2,17 +2,14 @@
 
 Committed future direction, in rough priority order. The task pipeline ("Dark Factory", design in `specs/factory.md`) is implemented through `task done`, `check`, the quality gate, and `fmt` — see CHANGELOG.md 2026-10-03 to 2026-10-05.
 
-## Next — local service, then release 0.5
+## Next — release 0.5
 
-Agreed 2026-11-04, revised 2026-11-10; contract: `specs/binaries.md`. CLI and server are separate binaries with independent build/install/release workflows. Markdown remains authoritative. Agents call the `specdev` CLI; the CLI calls `specdev-server` over a user-only Unix socket for heavy work (code stats with a SurrealDB cache, AST outline, name-based call graph, TinyJev). Initial measurements remain in research 0022.
-
-- Done: 0023 slim CLI/workspace, 0024 server bootstrap with persistent inference, 0035 project identity. Committed, awaiting batch acceptance: 0039 protocol, 0040 MCP removed, 0041 CLI client, 0028 in-memory SurrealDB.
-- Now (2026-11-10): all remaining service work runs as one continuous task, `specs/tracks/specdev-service.md`: code stats cache → CLI `stats` via the server → outline + call graph → background service → feedback skill → publish workflow → release 0.5.
+Agreed 2026-11-11; contract: `specs/binaries.md`. One run on the track `specs/tracks/specdev-service.md`: remove SurrealDB → track machinery (`specs/tracks.md`) → code stats on the server → `service start|stop` and Metal by default → skill and docs → release prep. The operator publishes.
 
 ## After 0.5
 
-- **Track machinery** (design draft `specs/tracks.md`, in review): `specdev track new|list|show|checkpoint|pause|resume|close|set`, `check`/`fmt`/quality coverage of `specs/tracks/`, skill rules; then migrate the service track to the format.
-- **Service track continues:** AST/stats and TinyJev usefulness research (their evidence decides 0015 ranking and 0016 complexity hints), spec index + scope overlap, evidence memory (decide durable storage first). Units in `specs/tracks/specdev-service.md`.
+- **Use it, then simplify.** Run specdev on real projects for a few weeks; the call log and each project's `specs/specdev.md` decide what to simplify in the task pipeline and which service features to keep.
+- **Service, only with evidence:** one TinyJev experiment (decides 0015 ranking and 0016 complexity hints, or drops the model), code outline and call graph, spec search, evidence memory (storage decided then), a launchd/systemd unit, a per-crate publish workflow.
 - **Parallel-tasks design** (#21 item 5): a design task in `ctx.md` extending `factory.md` — entity/component registry (`[entity.cli]`, `[entity.server]`), non-overlapping in-progress tasks, `plan`/graph waves for an external orchestrator. Entity shape (first-class scope unit vs path alias) decided inside the design.
 - **Nix flake** (task 0011): `flake.nix` + lock at the repo root; `nix run github:oiwn/specdev`.
 - **Homebrew tap** (task 0012): release workflow builds and attaches per-target tarballs + checksums; formulas drafted here for the user's `oiwn/homebrew-tap` repo; `brew install oiwn/tap/specdev`. Consumes the "Release binaries" idea.

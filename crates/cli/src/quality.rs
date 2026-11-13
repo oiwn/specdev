@@ -46,6 +46,7 @@ pub fn measure_with(content: &str, outline: &md::Outline) -> Metrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Task,
+    Track,
     Ctx,
     Overview,
     Changelog,
@@ -56,6 +57,7 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Self::Task => "task files",
+            Self::Track => "track files",
             Self::Ctx => "ctx.md",
             Self::Overview => "overview.md",
             Self::Changelog => "CHANGELOG.md",
@@ -67,6 +69,9 @@ impl Kind {
         match self {
             Self::Task => {
                 "split into smaller tasks ordered by `depends`, move detail out, or raise the grade (`specdev task set <id> grade <name>`)"
+            }
+            Self::Track => {
+                "delete landed units, rewrite State and Decisions instead of appending, move durable facts to overview.md"
             }
             Self::Ctx => {
                 "route content to its home file (overview, roadmap, task files)"
@@ -101,6 +106,7 @@ pub fn diagnostics(
 
     let limits = match kind {
         Kind::Task => Some(quality.task_limits(grade)),
+        Kind::Track => Some(quality.track.clone()),
         Kind::Ctx => Some(quality.ctx.clone()),
         Kind::Overview => Some(quality.overview.clone()),
         Kind::Changelog => Some(quality.changelog.clone()),
@@ -174,7 +180,7 @@ pub fn diagnostics(
 }
 
 /// The gate for non-task files: `specs/*.md` (ctx and overview have limits,
-/// the rest only the table rule) and the root `CHANGELOG.md`.
+/// the rest only the table rule), open tracks, and the root `CHANGELOG.md`.
 pub fn spec_diagnostics(
     root: &Path,
     config: &Config,
@@ -194,6 +200,9 @@ pub fn spec_diagnostics(
         files.push((path, kind));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    for track in crate::track::files(root)? {
+        files.push((track, Kind::Track));
+    }
     let changelog = root.join("CHANGELOG.md");
     if changelog.is_file() {
         files.push((changelog, Kind::Changelog));

@@ -4,8 +4,11 @@
 //! - `GET /v1/status` → [`Status`]
 //! - `GET /v1/project` → [`Project`](crate::trust::Project) (needs the root header)
 //! - `POST /v1/project/reset` → [`Project`](crate::trust::Project): drops the
-//!   project's cached rows (needs the root header)
+//!   project's cache (needs the root header)
 //! - `POST /v1/decide` [`DecideRequest`] → [`DecideResponse`]
+//! - `POST /v1/code/stats` [`CodeStatsRequest`] → [`CodeStats`] (needs the
+//!   root header)
+//! - `POST /v1/shutdown` → [`Shutdown`]: the server stops gracefully
 //!
 //! Every error is an HTTP status plus an [`ErrorBody`].
 
@@ -18,6 +21,8 @@ pub const STATUS: &str = "/v1/status";
 pub const PROJECT: &str = "/v1/project";
 pub const PROJECT_RESET: &str = "/v1/project/reset";
 pub const DECIDE: &str = "/v1/decide";
+pub const CODE_STATS: &str = "/v1/code/stats";
+pub const SHUTDOWN: &str = "/v1/shutdown";
 
 /// API generation reported by [`Status::api`].
 pub const API: &str = "v1";
@@ -33,23 +38,65 @@ pub struct Status {
     pub project: Option<Project>,
     /// Why there is no project; status itself never fails on identity.
     pub project_error: Option<String>,
-    /// The cache. Absent from servers older than the storage task.
+    /// The cache. Absent from servers that don't report one.
     #[serde(default)]
-    pub storage: Option<Storage>,
+    pub cache: Option<Cache>,
 }
 
 /// The in-memory cache: empty after every server start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Storage {
-    /// `mem` (SurrealDB in memory).
-    pub engine: String,
-    pub schema: u32,
+pub struct Cache {
+    /// Projects seen since the server started.
     pub projects: u64,
+    /// Source files with cached code stats, over all projects.
     pub files: u64,
-    pub items: u64,
-    /// Set when the store failed to open or to answer; the server keeps
-    /// serving and storage-backed routes answer 503.
-    pub error: Option<String>,
+    /// Functions in those files.
+    pub functions: u64,
+    /// Files parsed since the server started; a request served from the
+    /// cache leaves it unchanged.
+    #[serde(default)]
+    pub parses: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Shutdown {
+    pub stopping: bool,
+}
+
+/// Files or directories to analyze, relative to the directory in the root
+/// header (the caller's working directory). Directories are walked for
+/// `.rs` files, skipping `target/` and dot-directories.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeStatsRequest {
+    pub paths: Vec<String>,
+}
+
+/// Raw per-function metrics; thresholds are the caller's business.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeStats {
+    pub files: Vec<FileMetrics>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileMetrics {
+    /// Spelled relative to the caller's working directory, as requested.
+    pub path: String,
+    pub functions: Vec<FnMetrics>,
+    /// Why the file has no metrics: unreadable, not Rust, or a parse error.
+    pub parse_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FnMetrics {
+    pub name: String,
+    /// First line of the fn item, 1-based.
+    pub line: u32,
+    /// Cyclomatic complexity.
+    pub complexity: u32,
+    /// Deepest chain of if/loop/match blocks.
+    pub nesting: u32,
+    /// Lines of the fn item, first to last.
+    pub length: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,8 +164,6 @@ pub mod code {
     pub const BUSY: &str = "busy";
     /// 503: the model is absent or failed to load.
     pub const MODEL_UNAVAILABLE: &str = "model_unavailable";
-    /// 503: the cache failed to open or to answer.
-    pub const STORAGE_UNAVAILABLE: &str = "storage_unavailable";
     /// 504: the request waited past the server deadline.
     pub const DEADLINE: &str = "deadline";
 }
@@ -128,9 +173,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_from_a_server_without_storage_still_parses() {
+    fn status_from_a_server_without_a_cache_still_parses() {
         let old = r#"{"version":"0.1.0","api":"v1","model":{"state":"absent","device":"cpu","active":false,"loads":0,"load_ms":0.0,"queue_wait_ms":0.0,"inference_ms":0.0,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":null,"project_error":null}"#;
         let status: Status = serde_json::from_str(old).unwrap();
-        assert!(status.storage.is_none());
+        assert!(status.cache.is_none());
     }
 }

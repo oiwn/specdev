@@ -46,6 +46,7 @@ pub fn run(
     }
     diagnostics.extend(status::spec_diagnostics(root)?);
     diagnostics.extend(quality::spec_diagnostics(root, &config)?);
+    diagnostics.extend(crate::track::diagnostics(root)?);
     diagnostics.extend(fmt::unformatted(root)?);
     diagnostics.extend(ctx_task_refs(root, store.as_ref())?);
 
@@ -183,16 +184,19 @@ fn check_task(
             "`blocked_reason` is required iff status is `blocked`".to_string(),
         );
     }
-    if archived && front.status != Status::Done {
+    if archived && !front.status.is_closed() {
         error(
             "done-status",
             format!("in done/ but status is `{}`", front.status),
         );
     }
-    if !archived && front.status == Status::Done {
+    if !archived && front.status.is_closed() {
         error(
             "not-archived",
-            "status is `done` but the file isn't in done/; finish tasks with `specdev task done`".to_string(),
+            format!(
+                "status is `{}` but the file isn't in done/; close tasks with `specdev task done` or `specdev task drop`",
+                front.status
+            ),
         );
     }
 
@@ -225,7 +229,7 @@ fn check_task(
         );
     }
 
-    if !archived && front.status != Status::Done {
+    if !archived && !front.status.is_closed() {
         diags.extend(completeness(task, &outline));
         diags.extend(scope_lint(task, root));
         diags.extend(quality::diagnostics(

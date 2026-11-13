@@ -65,7 +65,9 @@ pub fn done(
     }
 
     let changelog_path = root.join(CHANGELOG);
-    if !dry_run {
+    let index = if dry_run {
+        None
+    } else {
         let mut changelog = if changelog_path.exists() {
             fs::read_to_string(&changelog_path)?
         } else {
@@ -77,17 +79,8 @@ pub fn done(
             }
         }
         crate::lock::write_atomic(&changelog_path, changelog)?;
-        let store = TaskStore::open(root)?;
-        fs::create_dir_all(store.done_dir())?;
-        for c in &closing {
-            store.write_task(&c.task)?;
-            fs::remove_file(&c.old_path)?;
-        }
-    }
-    let index = if dry_run {
-        None
-    } else {
-        Some(TaskStore::open(root)?.write_index()?.display().to_string())
+        let moved = closing.iter().map(|c| (&c.task, c.old_path.as_path()));
+        Some(archive(root, moved)?.display().to_string())
     };
 
     output::emit(
@@ -188,6 +181,22 @@ fn prepare(
     })
 }
 
+/// Write closed tasks (their paths already in `done/`), remove their old
+/// files, and regenerate `_index.md`; returns the index path. Shared with
+/// `task drop`.
+pub(super) fn archive<'a>(
+    root: &Path,
+    moved: impl IntoIterator<Item = (&'a Task, &'a Path)>,
+) -> Result<PathBuf, Error> {
+    let store = TaskStore::open(root)?;
+    fs::create_dir_all(store.done_dir())?;
+    for (task, old_path) in moved {
+        store.write_task(task)?;
+        fs::remove_file(old_path)?;
+    }
+    TaskStore::open(root)?.write_index()
+}
+
 /// Whether the changelog already has this task's entry (a retried close).
 fn has_entry(changelog: &str, id: &TaskId) -> bool {
     changelog.contains(&format!("- Task `{id}`"))
@@ -264,7 +273,7 @@ fn changelog_entry(
 
 /// A `## 2026-10-05 — title` entry heading; a `[2026-10-05]` bracket prefix
 /// (keep-a-changelog style) is tolerated.
-fn is_dated_entry(heading: &md::Heading) -> bool {
+pub(crate) fn is_dated_entry(heading: &md::Heading) -> bool {
     let text = heading.text.trim_start_matches('[');
     text.len() >= 10 && NaiveDate::parse_from_str(&text[..10], "%Y-%m-%d").is_ok()
 }
@@ -273,7 +282,7 @@ fn is_dated_entry(heading: &md::Heading) -> bool {
 /// dated region is newest-first), keeping every other byte. Changelogs with
 /// no dated entries get the entry above their first level-2 heading of any
 /// kind; one with no level-2 headings at all gets it appended.
-fn insert_entry(existing: &str, entry: &str) -> String {
+pub(crate) fn insert_entry(existing: &str, entry: &str) -> String {
     let outline = md::outline(existing);
     let target = outline
         .headings
