@@ -4,7 +4,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Architecture
 
-- `crates/cli/src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `skill`, `task`, `track`, and with the `service` feature `service`, `stats`, `decide`; global `--format text|json|toon`; crate-level `Error`.
+- `crates/cli/src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `tui`, `skill`, `task`, `track`, and with the `service` feature `service`, `stats`, `decide`; global `--format text|json|toon`; crate-level `Error`.
 - `crates/cli/src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
 - `crates/cli/src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
 - `crates/cli/src/output.rs` — `Format` and the `Report` trait; renders commands as text, JSON, or TOON.
@@ -29,6 +29,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - `crates/cli/src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
 - `crates/cli/src/init.rs` — scaffolds `specs/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md append-aware, idempotent).
 - `crates/cli/src/scan.rs` — parses `^^^`/`&&&` markers.
+- `crates/cli/src/tui/` — `specdev tui`: the interactive viewer. `doc.rs` (file → commentable blocks, remark insertion; task files through `Task::render`), `browser.rs` (grouped file list), `render.rs` (panes, headless-testable), `theme.rs` (`[tui.palette]` → styles), `input.rs` (one-line composer). Reloads on mtime+size poll; takes the project lock only per write.
 - `crates/cli/src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
 - `crates/cli/src/list.rs` — `list` and `list --stats`.
 - `crates/cli/src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
@@ -67,6 +68,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 Keep the tree small; justify any addition in the change that adds it.
 
 - `comrak` (defaults off) — Markdown AST with source positions; never used to re-render.
+- `ratatui` 0.30 (+ its crossterm backend) — `specdev tui` only; measured +289 KB on the release binary (2.28 → 2.57 MB). Rejected: `cursive` (bigger tree, backend abstraction we don't need), hand-rolled crossterm rendering (the viewer's panes want widgets and layout), `notify`/`tui-textarea` (mtime polling and a one-line editor are smaller than any crate).
 - `serde` + `toml` (config), `serde_json` (JSON), `toon-format` (TOON, defaults off — its `cli` feature pulls clap, ratatui, syntect).
 - `chrono` (`clock`, `std`) — local dates.
 - `glob` 0.3 (zero deps) — scope matching with `require_literal_separator`; `globset` rejected (regex + aho-corasick).
@@ -94,3 +96,5 @@ Keep the tree small; justify any addition in the change that adds it.
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
 - `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.
 - This repo dogfoods its own `specs/` and `specdev.toml` (`forbid_tables = true`).
+- ratatui 0.30 is split into `ratatui-core`/`ratatui-widgets`/`ratatui-crossterm` and moved `Borders`/stateful-list APIs versus the 0.2x docs most examples show; trust the crate's own docs. Render tests run headlessly on `TestBackend` (`tui/render.rs`), so no test needs a terminal.
+- The TUI never holds the project lock while running (agents must keep making state commands); it acquires it only around a remark write. Its live reload polls mtime+size every 250 ms — enough for spec-sized files, no watcher crate.

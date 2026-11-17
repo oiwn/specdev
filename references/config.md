@@ -107,6 +107,18 @@ calls = true   # record every specdev call made in this project
 
 - Calls go to `~/.specdev/logs/calls-YYYY-MM.jsonl` with full arguments; see `references/cli.md` (Call log). `false` stops it for this project; `SPECDEV_CALL_LOG=0` stops it everywhere. Turning it off is the user's choice: don't change it to hide calls.
 
+## `[tui]` — the viewer palette
+
+```toml
+[tui.palette]
+remark = "#ff875f"     # ^^^ blocks (rounded border and text)
+answer = "#5fd7ff"     # &&& blocks (rounded border and text)
+selection = "#ff5fd7"  # cursor: solid bar in the files pane, thick border around the selected block
+```
+
+- Colors the `specdev tui` viewer. Each key is a color name (`yellow`, `light red`, `dark gray`, …) or `#rrggbb`; unknown keys and unknown colors fail at startup with the key named.
+- Keys: `heading` (also group headers), `muted` (hints, unfocused titles), `frontmatter`, `code`, `checkbox_done`, `checkbox_open`, `remark`, `answer`, `selection`, `dialog` (focused pane frame, comment modal), `border` (unfocused pane frame). Copy only what you change; the rest keep saturated truecolor defaults, chosen because terminal themes often render the `light *` ANSI names washed out.
+
 ## Grades — sizing tasks honestly
 
 A task declares its size with `specdev task set <id> grade <name>`; the name must exist as a `[quality.grade.<name>]` table or `check` errors. `tiny` and `huge` ship by default; defining a table with the same name replaces it, and other built-ins stay. Keys set in a grade win; the rest inherit from `[quality.task]`. A task file's grade sits in its frontmatter (`grade: huge`), visible at the draft review.

@@ -1,0 +1,748 @@
+//! `specdev tui`: an interactive viewer for the specs directory. Browse
+//! files, read them as blocks, and drop a one-line `^^^` remark on a block.
+//!
+//! The TUI is the operator's instrument: it writes `^^^` lines only (the
+//! agent answers with `&&&` later). It holds no project lock while running —
+//! agents keep working — and takes it only for the moment of a write. Files
+//! are re-parsed when they change on disk, so agent edits appear live.
+
+pub mod browser;
+pub mod doc;
+pub mod input;
+pub mod render;
+mod theme;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ratatui::crossterm::event::{
+    self, Event, KeyEvent, KeyEventKind, KeyModifiers,
+};
+
+use crate::Error;
+use crate::config::Config;
+use crate::lock::{ProjectLock, write_atomic};
+use crate::md;
+
+use browser::{Browser, FlatItem, Group};
+use doc::Doc;
+use input::Input;
+use theme::Theme;
+
+const POLL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Browser,
+    Doc,
+}
+
+/// The comment being written: which block it targets, the quoted line, and
+/// the one-line editor. Closed with Esc, the draft is kept and reopens with
+/// the same text when the same block is commented again.
+#[derive(Debug, Clone)]
+pub struct Composer {
+    pub block: usize,
+    /// The list item commented, when the comment targets one.
+    pub item: Option<usize>,
+    pub span: std::ops::RangeInclusive<usize>,
+    pub quote: String,
+    pub input: Input,
+}
+
+pub struct App {
+    pub root: PathBuf,
+    pub theme: Theme,
+    pub browser: Browser,
+    pub items: Vec<FlatItem>,
+    pub browser_sel: usize,
+    pub doc: Option<Doc>,
+    pub doc_sel: usize,
+    /// Item mode (`>` on a list): the cursor is on one item of the list.
+    pub item_sel: Option<usize>,
+    /// First visible row of the view. The render keeps the selection in
+    /// view and only scrolls when it would leave, so it stays put otherwise.
+    pub scroll: std::cell::Cell<u16>,
+    /// The `done/` archive is folded unless toggled open with `d`.
+    pub show_done: bool,
+    pub focus: Focus,
+    pub composer: Option<Composer>,
+    /// Comment text kept across modal closes, keyed by the target span.
+    pub draft: Option<(std::ops::RangeInclusive<usize>, Input)>,
+    pub notice: String,
+    pub help: bool,
+    pub quit: bool,
+}
+
+pub fn run(root: &Path) -> Result<(), Error> {
+    if !root.join("specs").is_dir() {
+        return Err(Error::Usage(
+            "No specs/ directory found. Run `specdev init` first.".to_string(),
+        ));
+    }
+    let config = Config::load(root)?;
+    let theme = Theme::resolve(&config.tui.palette)?;
+    let browser = Browser::load(root);
+    let mut app = App {
+        items: browser.flat(false),
+        browser,
+        browser_sel: 0,
+        doc: None,
+        doc_sel: 0,
+        item_sel: None,
+        scroll: Default::default(),
+        show_done: false,
+        focus: Focus::Browser,
+        composer: None,
+        draft: None,
+        notice: String::new(),
+        help: false,
+        quit: false,
+        root: root.to_path_buf(),
+        theme,
+    };
+    // The first file is visible without a keypress, like every later move.
+    if let Some(i) = app.items.iter().position(|i| i.entry.is_some()) {
+        app.browser_sel = i;
+        app.preview();
+    }
+    let mut terminal = ratatui::init();
+    let result = app.event_loop(&mut terminal);
+    ratatui::restore();
+    result
+}
+
+impl App {
+    fn event_loop(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+    ) -> Result<(), Error> {
+        loop {
+            terminal
+                .draw(|f| render::draw(f, self))
+                .map_err(Error::from)?;
+            if event::poll(POLL).map_err(Error::from)?
+                && let Event::Key(key) = event::read().map_err(Error::from)?
+                && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            {
+                self.on_key(key);
+            }
+            self.tick();
+            if self.quit {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Keys, by mode: composing, help, then the normal browser/doc modes.
+    fn on_key(&mut self, key: KeyEvent) {
+        if self.composer.is_some() {
+            self.on_compose_key(key);
+            return;
+        }
+        if self.help {
+            self.help = false;
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, event::KeyCode::Char('c' | 'd'))
+        {
+            self.quit = true;
+            return;
+        }
+        match key.code {
+            event::KeyCode::Char('q') => self.quit = true,
+            event::KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Focus::Browser => Focus::Doc,
+                    Focus::Doc => Focus::Browser,
+                };
+            }
+            event::KeyCode::Char('?') => self.help = true,
+            event::KeyCode::Char('d') => {
+                self.show_done = !self.show_done;
+                self.refresh_items();
+            }
+            event::KeyCode::Char('r') => self.jump_to(Group::Tracks),
+            event::KeyCode::Char('t') => self.jump_to(Group::Tasks),
+            event::KeyCode::Char('s') => self.jump_to(Group::Specs),
+            event::KeyCode::Char('>') => self.enter_items(),
+            event::KeyCode::Char('<') => self.item_sel = None,
+            event::KeyCode::Esc => {
+                if self.item_sel.is_some() {
+                    self.item_sel = None;
+                } else if self.focus == Focus::Doc && self.doc.is_some() {
+                    self.focus = Focus::Browser;
+                } else {
+                    self.quit = true;
+                }
+            }
+            event::KeyCode::Up | event::KeyCode::Char('k') => {
+                self.move_selection(-1)
+            }
+            event::KeyCode::Down | event::KeyCode::Char('j') => {
+                self.move_selection(1)
+            }
+            // In the view, →/← double as >/< (into and out of a list).
+            event::KeyCode::Left | event::KeyCode::Char('h') => match self.focus {
+                Focus::Browser => self.jump_group(-1),
+                Focus::Doc => self.item_sel = None,
+            },
+            event::KeyCode::Right | event::KeyCode::Char('l') => match self.focus {
+                Focus::Browser => self.jump_group(1),
+                Focus::Doc => self.enter_items(),
+            },
+            event::KeyCode::Enter | event::KeyCode::Char('g') => match self.focus {
+                Focus::Browser => {
+                    if self.doc.is_some() {
+                        self.focus = Focus::Doc;
+                    }
+                }
+                Focus::Doc => self.start_compose(),
+            },
+            event::KeyCode::Char('c') => {
+                self.focus = Focus::Doc;
+                self.start_compose();
+            }
+            _ => {}
+        }
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        match self.focus {
+            Focus::Browser => {
+                let len = self.items.len() as i32;
+                let mut i = self.browser_sel as i32;
+                if len == 0 {
+                    return;
+                }
+                loop {
+                    i += delta;
+                    if !(0..len).contains(&i) {
+                        return;
+                    }
+                    if self.items[i as usize].entry.is_some() {
+                        self.browser_sel = i as usize;
+                        // The file under the cursor is always the one shown.
+                        self.preview();
+                        return;
+                    }
+                }
+            }
+            Focus::Doc => {
+                if let Some(doc) = &self.doc {
+                    let len = doc.blocks.len() as i32;
+                    if len == 0 {
+                        return;
+                    }
+                    // Item mode walks the list; past either end it leaves
+                    // the list onto the neighboring block.
+                    if let Some(item) = self.item_sel {
+                        let count = match &doc.blocks[self.doc_sel].md.kind {
+                            md::DocKind::List { items } => items.len() as i32,
+                            _ => 0,
+                        };
+                        let next = item as i32 + delta;
+                        if (0..count).contains(&next) {
+                            self.item_sel = Some(next as usize);
+                            return;
+                        }
+                        self.item_sel = None;
+                    }
+                    self.doc_sel =
+                        (self.doc_sel as i32 + delta).clamp(0, len - 1) as usize;
+                }
+            }
+        }
+    }
+
+    /// `>` on a list block: put the cursor on its first item.
+    fn enter_items(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        if self.focus != Focus::Doc || self.item_sel.is_some() {
+            return;
+        }
+        match doc.blocks.get(self.doc_sel).map(|b| &b.md.kind) {
+            Some(md::DocKind::List { items }) if !items.is_empty() => {
+                self.item_sel = Some(0);
+            }
+            _ => self.notice = "> picks items of a list block".to_string(),
+        }
+    }
+
+    /// Rebuild the browser rows (after a reload or a `d` toggle), keeping
+    /// the cursor on the same file, else on the nearest file before it.
+    fn refresh_items(&mut self) {
+        let current = self
+            .items
+            .get(self.browser_sel)
+            .and_then(|i| i.entry.as_ref())
+            .map(|e| (e.path.clone(), e.group));
+        self.items = self.browser.flat(self.show_done);
+        let same = current.as_ref().and_then(|(path, _)| {
+            self.items
+                .iter()
+                .position(|i| i.entry.as_ref().is_some_and(|e| &e.path == path))
+        });
+        let fallback = || {
+            let group = current.as_ref().map(|(_, g)| *g);
+            let before = self.items.iter().rposition(|i| {
+                i.entry.is_some() && group.is_some_and(|g| i.group <= g)
+            });
+            before.or_else(|| self.items.iter().position(|i| i.entry.is_some()))
+        };
+        match same.or_else(fallback) {
+            Some(i) if same.is_some() => self.browser_sel = i,
+            Some(i) => {
+                self.browser_sel = i;
+                self.preview();
+            }
+            None => self.browser_sel = 0,
+        }
+    }
+
+    /// ←/→: first file of the previous/next group (root files, tasks,
+    /// tracks, done).
+    fn jump_group(&mut self, delta: i32) {
+        if self.focus != Focus::Browser {
+            return;
+        }
+        let Some(current) = self
+            .items
+            .get(self.browser_sel)
+            .map(|i| i.group)
+            .or_else(|| self.items.first().map(|i| i.group))
+        else {
+            return;
+        };
+        // Groups are contiguous in `flat()`: the first entry of each is its start.
+        let mut starts: Vec<(Group, usize)> = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            if item.entry.is_some()
+                && starts.last().is_none_or(|(g, _)| *g != item.group)
+            {
+                starts.push((item.group, i));
+            }
+        }
+        let Some(pos) = starts.iter().position(|(g, _)| *g == current) else {
+            return;
+        };
+        let next = pos as i32 + delta;
+        if !(0..starts.len() as i32).contains(&next) {
+            return;
+        }
+        self.browser_sel = starts[next as usize].1;
+        self.preview();
+    }
+
+    /// `r`/`t`/`s`: cursor to the first file of tracks/tasks/specs, from
+    /// either pane.
+    fn jump_to(&mut self, group: Group) {
+        match self
+            .items
+            .iter()
+            .position(|i| i.group == group && i.entry.is_some())
+        {
+            Some(i) => {
+                self.focus = Focus::Browser;
+                self.browser_sel = i;
+                self.preview();
+            }
+            None => self.notice = format!("no {} files", group.title()),
+        }
+    }
+
+    /// Open the file under the browser cursor without moving focus.
+    fn preview(&mut self) {
+        let Some(entry) = self
+            .items
+            .get(self.browser_sel)
+            .and_then(|i| i.entry.clone())
+        else {
+            return;
+        };
+        match Doc::open(&entry.path) {
+            Ok(doc) => {
+                self.notice = String::new();
+                self.doc = Some(doc);
+                self.doc_sel = 0;
+                self.item_sel = None;
+                self.scroll.set(0);
+            }
+            Err(e) => self.notice = format!("cannot open {}: {e}", entry.label),
+        }
+    }
+
+    fn start_compose(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let Some(block) = doc.blocks.get(self.doc_sel) else {
+            return;
+        };
+        if !block.commentable {
+            self.notice = block.reason.to_string();
+            return;
+        }
+        self.notice = String::new();
+        let span = doc.target_span(self.doc_sel, self.item_sel);
+        // Esc kept a draft: reopening the same target restores its text.
+        let input = match self.draft.take() {
+            Some((draft_span, input)) if draft_span == span => input,
+            _ => Input::default(),
+        };
+        self.composer = Some(Composer {
+            block: self.doc_sel,
+            item: self.item_sel,
+            span,
+            quote: doc.target_quote(self.doc_sel, self.item_sel),
+            input,
+        });
+    }
+
+    fn on_compose_key(&mut self, key: KeyEvent) {
+        let Some(composer) = &mut self.composer else {
+            return;
+        };
+        match key.code {
+            event::KeyCode::Esc => {
+                // The draft survives: same block, same text next time.
+                let draft = (composer.span.clone(), composer.input.clone());
+                self.draft = Some(draft);
+                self.composer = None;
+                self.notice = "comment kept as draft — c reopens it".to_string();
+            }
+            event::KeyCode::Enter => {
+                let text = composer.input.text();
+                if text.trim().is_empty() {
+                    self.composer = None;
+                    self.notice = "comment cancelled".to_string();
+                } else {
+                    self.submit(text);
+                }
+            }
+            _ => composer.input.handle(key),
+        }
+    }
+
+    /// Insert, take the project lock only for the write, reload in place.
+    fn submit(&mut self, text: String) {
+        let target = self.composer.as_ref().map(|c| (c.block, c.item));
+        let (Some(doc), Some((block, item))) = (&self.doc, target) else {
+            return;
+        };
+        let content = match doc.insert_remark(block, item, &text) {
+            Ok(content) => content,
+            Err(e) => {
+                self.notice = e;
+                return;
+            }
+        };
+        let path = doc.path.clone();
+        let write = (|| -> Result<(), Error> {
+            let _lock = ProjectLock::acquire(&self.root)?;
+            write_atomic(&path, &content)
+        })();
+        match write {
+            Ok(()) => {
+                self.composer = None;
+                self.draft = None;
+                self.notice = format!("remark added: {}", short(&text));
+                self.reload_doc(true);
+            }
+            Err(e) => self.notice = format!("write failed: {e}"),
+        }
+    }
+
+    /// Live reload: the open file when its stamp changed, the browser list
+    /// when a watched directory changed.
+    fn tick(&mut self) {
+        self.reload_doc(false);
+        if self.browser.stale() {
+            self.browser = Browser::load(&self.root);
+            self.refresh_items();
+        }
+    }
+
+    fn reload_doc(&mut self, force: bool) {
+        let Some(doc) = &self.doc else { return };
+        let changed = std::fs::metadata(&doc.path)
+            .map(|m| stamp(&m) != doc.stamp)
+            .unwrap_or(true);
+        if !changed && !force {
+            return;
+        }
+        let anchor = doc.anchor(self.doc_sel);
+        // The compose target must survive byte-identically, or the comment
+        // is aimed at stale content: cancel rather than misplace it.
+        let target = self.composer.as_ref().map(|c| c.span.clone());
+        let path = doc.path.clone();
+        match Doc::open(&path) {
+            Ok(new) => {
+                if let (Some(composer), Some(span)) = (&mut self.composer, target) {
+                    let found = match composer.item {
+                        // An item target: any list item with the same span.
+                        Some(_) => (0..new.blocks.len()).find_map(|b| {
+                            let md::DocKind::List { items } =
+                                &new.blocks[b].md.kind
+                            else {
+                                return None;
+                            };
+                            items
+                                .iter()
+                                .position(|it| (it.line..=it.end) == span)
+                                .map(|i| (b, Some(i)))
+                        }),
+                        None => new
+                            .blocks
+                            .iter()
+                            .position(|b| b.md.lines == span)
+                            .map(|b| (b, None)),
+                    };
+                    match found {
+                        Some((block, item)) => {
+                            composer.block = block;
+                            composer.item = item;
+                        }
+                        None => {
+                            self.composer = None;
+                            self.draft = None;
+                            self.notice =
+                                "target block changed on disk — comment cancelled"
+                                    .to_string();
+                        }
+                    }
+                }
+                if self.composer.is_none() && changed && !force {
+                    self.notice = "file changed on disk — reloaded".to_string();
+                }
+                let doc_sel = new.reanchor(anchor, self.doc_sel);
+                // Item mode survives while the block is still a list.
+                self.item_sel = match (
+                    &new.blocks.get(doc_sel).map(|b| &b.md.kind),
+                    self.item_sel,
+                ) {
+                    (Some(md::DocKind::List { items }), Some(i))
+                        if !items.is_empty() =>
+                    {
+                        Some(i.min(items.len() - 1))
+                    }
+                    _ => None,
+                };
+                self.doc = Some(new);
+                self.doc_sel = doc_sel;
+            }
+            Err(_) => {
+                self.notice = "file disappeared — closed".to_string();
+                self.doc = None;
+                self.composer = None;
+            }
+        }
+    }
+}
+
+fn stamp(meta: &std::fs::Metadata) -> (u128, u64) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (mtime, meta.len())
+}
+
+fn short(text: &str) -> String {
+    let taken: String = text.chars().take(40).collect();
+    if text.chars().count() > 40 {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Palette;
+    use crate::tui::browser::{Browser, Entry, Group};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn doc() -> Doc {
+        Doc::from_content(
+            std::path::Path::new("specs/ctx.md"),
+            "# Current Task Context: x\n\na paragraph\n",
+        )
+        .unwrap()
+    }
+
+    fn app(doc: Doc, items: Vec<FlatItem>) -> App {
+        App {
+            root: std::path::PathBuf::from("."),
+            theme: Theme::resolve(&Palette::default()).unwrap(),
+            browser: Browser::with_entries(Vec::new()),
+            items,
+            browser_sel: 0,
+            doc: Some(doc),
+            doc_sel: 1,
+            item_sel: None,
+            scroll: Default::default(),
+            show_done: false,
+            focus: Focus::Doc,
+            composer: None,
+            draft: None,
+            notice: String::new(),
+            help: false,
+            quit: false,
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn file(group: Group, label: &str) -> FlatItem {
+        FlatItem {
+            group,
+            entry: Some(Entry {
+                path: std::path::PathBuf::from(format!("specs/{label}.md")),
+                label: label.to_string(),
+                group,
+                status: None,
+                read_only: group == Group::Done,
+            }),
+        }
+    }
+
+    #[test]
+    fn esc_keeps_draft_and_same_block_reopens_it() {
+        let mut app = app(doc(), vec![file(Group::Specs, "ctx")]);
+        app.start_compose();
+        let composer = app.composer.as_mut().unwrap();
+        for c in "check this".chars() {
+            composer.input.handle(key(KeyCode::Char(c)));
+        }
+        // Esc closes the modal but keeps the text.
+        app.on_compose_key(key(KeyCode::Esc));
+        assert!(app.composer.is_none());
+        assert!(app.draft.is_some());
+        // Reopening the same block restores the draft.
+        app.start_compose();
+        assert_eq!(app.composer.as_ref().unwrap().input.text(), "check this");
+        // A different block starts fresh.
+        app.doc_sel = 0;
+        app.start_compose();
+        assert_eq!(app.composer.as_ref().unwrap().input.text(), "");
+    }
+
+    #[test]
+    fn item_mode_walks_items_and_composes_on_one() {
+        let doc = Doc::from_content(
+            std::path::Path::new("specs/ctx.md"),
+            "## Plan\n\n- [ ] one\n- [ ] two\n\ntail\n",
+        )
+        .unwrap();
+        let mut app = app(doc, vec![file(Group::Specs, "ctx")]);
+        // `>` on a non-list block refuses with a notice.
+        app.doc_sel = 0;
+        app.on_key(key(KeyCode::Char('>')));
+        assert_eq!(app.item_sel, None);
+        app.doc_sel = 1;
+        app.on_key(key(KeyCode::Char('>')));
+        assert_eq!(app.item_sel, Some(0));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.item_sel, Some(1));
+        app.on_key(key(KeyCode::Char('c')));
+        let composer = app.composer.as_ref().unwrap();
+        assert_eq!((composer.item, composer.quote.as_str()), (Some(1), "two"));
+        assert_eq!(composer.span, 4..=4);
+        app.on_compose_key(key(KeyCode::Esc));
+        // Past the last item: leaves the list onto the next block.
+        app.on_key(key(KeyCode::Down));
+        assert_eq!((app.item_sel, app.doc_sel), (None, 2));
+        // Esc leaves item mode before it leaves the view.
+        app.doc_sel = 1;
+        app.on_key(key(KeyCode::Right));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!((app.item_sel, app.focus), (None, Focus::Doc));
+    }
+
+    #[test]
+    fn r_t_s_jump_to_their_group_from_either_pane() {
+        let items = vec![
+            FlatItem {
+                group: Group::Tracks,
+                entry: None,
+            },
+            file(Group::Tracks, "insights"),
+            FlatItem {
+                group: Group::Tasks,
+                entry: None,
+            },
+            file(Group::Tasks, "0043-tui-viewer"),
+            FlatItem {
+                group: Group::Specs,
+                entry: None,
+            },
+            file(Group::Specs, "ctx"),
+        ];
+        let mut app = app(doc(), items);
+        let label = |app: &App| {
+            app.items[app.browser_sel]
+                .entry
+                .as_ref()
+                .unwrap()
+                .label
+                .clone()
+        };
+        app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(
+            (label(&app), app.focus),
+            ("ctx".to_string(), Focus::Browser)
+        );
+        app.on_key(key(KeyCode::Char('t')));
+        assert_eq!(label(&app), "0043-tui-viewer");
+        app.focus = Focus::Doc;
+        app.on_key(key(KeyCode::Char('r')));
+        assert_eq!(
+            (label(&app), app.focus),
+            ("insights".to_string(), Focus::Browser)
+        );
+    }
+
+    #[test]
+    fn group_jump_lands_on_first_entry_of_next_group() {
+        let items = vec![
+            FlatItem {
+                group: Group::Specs,
+                entry: None,
+            },
+            file(Group::Specs, "ctx"),
+            file(Group::Specs, "overview"),
+            FlatItem {
+                group: Group::Tasks,
+                entry: None,
+            },
+            file(Group::Tasks, "0043-tui-viewer"),
+            FlatItem {
+                group: Group::Done,
+                entry: None,
+            },
+            file(Group::Done, "0042-call-log"),
+        ];
+        let mut app = app(doc(), items);
+        app.focus = Focus::Browser;
+        app.browser_sel = 2;
+        app.jump_group(1);
+        assert_eq!(
+            app.items[app.browser_sel].entry.as_ref().unwrap().label,
+            "0043-tui-viewer"
+        );
+        app.jump_group(-1);
+        assert_eq!(
+            app.items[app.browser_sel].entry.as_ref().unwrap().label,
+            "ctx"
+        );
+        // Beyond the last group: stays.
+        app.browser_sel = 5;
+        app.jump_group(1);
+        assert_eq!(app.browser_sel, 5);
+    }
+}

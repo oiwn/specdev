@@ -37,3 +37,4 @@
 - **0040-remove-mcp** — done — remove mcp (User 2026-11-10: get rid of MCP; CLI talks to the service over the protocol chosen in 0039; rename the binary)
 - **0041-cli-service-client** — done — cli service client (User 2026-11-10: specdev CLI with a default feature proxies calls to the local service API over the Unix socket)
 - **0042-cli-call-log** — done — cli call log (Operator 2026-11-11: log every specdev call per session for later analysis of how agents use the skills)
+- **0043-tui-viewer** — done — tui viewer (specs/ideas.md TUI simple interface; operator session 2026-11-17)

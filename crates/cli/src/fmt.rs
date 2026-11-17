@@ -104,16 +104,17 @@ pub fn default_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
             "No specs/ directory found. Run `specdev init` first.".to_string(),
         ));
     }
-    let mut files = markdown_in(&specs)?;
+    let mut files = markdown_files(&specs)?;
     let tasks = root.join(TASKS_DIR);
     if tasks.is_dir() {
-        files.extend(markdown_in(&tasks)?);
+        files.extend(markdown_files(&tasks)?);
     }
     files.extend(crate::track::files(root)?);
     Ok(files)
 }
 
-fn markdown_in(dir: &Path) -> Result<Vec<PathBuf>, Error> {
+/// Plain `*.md` files in one directory, no `_`-prefixed generated files.
+pub fn markdown_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|e| e.path())

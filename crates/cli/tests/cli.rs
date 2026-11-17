@@ -2528,3 +2528,22 @@ fn track_new_list_show_checkpoint() {
     assert_eq!(code, 0);
     assert!(out.contains("socket-service.md"), "{out}");
 }
+
+/// `specdev tui` is text-only and refuses without specs/; the interactive
+/// surface itself is covered headlessly by the render tests.
+#[test]
+fn tui_is_text_only_and_needs_specs() {
+    let tmp = TempDir::new().unwrap();
+    let (out, err, code) = run(tmp.path(), &["tui", "--format", "json"]);
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "no json on stdout: {out}");
+    assert!(
+        err.contains("does not support --format"),
+        "expected text-only note: {err}"
+    );
+
+    let tmp = init_tmp();
+    let (_, err, code) = run(tmp.path(), &["tui", "--format", "toon"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("does not support --format"), "{err}");
+}

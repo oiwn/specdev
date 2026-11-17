@@ -87,6 +87,21 @@ max_words = 3000
 complexity_warn = 10
 nesting_warn = 4
 length_warn = 60
+
+# [tui.palette]
+# Colors for `specdev tui`: names (yellow, light red, dark gray, ...) or
+# #rrggbb. Copy only the keys you change; unknown keys are rejected.
+# heading = "light yellow"
+# muted = "dark gray"          # chrome, status bar, group headers
+# frontmatter = "dark gray"
+# code = "light cyan"
+# checkbox_done = "light green"
+# checkbox_open = "light yellow"
+# remark = "light yellow"      # ^^^ blocks (border and text)
+# answer = "light cyan"        # &&& blocks (border and text)
+# selection = "light blue"     # border drawn around the selected element
+# dialog = "light green"       # the comment modal
+# border = "gray"              # pane borders
 "#;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -99,6 +114,102 @@ pub struct Config {
     pub quality: Quality,
     pub stats: Stats,
     pub log: Log,
+    pub tui: Tui,
+}
+
+/// `[tui]`: the `specdev tui` viewer. Colors are names (`yellow`) or
+/// `#rrggbb`; unknown keys and colors fail loudly at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "RawTui")]
+pub struct Tui {
+    pub palette: Palette,
+}
+
+/// Palette keys → color strings; the viewer resolves them to styles.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "RawPalette")]
+pub struct Palette {
+    pub heading: String,
+    pub muted: String,
+    pub frontmatter: String,
+    pub code: String,
+    pub checkbox_done: String,
+    pub checkbox_open: String,
+    pub remark: String,
+    pub answer: String,
+    pub selection: String,
+    pub dialog: String,
+    pub border: String,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            // Explicit truecolor: the terminal theme's "light" ANSI slots
+            // are often washed out, these stay saturated everywhere.
+            heading: "#ffd75f".to_string(),
+            muted: "#9e9e9e".to_string(),
+            frontmatter: "#87afaf".to_string(),
+            code: "#d7afff".to_string(),
+            checkbox_done: "#5fff87".to_string(),
+            checkbox_open: "#ffaf00".to_string(),
+            remark: "#ff875f".to_string(),
+            answer: "#5fd7ff".to_string(),
+            selection: "#ff5fd7".to_string(),
+            dialog: "#5fafff".to_string(),
+            border: "#6c6c6c".to_string(),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawTui {
+    palette: RawPalette,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawPalette {
+    heading: Option<String>,
+    muted: Option<String>,
+    frontmatter: Option<String>,
+    code: Option<String>,
+    checkbox_done: Option<String>,
+    checkbox_open: Option<String>,
+    remark: Option<String>,
+    answer: Option<String>,
+    selection: Option<String>,
+    dialog: Option<String>,
+    border: Option<String>,
+}
+
+impl From<RawTui> for Tui {
+    fn from(raw: RawTui) -> Self {
+        Self {
+            palette: Palette::from(raw.palette),
+        }
+    }
+}
+
+impl From<RawPalette> for Palette {
+    fn from(raw: RawPalette) -> Self {
+        let d = Self::default();
+        let pick = |v: Option<String>, d: String| v.unwrap_or(d);
+        Self {
+            heading: pick(raw.heading, d.heading),
+            muted: pick(raw.muted, d.muted),
+            frontmatter: pick(raw.frontmatter, d.frontmatter),
+            code: pick(raw.code, d.code),
+            checkbox_done: pick(raw.checkbox_done, d.checkbox_done),
+            checkbox_open: pick(raw.checkbox_open, d.checkbox_open),
+            remark: pick(raw.remark, d.remark),
+            answer: pick(raw.answer, d.answer),
+            selection: pick(raw.selection, d.selection),
+            dialog: pick(raw.dialog, d.dialog),
+            border: pick(raw.border, d.border),
+        }
+    }
 }
 
 /// `[log]`: the call log in `~/.specdev/logs/` (see `specdev_api::calllog`).
@@ -439,5 +550,28 @@ mod tests {
         fs::write(tmp.path().join(CONFIG_FILE), "[task\n").unwrap();
         let err = Config::load(tmp.path()).unwrap_err().to_string();
         assert!(err.contains(CONFIG_FILE), "got {err}");
+    }
+
+    #[test]
+    fn tui_palette_defaults_and_overrides() {
+        assert_eq!(Config::default().tui.palette, Palette::default());
+        let c = Config::parse(
+            "[tui.palette]\nremark = \"#ff0000\"\nanswer = \"light blue\"\n",
+        )
+        .unwrap();
+        let p = c.tui.palette;
+        assert_eq!(p.remark, "#ff0000");
+        assert_eq!(p.answer, "light blue");
+        assert_eq!(
+            p.heading,
+            Palette::default().heading,
+            "unset keys keep defaults"
+        );
+    }
+
+    #[test]
+    fn tui_palette_rejects_unknown_keys() {
+        assert!(Config::parse("[tui.palette]\nremark_colour = \"red\"\n").is_err());
+        assert!(Config::parse("[tui]\ntheme = \"dark\"\n").is_err());
     }
 }

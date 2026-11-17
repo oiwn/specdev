@@ -23,6 +23,7 @@ mod status;
 mod task;
 mod track;
 mod trust;
+mod tui;
 mod vcs;
 
 use output::Format;
@@ -98,6 +99,9 @@ enum Commands {
         #[arg(long)]
         stats: bool,
     },
+    /// Interactive spec viewer: browse specs, tasks, and tracks, and add
+    /// one-line ^^^ remarks on a block
+    Tui,
     /// Per-function code stats for Rust sources (complexity, nesting, length),
     /// parsed and cached by specdev-server
     #[cfg(feature = "service")]
@@ -310,6 +314,8 @@ fn main() {
             lock.and_then(|_lock| fmt::run(root, &files, check, format))
         }
         Commands::List { stats } => list::run(stats, format),
+        Commands::Tui => output::require_text("tui", format)
+            .and_then(|()| tui::run(Path::new(""))),
         #[cfg(feature = "service")]
         Commands::Stats { paths } => stats::run(Path::new(""), &paths, format),
         Commands::Skill { command } => output::require_text("skill", format)

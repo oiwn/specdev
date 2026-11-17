@@ -1,0 +1,134 @@
+//! Palette from `specdev.toml` (`[tui.palette]`) resolved into ratatui
+//! styles. Color strings are validated here, not in `config`, so a typo
+//! fails at `specdev tui` startup with the offending key named.
+
+use ratatui::style::{Color, Style};
+
+use crate::Error;
+use crate::config::Palette;
+
+/// Styles for every element the viewer draws.
+#[derive(Debug, Clone)]
+pub struct Theme {
+    pub heading: Style,
+    pub muted: Style,
+    pub frontmatter: Style,
+    pub code: Style,
+    pub checkbox_done: Style,
+    pub checkbox_open: Style,
+    pub remark: Style,
+    pub answer: Style,
+    /// Selection accent as a foreground (borders, unfocused cursor).
+    pub selection: Style,
+    /// Solid cursor bar: dark text on the selection color.
+    pub selection_bar: Style,
+    pub dialog: Style,
+    pub border: Style,
+}
+
+impl Theme {
+    pub fn resolve(palette: &Palette) -> Result<Self, Error> {
+        let color = |key: &'static str, value: &str| -> Result<Color, Error> {
+            parse_color(value).ok_or_else(|| {
+                Error::Config(format!(
+                    "tui.palette.{key}: unknown color `{value}` (named color or #rrggbb)"
+                ))
+            })
+        };
+        let selection = color("selection", &palette.selection)?;
+        Ok(Self {
+            heading: Style::new().fg(color("heading", &palette.heading)?).bold(),
+            muted: Style::new().fg(color("muted", &palette.muted)?),
+            frontmatter: Style::new()
+                .fg(color("frontmatter", &palette.frontmatter)?),
+            code: Style::new().fg(color("code", &palette.code)?),
+            checkbox_done: Style::new()
+                .fg(color("checkbox_done", &palette.checkbox_done)?),
+            checkbox_open: Style::new()
+                .fg(color("checkbox_open", &palette.checkbox_open)?),
+            remark: Style::new().fg(color("remark", &palette.remark)?),
+            answer: Style::new().fg(color("answer", &palette.answer)?),
+            selection: Style::new().fg(selection).bold(),
+            selection_bar: Style::new().bg(selection).fg(Color::Black).bold(),
+            dialog: Style::new().fg(color("dialog", &palette.dialog)?),
+            border: Style::new().fg(color("border", &palette.border)?),
+        })
+    }
+}
+
+/// A named ratatui color (lowercase, spaces or underscores) or `#rrggbb`.
+pub fn parse_color(value: &str) -> Option<Color> {
+    let named = value.trim().to_lowercase().replace(' ', "_");
+    let color = match named.as_str() {
+        "reset" => Color::Reset,
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "gray" | "grey" => Color::Gray,
+        "dark_gray" | "dark_grey" => Color::DarkGray,
+        "light_red" => Color::LightRed,
+        "light_green" => Color::LightGreen,
+        "light_yellow" => Color::LightYellow,
+        "light_blue" => Color::LightBlue,
+        "light_magenta" => Color::LightMagenta,
+        "light_cyan" => Color::LightCyan,
+        "white" => Color::White,
+        _ => return hex_color(value.trim()),
+    };
+    Some(color)
+}
+
+fn hex_color(value: &str) -> Option<Color> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte =
+        |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).ok();
+    Some(Color::Rgb(byte(0..2)?, byte(2..4)?, byte(4..6)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme(values: &[(&'static str, &str)]) -> Result<Theme, Error> {
+        let toml = format!(
+            "[tui.palette]\n{}\n",
+            values
+                .iter()
+                .map(|(k, v)| format!("{k} = \"{v}\""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let config = crate::config::Config::parse(&toml).unwrap();
+        Theme::resolve(&config.tui.palette)
+    }
+
+    #[test]
+    fn named_and_hex_colors_resolve() {
+        assert_eq!(parse_color("yellow"), Some(Color::Yellow));
+        assert_eq!(parse_color("Dark Gray"), Some(Color::DarkGray));
+        assert_eq!(parse_color("light_blue"), Some(Color::LightBlue));
+        assert_eq!(parse_color("#00AAAA"), Some(Color::Rgb(0, 0xAA, 0xAA)));
+        assert_eq!(parse_color("#ff00aa"), Some(Color::Rgb(0xFF, 0, 0xAA)));
+    }
+
+    #[test]
+    fn bad_colors_are_rejected() {
+        assert_eq!(parse_color("broun"), None);
+        assert_eq!(parse_color("#00"), None);
+        assert_eq!(parse_color("#00AAZZ"), None);
+    }
+
+    #[test]
+    fn resolve_names_the_offending_key() {
+        let err = theme(&[("remark", "broun")]).unwrap_err().to_string();
+        assert!(err.contains("tui.palette.remark"), "got {err}");
+        assert!(theme(&[("answer", "#00ff00")]).is_ok());
+    }
+}

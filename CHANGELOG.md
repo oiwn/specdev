@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-17 — tui viewer
+
+- Interactive `specdev tui` viewer: a content-sized file browser (tracks, open tasks with status, specs, foldable read-only done archive; `r`/`t`/`s` jumps) with live preview, a soft-wrapping block view with saturated truecolor defaults and thick-border selection, item mode (`>`) for commenting single list items, and a compact wrapping comment modal whose drafts survive Esc; remarks insert through `Task::render`, and files live-reload as agents edit them.
+- Task `0043-tui-viewer`; source: specs/ideas.md TUI simple interface; operator session 2026-11-17
+
 ## 2026-11-11 — specdev service — server, code stats, TinyJev
 
 - remove SurrealDB: the server cache is plain in-memory maps; release server binary 54.3 MB → 8.4 MB; status reports `cache` counts instead of `storage`

@@ -20,6 +20,7 @@ specdev-api = { version = "0.1.0", path = "../api" }
 thiserror = "2"
 toml = "1"
 toon-format = { version = "0.5", default-features = false }
+ratatui = "0.30"
 
 [features]
 default = ["service"]
