@@ -43,6 +43,52 @@ The API gateway routes requests to microservices.
 what scale they expect. The remark remains unresolved, so do not add an
 `&&&` answer yet.
 
+## Example 2b: Instruction and dialogue remarks together
+
+**Before** (user reviewed a draft task):
+
+```md
+## Plan
+
+- [ ] Add `--json` output to `report`
+- [ ] Cache results in `~/.cache/tool`
+^^^ drop the cache, not needed yet
+- [ ] Document the flag in README
+^^^ should the flag be `--format json` instead?
+```
+
+**After** (agent's pass):
+
+```md
+## Plan
+
+- [ ] Add `--json` output to `report`
+- [ ] Document the flag in README
+^^^ should the flag be `--format json` instead?
+&&& Yes: the other commands already take `--format text|json`; reusing it keeps one convention. Plan updated if you agree.
+```
+
+The first remark is an instruction: the agent applied it and removed the line, with no `&&&`. The second asks a question, so it is dialogue and gets an answer. The reply says: "Applied: dropped the cache step. Answered: flag naming (open for you)."
+
+## Example 2c: Writing a long note for a human reader
+
+**Before** (one bullet carrying five ideas):
+
+```md
+- **LLM e2e tests.** A harness in `e2e/` drives a real agent through scripted user turns in a throwaway git repo, then asserts on specdev's deterministic state: status, log lines, `check`, no commits. Scenarios: small task, revision, partial praise. CI: `workflow_dispatch` + weekly, not a required check (cost, secrets, nondeterminism). Start with a local spike, run 3 times, to measure reliability.
+```
+
+**After** (a bold lead-in per idea; the short nested bullets stay tight):
+
+```md
+- **LLM e2e tests.** A harness in `e2e/` drives a real agent through scripted user turns in a throwaway git repo, then asserts on specdev's deterministic state: status, log lines, `check`, no commits.
+  - **Scenarios:** small task, revision, partial praise.
+  - **CI:** `workflow_dispatch` + weekly, not a required check (cost, secrets, nondeterminism).
+  - **Next:** a local spike, run 3 times, to measure reliability.
+```
+
+Nothing was cut. The reader can now find the CI decision without reading the whole note.
+
 ## Example 3: Compression
 
 **Before compression** (all remarks resolved):

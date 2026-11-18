@@ -11,7 +11,7 @@ use ratatui::widgets::{
     Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Widget,
 };
 
-use crate::md::{DocKind, Marker};
+use crate::md::{DocKind, InlineSpan, Marker};
 use crate::task::Status;
 
 use super::browser::Group;
@@ -291,23 +291,14 @@ fn block_view(
         DocKind::FrontMatter => view(wrapped(theme.frontmatter, 2), plain),
         DocKind::Heading { level } => {
             let indent = "  ".repeat(level.saturating_sub(1) as usize);
-            let lines = vb
-                .md
-                .lines
-                .clone()
-                .flat_map(|n| {
-                    let text = format!("{indent}{}", src(n));
-                    wrap(
-                        vec![Span::styled(text, theme.heading)],
-                        width,
-                        indent.len(),
-                    )
-                })
-                .collect();
-            view(lines, plain)
+            let hang = indent.len();
+            let mut spans = vec![Span::raw(indent)];
+            spans.extend(styled(&vb.md.inlines, theme.heading, theme));
+            view(wrap(spans, width, hang), plain)
         }
         DocKind::Paragraph { marker: None } => {
-            view(wrapped(Style::new(), 0), plain)
+            let spans = styled(&vb.md.inlines, Style::new(), theme);
+            view(wrap(spans, width, 0), plain)
         }
         DocKind::Paragraph {
             marker: Some(marker),
@@ -329,24 +320,35 @@ fn block_view(
             let mut lines = Vec::new();
             let mut range = None;
             for (n, item) in items.iter().enumerate() {
+                // Blank lines between bullets in the source stay visible.
+                if n > 0 && src(item.line - 1).trim().is_empty() {
+                    lines.push(Line::default());
+                }
                 let start = lines.len();
-                let (glyph, style) = match item.checked {
-                    Some(true) => ("[x] ", theme.checkbox_done),
-                    Some(false) => ("[ ] ", theme.checkbox_open),
-                    None => ("- ", Style::new()),
+                let (glyph, style) = match (item.checked, item.number) {
+                    (Some(true), _) => ("[x] ".to_string(), theme.checkbox_done),
+                    (Some(false), _) => ("[ ] ".to_string(), theme.checkbox_open),
+                    (None, Some(number)) => (format!("{number}. "), theme.muted),
+                    (None, None) => ("- ".to_string(), Style::new()),
                 };
-                lines.extend(wrap(
-                    vec![Span::styled(glyph, style), Span::raw(item.text.clone())],
-                    width,
-                    glyph.len(),
-                ));
+                let indent = "  ".repeat(item.depth);
+                let hang = indent.len() + glyph.len();
+                let mut spans =
+                    vec![Span::raw(indent.clone()), Span::styled(glyph, style)];
+                spans.extend(styled(&item.inlines, Style::new(), theme));
+                lines.extend(wrap(spans, width, hang));
                 for (line, marker) in &item.markers {
                     let style = match marker {
                         Marker::Answer => theme.answer,
                         Marker::Remark => theme.remark,
                     };
-                    let text = format!("    {}", src(*line).trim());
-                    lines.extend(wrap(vec![Span::styled(text, style)], width, 8));
+                    let text = format!("{indent}    {}", src(*line).trim());
+                    let hang = indent.len() + 8;
+                    lines.extend(wrap(
+                        vec![Span::styled(text, style)],
+                        width,
+                        hang,
+                    ));
                 }
                 if picked == Some(n) {
                     range = Some(start..lines.len());
@@ -379,6 +381,35 @@ fn block_view(
             view(lines, plain)
         }
     }
+}
+
+/// Inline text as styled spans over `base`: the Markdown syntax is already
+/// gone, its meaning is carried by the style.
+fn styled(
+    inlines: &[InlineSpan],
+    base: Style,
+    theme: &crate::tui::Theme,
+) -> Vec<Span<'static>> {
+    inlines
+        .iter()
+        .map(|inline| {
+            let mut style = if inline.code {
+                base.patch(theme.code)
+            } else {
+                base
+            };
+            if inline.strong {
+                style = style.bold();
+            }
+            if inline.emph {
+                style = style.italic();
+            }
+            if inline.link {
+                style = style.underlined();
+            }
+            Span::styled(inline.text.clone(), style)
+        })
+        .collect()
 }
 
 /// Draw a laid-out block into `area`; returns the picked item's rows (top,
@@ -871,6 +902,93 @@ mod tests {
             .matches("word")
             .count();
         assert_eq!(words, 40, "every word visible, none clipped");
+    }
+
+    /// The rendered rows of `content` in a wide view pane.
+    fn rendered(content: &str) -> (App, ratatui::buffer::Buffer, Vec<String>) {
+        let doc = Doc::from_content(std::path::Path::new("specs/ctx.md"), content)
+            .unwrap();
+        let app = app_with(doc);
+        let mut term = ratatui::Terminal::new(TestBackend::new(70, 20)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let rows = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        (app, buffer, rows)
+    }
+
+    /// The cell where `needle` starts on the row that holds it.
+    fn cell_of(
+        buffer: &ratatui::buffer::Buffer,
+        rows: &[String],
+        needle: &str,
+    ) -> ratatui::buffer::Cell {
+        let y = rows.iter().position(|r| r.contains(needle)).unwrap();
+        let byte = rows[y].find(needle).unwrap();
+        let x = rows[y][..byte].chars().count() as u16;
+        buffer[(x, y as u16)].clone()
+    }
+
+    #[test]
+    fn inline_syntax_is_hidden_and_styled() {
+        use ratatui::style::Modifier;
+        let (app, buffer, rows) = rendered(
+            "## Head `one`\n\n**Key:** run `cargo` *now*\n\n- **Lead:** `tool`\n",
+        );
+        let all = rows.join("\n");
+        assert!(!all.contains("**") && !all.contains('`') && !all.contains("##"));
+        assert!(all.contains("Key: run cargo now"), "{all}");
+        let key = cell_of(&buffer, &rows, "Key:");
+        assert!(key.modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            cell_of(&buffer, &rows, "cargo").fg,
+            app.theme.code.fg.unwrap()
+        );
+        let now = cell_of(&buffer, &rows, "now");
+        assert!(now.modifier.contains(Modifier::ITALIC));
+        let lead = cell_of(&buffer, &rows, "Lead:");
+        assert!(lead.modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            cell_of(&buffer, &rows, "tool").fg,
+            app.theme.code.fg.unwrap()
+        );
+    }
+
+    #[test]
+    fn lists_show_numbers_nesting_and_source_gaps() {
+        let (_, _, rows) =
+            rendered("1. first\n2. second\n\ntext\n\n- a\n  - b\n\n- c\n");
+        assert!(rows.iter().any(|r| r.contains("1. first")));
+        assert!(rows.iter().any(|r| r.contains("2. second")));
+        let a = rows.iter().position(|r| r.contains("- a")).unwrap();
+        let column = |row: &str, s: &str| {
+            row.chars().count() - row[row.find(s).unwrap()..].chars().count()
+        };
+        assert_eq!(
+            column(&rows[a + 1], "- b"),
+            column(&rows[a], "- a") + 2,
+            "{rows:#?}"
+        );
+        assert!(!rows[a + 2].contains("- c"), "blank row before c");
+        assert!(rows[a + 3].contains("- c"), "{rows:#?}");
+    }
+
+    #[test]
+    fn styled_text_wraps_and_keeps_its_style() {
+        let theme = Theme::resolve(&Palette::default()).unwrap();
+        let inlines = crate::md::blocks("plain words then `code words here`\n")
+            .remove(0)
+            .inlines;
+        let lines = wrap(styled(&inlines, Style::new(), &theme), 20, 0);
+        assert!(lines.len() > 1);
+        let last = lines.last().unwrap();
+        let words = last.spans.iter().filter(|s| !s.content.is_empty());
+        assert!(words.into_iter().all(|s| s.style.fg == theme.code.fg));
     }
 
     #[test]

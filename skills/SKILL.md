@@ -166,7 +166,7 @@ grade: huge
 
 **Stages, in order** (happy path: draft → ready → implement → verify → review → approval → done):
 
-1. **draft** — `specdev task new <slug>`; `specdev task set <id> source "<issue or request>"`; add files with `specdev task scope <id> add <path> --reason "..."`; write Plan and Acceptance (`task new` pre-fills project defaults); declare a size grade with `specdev task set <id> grade <name>` only when the task isn't default-sized. The human reviews with `^^^`; you answer with `&&&`. End the draft review with the proposed approval string (see "Formal approval strings"); once the user confirms it, record it with `specdev task approve <id> --note "<confirmed string>"`, compress the dialogue into the plan, then `specdev task advance <id>` → ready. It refuses while `^^^` remarks are open or without the recorded approval, and it records the approved scope.
+1. **draft** — `specdev task new <slug>`; `specdev task set <id> source "<issue or request>"`; add files with `specdev task scope <id> add <path> --reason "..."`; write Plan and Acceptance (`task new` pre-fills project defaults); declare a size grade with `specdev task set <id> grade <name>` only when the task isn't default-sized. The human reviews with `^^^`; apply instruction remarks and answer dialogue remarks with `&&&` (see "Addressing remarks"). End the draft review with the proposed approval string (see "Formal approval strings"); once the user confirms it, record it with `specdev task approve <id> --note "<confirmed string>"`, compress the dialogue into the plan, then `specdev task advance <id>` → ready. It refuses while `^^^` remarks are open or without the recorded approval, and it records the approved scope.
 2. **ready** — queued. `specdev task advance <id>` → in-progress/implement; refused while another task is in progress (one in the works at a time; tasks waiting in approval don't count).
 3. **implement** — code only inside `scope`. Need another file? `specdev task scope <id> add <path>... --reason "..."` *before* touching it; a large expansion means the plan was wrong — say so. Tick Plan boxes; `specdev task advance <id>` → verify (refused while Plan boxes are unticked).
 4. **verify** — run every Acceptance command yourself and tick each one that passes; specdev only checks the ticks. During development use focused checks; before ticking, run the full scope the repo's hooks and CI run (same features, targets, flags). Don't rerun a passing broad suite unless code changed since. All pass → `specdev task advance <id>` → review. Any fail → `specdev task advance <id> --to fix`.
@@ -247,6 +247,9 @@ Specs are often read in a terminal editor where rendered Markdown is unavailable
 - **No Markdown tables.** One bullet per item, key in bold: `- **verify** — run Acceptance; pass → review, fail → fix.`
 - **No ASCII diagrams.** Describe flows as numbered steps; a one-line `draft → ready → done` is fine.
 - **Bullets and short sections** over long paragraphs. One idea per bullet.
+- **Bold lead-ins for key notes.** Start a bullet or paragraph that matters with a short bold label: its topic, or `**Decision:**`, `**Risk:**`, `**Open:**`. One per bullet; never bold a whole sentence. No callout blocks (`> [!NOTE]`): remarks can't attach to them.
+- **Space out long bullets.** When any bullet in a list runs past about two lines (roughly 160 characters), put a blank line between all its bullets. Keep short lists and checkbox plans tight.
+- **Break up long paragraphs.** Past about four lines, split at the change of idea, or turn the parts into bullets. Leave a blank line after each paragraph.
 - **Soft wraps.** One line per paragraph or bullet; `specdev fmt` fixes hard wraps.
 - **Code blocks only for literal content** — file formats, frontmatter, commands, config.
 - **Shallow headings.** `##` for sections, `###` sparingly.
@@ -255,22 +258,26 @@ Specs are often read in a terminal editor where rendered Markdown is unavailable
 
 `^^^` and `&&&` are line-start markers used **only inside spec and task files**:
 
-- `^^^` = user remark, question, correction, or TODO.
-- `&&&` = agent answer addressing a nearby `^^^`.
+- `^^^` = user remark. Its wording makes it one of two kinds:
+  - **Dialogue** — it asks something: ends with `?`, or uses asking words (why, what do you think, should we, which, how about, not sure). `^^^ should we split this`, `^^^ why not use X?`
+  - **Instruction** — everything else: imperatives and verdicts. `^^^ make a task from it`, `^^^ already done, remove`, `^^^ right`, `^^^ not yet`
+- `&&&` = agent answer addressing a nearby dialogue `^^^`.
 
 Rules:
 
 - Never write `^^^`; that marker belongs to the human. Answer with `&&&`.
-- Add the `&&&` answer adjacent to its `^^^`; don't delete the `^^^` line.
+- Add the `&&&` answer adjacent to its `^^^`; don't delete a dialogue `^^^` line. An applied instruction's `^^^` line is removed (see below).
 - Leave a remark you can't resolve as `^^^` with no answer.
 - Never use these markers in code, comments, or conversation.
 
 ## Addressing remarks
 
-1. Read the file and find all `^^^` remarks.
-2. For each, answer it with an adjacent `&&&`, or leave it open if you need the user. When a remark corrects nearby prose, update that prose too.
-3. Don't start code while relevant `^^^` remarks are unresolved (for task files, `advance` enforces this at draft → ready).
-4. Reply with what was addressed, what remains open, and the next step.
+1. Read the file, find all `^^^` remarks, and classify each by its wording.
+2. **Instruction:** check its premise against the repo, apply it, delete the `^^^` line, and fold the result into the nearby prose. No `&&&`; the edit is the answer.
+3. **Instruction you shouldn't apply** — its premise is false ("already done" but it isn't), or it is destructive or unclear: don't apply it; answer with `&&&` giving the evidence and leave the `^^^`. It is now dialogue.
+4. **Dialogue:** answer with an adjacent `&&&`, or leave it open if you need the user. When a remark corrects nearby prose, update that prose too.
+5. Don't start code while relevant `^^^` remarks are unresolved (for task files, `advance` enforces this at draft → ready).
+6. Reply with what was applied, what was answered, what remains open, and the next step.
 
 ## Context compression
 

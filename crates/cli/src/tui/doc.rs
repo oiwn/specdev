@@ -494,6 +494,31 @@ Some paragraph.
     }
 
     #[test]
+    fn item_insert_targets_nested_and_loose_items() {
+        let doc = Doc::from_content(
+            Path::new("specs/ctx.md"),
+            "- parent\n  - child\n\n- loose\n",
+        )
+        .unwrap();
+        // The parent's remark goes above its children, not after them.
+        let out = doc.insert_remark(0, Some(0), "p").unwrap();
+        assert_eq!(out, "- parent\n  ^^^ p\n  - child\n\n- loose\n");
+        let out = doc.insert_remark(0, Some(1), "c").unwrap();
+        assert_eq!(out, "- parent\n  - child\n    ^^^ c\n\n- loose\n");
+        let out = doc.insert_remark(0, Some(2), "l").unwrap();
+        assert_eq!(out, "- parent\n  - child\n\n- loose\n  ^^^ l\n");
+        // Each inserted remark is read back on the item it was aimed at.
+        let again = Doc::from_content(
+            Path::new("specs/ctx.md"),
+            "- parent\n  ^^^ p\n  - child\n    ^^^ c\n\n- loose\n",
+        )
+        .unwrap();
+        assert_eq!(again.item(0, 0).unwrap().markers.len(), 1);
+        assert_eq!(again.item(0, 1).unwrap().markers.len(), 1);
+        assert_eq!(again.target_quote(0, Some(0)), "parent");
+    }
+
+    #[test]
     fn reanchor_after_edit() {
         let doc =
             Doc::from_content(Path::new("specs/ctx.md"), "# C\n\npara\n").unwrap();

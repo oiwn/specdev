@@ -246,20 +246,37 @@ impl Marker {
     }
 }
 
-/// One item of a bullet list, for viewers: its source span, checkbox state
-/// (`None` outside task lists), flattened inline text, and the marker lines
-/// attached under it (`  ^^^ …` continuation lines, kept out of `text`).
+/// A run of inline text with its Markdown syntax resolved into flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub text: String,
+    pub strong: bool,
+    pub emph: bool,
+    pub code: bool,
+    pub link: bool,
+}
+
+/// One row of a list, for viewers: its source span, checkbox state (`None`
+/// outside task lists), inline text, and the marker lines attached under it
+/// (`  ^^^ …` continuation lines, kept out of `text`). Nested items are rows
+/// of their own, right after their parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListItemInfo {
     pub line: usize,
-    /// Last non-blank source line of the item (1-based, inclusive).
+    /// Last non-blank source line of the item, before any nested list
+    /// (1-based, inclusive).
     pub end: usize,
     /// Column where the item's content starts: the indent a continuation
     /// line needs to stay inside the item.
     pub indent: usize,
     pub checked: Option<bool>,
     pub text: String,
+    pub inlines: Vec<InlineSpan>,
     pub markers: Vec<(usize, Marker)>,
+    /// Nesting level; top-level items are 0.
+    pub depth: usize,
+    /// The item's number in an ordered list.
+    pub number: Option<usize>,
 }
 
 /// A top-level Markdown block with its 1-based source span. Marker lines
@@ -287,6 +304,8 @@ pub struct DocBlock {
     pub kind: DocKind,
     /// 1-based, inclusive.
     pub lines: RangeInclusive<usize>,
+    /// Inline text of headings and plain paragraphs; empty for other kinds.
+    pub inlines: Vec<InlineSpan>,
 }
 
 /// Top-level blocks in source order: the view model for `specdev tui`.
@@ -298,80 +317,98 @@ pub fn blocks(content: &str) -> Vec<DocBlock> {
     for node in root.children() {
         let ast = node.data();
         let span = ast.sourcepos.start.line..=ast.sourcepos.end.line;
+        let block = |kind| DocBlock {
+            kind,
+            lines: span.clone(),
+            inlines: Vec::new(),
+        };
         match &ast.value {
-            NodeValue::FrontMatter(_) => out.push(DocBlock {
-                kind: DocKind::FrontMatter,
-                lines: span,
-            }),
+            NodeValue::FrontMatter(_) => out.push(block(DocKind::FrontMatter)),
             NodeValue::Heading(h) => out.push(DocBlock {
-                kind: DocKind::Heading { level: h.level },
-                lines: span,
+                inlines: inlines_of(node, &|_| true),
+                ..block(DocKind::Heading { level: h.level })
             }),
             NodeValue::Paragraph => {
-                split_markers(&source, span, &mut out);
+                split_markers(node, &source, span.clone(), &mut out);
             }
             NodeValue::List(_) => {
-                let items = node
-                    .children()
-                    .map(|item| {
-                        let checked = match &item.data().value {
-                            NodeValue::TaskItem(t) => Some(t.symbol.is_some()),
-                            _ => None,
-                        };
-                        let pos = item.data().sourcepos;
-                        let line = pos.start.line;
-                        let mut end = pos.end.line.max(line);
-                        while end > line
-                            && source
-                                .get(end - 1)
-                                .is_none_or(|l| l.trim().is_empty())
-                        {
-                            end -= 1;
-                        }
-                        let markers: Vec<(usize, Marker)> = (line + 1..=end)
-                            .filter_map(|n| {
-                                source
-                                    .get(n - 1)
-                                    .and_then(|l| Marker::of_line(l))
-                                    .map(|m| (n, m))
-                            })
-                            .collect();
-                        let skip: Vec<usize> =
-                            markers.iter().map(|(n, _)| *n).collect();
-                        ListItemInfo {
-                            line,
-                            end,
-                            indent: source
-                                .get(line - 1)
-                                .map_or(2, |l| item_indent(l)),
-                            checked,
-                            text: inline_text_skipping(item, &skip),
-                            markers,
-                        }
-                    })
-                    .collect();
-                out.push(DocBlock {
-                    kind: DocKind::List { items },
-                    lines: span,
-                });
+                let mut items = Vec::new();
+                list_rows(node, &source, 0, &mut items);
+                out.push(block(DocKind::List { items }));
             }
-            NodeValue::CodeBlock(_) => out.push(DocBlock {
-                kind: DocKind::CodeBlock,
-                lines: span,
-            }),
-            _ => out.push(DocBlock {
-                kind: DocKind::Other,
-                lines: span,
-            }),
+            NodeValue::CodeBlock(_) => out.push(block(DocKind::CodeBlock)),
+            _ => out.push(block(DocKind::Other)),
         }
     }
     out
 }
 
+/// The rows of `list` in source order, each nested list right after the
+/// item that holds it.
+fn list_rows<'a>(
+    list: &'a AstNode<'a>,
+    source: &[&str],
+    depth: usize,
+    out: &mut Vec<ListItemInfo>,
+) {
+    let first_number = match &list.data().value {
+        NodeValue::List(l) if l.list_type == ListType::Ordered => Some(l.start),
+        _ => None,
+    };
+    for (n, item) in list.children().enumerate() {
+        let checked = match &item.data().value {
+            NodeValue::TaskItem(t) => Some(t.symbol.is_some()),
+            _ => None,
+        };
+        let nested: Vec<_> = item
+            .children()
+            .filter(|c| matches!(c.data().value, NodeValue::List(_)))
+            .collect();
+        let pos = item.data().sourcepos;
+        let line = pos.start.line;
+        let last = nested
+            .first()
+            .map_or(pos.end.line, |c| c.data().sourcepos.start.line - 1);
+        let mut end = last.max(line);
+        while end > line && source.get(end - 1).is_none_or(|l| l.trim().is_empty())
+        {
+            end -= 1;
+        }
+        let markers: Vec<(usize, Marker)> = (line + 1..=end)
+            .filter_map(|n| {
+                source
+                    .get(n - 1)
+                    .and_then(|l| Marker::of_line(l))
+                    .map(|m| (n, m))
+            })
+            .collect();
+        let inlines = inlines_of(item, &|n| {
+            source
+                .get(n - 1)
+                .is_none_or(|l| Marker::of_line(l).is_none())
+        });
+        out.push(ListItemInfo {
+            line,
+            end,
+            indent: source.get(line - 1).map_or(2, |l| item_indent(l)),
+            checked,
+            text: inlines.iter().map(|s| s.text.as_str()).collect(),
+            inlines,
+            markers,
+            depth,
+            number: first_number.map(|first| first + n),
+        });
+        for child in nested {
+            list_rows(child, source, depth + 1, out);
+        }
+    }
+}
+
 /// A paragraph may sit directly against marker lines (`^^^ q\n&&& a` is one
 /// paragraph); each marker line becomes its own block so viewers can style
 /// and refuse them individually.
-fn split_markers(
+fn split_markers<'a>(
+    node: &'a AstNode<'a>,
     source: &[&str],
     span: RangeInclusive<usize>,
     out: &mut Vec<DocBlock>,
@@ -381,12 +418,13 @@ fn split_markers(
         let marker = source.get(line - 1).and_then(|l| Marker::of_line(l));
         match marker {
             Some(marker) => {
-                flush_run(&mut run, out);
+                flush_run(node, &mut run, out);
                 out.push(DocBlock {
                     kind: DocKind::Paragraph {
                         marker: Some(marker),
                     },
                     lines: line..=line,
+                    inlines: Vec::new(),
                 });
             }
             None => {
@@ -397,15 +435,99 @@ fn split_markers(
             }
         }
     }
-    flush_run(&mut run, out);
+    flush_run(node, &mut run, out);
 }
 
-fn flush_run(run: &mut Option<(usize, usize)>, out: &mut Vec<DocBlock>) {
+fn flush_run<'a>(
+    node: &'a AstNode<'a>,
+    run: &mut Option<(usize, usize)>,
+    out: &mut Vec<DocBlock>,
+) {
     if let Some((start, end)) = run.take() {
         out.push(DocBlock {
             kind: DocKind::Paragraph { marker: None },
             lines: start..=end,
+            inlines: inlines_of(node, &|n| (start..=end).contains(&n)),
         });
+    }
+}
+
+/// Inline spans under `node`, leaving out what starts on lines `keep`
+/// rejects and any nested list. Adjacent spans with the same style merge.
+fn inlines_of<'a>(
+    node: &'a AstNode<'a>,
+    keep: &dyn Fn(usize) -> bool,
+) -> Vec<InlineSpan> {
+    let mut out = Vec::new();
+    push_inlines(node, &InlineSpan::default(), keep, &mut out);
+    if let Some(first) = out.first_mut() {
+        first.text = first.text.trim_start().to_string();
+    }
+    if let Some(last) = out.last_mut() {
+        last.text = last.text.trim_end().to_string();
+    }
+    out.retain(|s| !s.text.is_empty());
+    out
+}
+
+fn push_inlines<'a>(
+    node: &'a AstNode<'a>,
+    style: &InlineSpan,
+    keep: &dyn Fn(usize) -> bool,
+    out: &mut Vec<InlineSpan>,
+) {
+    for child in node.children() {
+        let ast = child.data();
+        if !keep(ast.sourcepos.start.line) {
+            continue;
+        }
+        let mut inner = style.clone();
+        match &ast.value {
+            NodeValue::Text(t) => push_span(out, style, t),
+            NodeValue::HtmlInline(html) => push_span(out, style, html),
+            NodeValue::Code(c) => {
+                inner.code = true;
+                push_span(out, &inner, &c.literal);
+            }
+            NodeValue::SoftBreak | NodeValue::LineBreak => {
+                push_span(out, style, " ");
+            }
+            NodeValue::List(_) => {}
+            NodeValue::Paragraph => {
+                if !out.is_empty() {
+                    push_span(out, style, " ");
+                }
+                push_inlines(child, style, keep, out);
+            }
+            value => {
+                match value {
+                    NodeValue::Strong => inner.strong = true,
+                    NodeValue::Emph => inner.emph = true,
+                    NodeValue::Link(_) | NodeValue::Image(_) => inner.link = true,
+                    _ => {}
+                }
+                push_inlines(child, &inner, keep, out);
+            }
+        }
+    }
+}
+
+fn push_span(out: &mut Vec<InlineSpan>, style: &InlineSpan, text: &str) {
+    // A dropped marker line leaves two breaks in a row: keep one space.
+    if text == " " && out.last().is_some_and(|s| s.text.ends_with(' ')) {
+        return;
+    }
+    match out.last_mut() {
+        Some(last)
+            if (last.strong, last.emph, last.code, last.link)
+                == (style.strong, style.emph, style.code, style.link) =>
+        {
+            last.text.push_str(text);
+        }
+        _ => out.push(InlineSpan {
+            text: text.to_string(),
+            ..style.clone()
+        }),
     }
 }
 
@@ -438,16 +560,8 @@ fn in_bullet_list<'a>(node: &'a AstNode<'a>) -> bool {
 
 /// Concatenated text and inline code under `node`.
 fn inline_text<'a>(node: &'a AstNode<'a>) -> String {
-    inline_text_skipping(node, &[])
-}
-
-/// Inline text of a node, leaving out text that starts on `skip` lines.
-fn inline_text_skipping<'a>(node: &'a AstNode<'a>, skip: &[usize]) -> String {
     let mut text = String::new();
     for d in node.descendants() {
-        if skip.contains(&d.data().sourcepos.start.line) {
-            continue;
-        }
         match &d.data().value {
             NodeValue::Text(t) => text.push_str(t),
             NodeValue::Code(c) => text.push_str(&c.literal),
@@ -683,6 +797,117 @@ let s = \"+--\";
                 (&DocKind::Paragraph { marker: None }, 6..=6),
             ]
         );
+    }
+
+    fn span(text: &str) -> InlineSpan {
+        InlineSpan {
+            text: text.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inlines_resolve_styles_and_drop_the_syntax() {
+        let b =
+            blocks("## A `b`\n\n**Key:** see *this* and `code`, [docs](u.md)\n");
+        assert_eq!(
+            b[0].inlines,
+            vec![
+                span("A "),
+                InlineSpan {
+                    code: true,
+                    ..span("b")
+                }
+            ]
+        );
+        assert_eq!(
+            b[1].inlines,
+            vec![
+                InlineSpan {
+                    strong: true,
+                    ..span("Key:")
+                },
+                span(" see "),
+                InlineSpan {
+                    emph: true,
+                    ..span("this")
+                },
+                span(" and "),
+                InlineSpan {
+                    code: true,
+                    ..span("code")
+                },
+                span(", "),
+                InlineSpan {
+                    link: true,
+                    ..span("docs")
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn soft_breaks_become_spaces() {
+        let b = blocks("one\ntwo\n\n- three\n  four\n");
+        assert_eq!(b[0].inlines, vec![span("one two")]);
+        let DocKind::List { items } = &b[1].kind else {
+            panic!("expected list");
+        };
+        assert_eq!(items[0].text, "three four");
+    }
+
+    #[test]
+    fn paragraph_runs_keep_only_their_own_inlines() {
+        let b = blocks("**intro**\n^^^ remark\noutro\n");
+        assert_eq!(b[0].inlines[0].text, "intro");
+        assert_eq!(b[0].inlines.len(), 1);
+        assert!(b[1].inlines.is_empty());
+        assert_eq!(b[2].inlines, vec![span("outro")]);
+    }
+
+    #[test]
+    fn ordered_items_carry_their_numbers() {
+        let b = blocks("3. three\n4. four\n");
+        let DocKind::List { items } = &b[0].kind else {
+            panic!("expected list");
+        };
+        let numbers: Vec<_> = items.iter().map(|i| i.number).collect();
+        assert_eq!(numbers, vec![Some(3), Some(4)]);
+    }
+
+    #[test]
+    fn nested_items_are_rows_after_their_parent() {
+        let content = "- parent\n  ^^^ on parent\n  - child\n    ^^^ on child\n    - leaf\n- next\n";
+        let b = blocks(content);
+        let DocKind::List { items } = &b[0].kind else {
+            panic!("expected list");
+        };
+        let rows: Vec<_> = items
+            .iter()
+            .map(|i| (i.text.as_str(), i.depth, i.line, i.end, i.indent))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("parent", 0, 1, 2, 2),
+                ("child", 1, 3, 4, 4),
+                ("leaf", 2, 5, 5, 6),
+                ("next", 0, 6, 6, 2),
+            ]
+        );
+        assert_eq!(items[0].markers, vec![(2, Marker::Remark)]);
+        assert_eq!(items[1].markers, vec![(4, Marker::Remark)]);
+    }
+
+    #[test]
+    fn loose_items_end_on_their_own_text() {
+        let b = blocks("- one\n\n- two\n  ^^^ why\n\n- three\n");
+        let DocKind::List { items } = &b[0].kind else {
+            panic!("expected list");
+        };
+        let spans: Vec<_> = items.iter().map(|i| (i.line, i.end)).collect();
+        assert_eq!(spans, vec![(1, 1), (3, 4), (6, 6)]);
+        assert_eq!(items[1].text, "two");
     }
 
     #[test]
