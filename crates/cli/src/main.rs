@@ -221,7 +221,8 @@ enum TaskCommands {
         /// New value; "" clears. depends takes comma-separated task ids
         value: String,
     },
-    /// Finish accepted tasks: log them, move them to done/, add CHANGELOG entries
+    /// Finish accepted tasks: log them, move them to done/, add CHANGELOG entries.
+    /// With --approval, a ready or in-progress task first walks to approval, every gate checked
     Done {
         /// Task ids, sequence numbers, or slugs; all are checked before any is closed
         #[arg(required = true)]

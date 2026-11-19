@@ -2,6 +2,8 @@
 //! records the user's approval (optional) and `approval → done` in its log,
 //! moves to `specs/tasks/done/`, and gets a dated `CHANGELOG.md` entry built
 //! from its `## Summary`; `_index.md` is regenerated once at the end.
+//! A ready or in-progress task given `--approval` first walks to approval
+//! through every gate, as `advance --to approval` does, logging each step.
 //!
 //! Every task is checked before anything is written, so one blocked task
 //! stops the whole batch. Writes go changelog first, then the task file: a
@@ -20,6 +22,7 @@ use crate::output::{self, Format, Report};
 
 use super::state::{self, StateReport, usage};
 use super::store::TaskStore;
+use super::transition;
 use super::{LogEvent, Position, Status, Task, TaskId};
 
 pub const CHANGELOG: &str = "CHANGELOG.md";
@@ -103,12 +106,33 @@ fn prepare(
     let loaded = state::load(root, query)?;
     let id = loaded.task.front.id.clone();
     let from = loaded.task.position();
+    let mut task = loaded.task.clone();
+    let mut events = Vec::new();
+    let mut via = Vec::new();
+    // Work done but never advanced: with the user's acceptance in hand, walk
+    // to approval through every gate, as `advance --to approval` would.
     if from.status != Status::Approval {
-        return Err(usage(format!(
-            "`{id}` is `{from}`; only tasks in approval can be done"
-        )));
+        let approval_pos = Position {
+            status: Status::Approval,
+            stage: None,
+        };
+        let Some(steps) = transition::path(from, approval_pos) else {
+            return Err(usage(format!(
+                "`{id}` is `{from}`; only ready or in-progress tasks walk to done (draft and blocked moves are the user's)"
+            )));
+        };
+        if approval.is_none() {
+            return Err(usage(format!(
+                "`{id}` is `{from}`, not in approval; show the user the result and pass their acceptance with --approval to walk it to done"
+            )));
+        }
+        let walked =
+            state::walk(root, &mut task, &loaded.store, &loaded.config, &steps)?;
+        events.extend(walked.events);
+        via = walked.via;
+        via.push(approval_pos.to_string());
     }
-    let outline = md::outline(&loaded.task.body);
+    let outline = md::outline(&task.body);
     if outline.section(MANUAL_CHECKS).is_some() {
         let (ticked, total) = outline.checkbox_counts_in(MANUAL_CHECKS);
         if ticked < total {
@@ -118,7 +142,7 @@ fn prepare(
             )));
         }
     }
-    let summary = summary(&loaded.task).ok_or_else(|| {
+    let summary = summary(&task).ok_or_else(|| {
         usage(format!(
             "`{id}` needs a one-line `## {SUMMARY}` section; it becomes the CHANGELOG entry"
         ))
@@ -128,17 +152,16 @@ fn prepare(
         status: Status::Done,
         stage: None,
     };
-    let mut task = loaded.task.clone();
+    let at = task.position();
     task.front.status = to.status;
     task.front.stage = to.stage;
-    let mut events = Vec::new();
     if let Some(quote) = approval {
         events.push(LogEvent::Approved {
             quote: quote.to_string(),
         });
     }
     events.push(LogEvent::Advance {
-        from,
+        from: at,
         to,
         fix: None,
     });
@@ -168,7 +191,7 @@ fn prepare(
         id,
         from: from.to_string(),
         to: to.to_string(),
-        via: Vec::new(),
+        via,
         log,
         note: Some(task.path.display().to_string()),
         index: String::new(),
@@ -220,7 +243,12 @@ impl Report for DoneReport {
         // index details are in the JSON output.
         for r in &self.closed {
             let moved = r.note.as_deref().unwrap_or_default();
-            out.push(format!("{} — {} → {} ({moved})", r.id, r.from, r.to));
+            let via = if r.via.is_empty() {
+                String::new()
+            } else {
+                format!(" (via {})", r.via.join(", "))
+            };
+            out.push(format!("{} — {} → {}{via} ({moved})", r.id, r.from, r.to));
         }
         let verb = if self.dry_run {
             "Would update"

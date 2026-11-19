@@ -23,10 +23,10 @@ use super::{Fix, LogEntry, LogEvent, Position, Stage, Status, Task, TaskId};
 
 /// What a handler did: the log events to append, an optional note, and the
 /// positions a multi-step `advance` passed through.
-struct Change {
-    events: Vec<LogEvent>,
-    note: Option<String>,
-    via: Vec<String>,
+pub(super) struct Change {
+    pub events: Vec<LogEvent>,
+    pub note: Option<String>,
+    pub via: Vec<String>,
 }
 
 impl Change {
@@ -258,32 +258,44 @@ pub fn advance(
                 list(&transition::targets(from))
             )));
         };
-        let walking = steps.len() > 1;
-        let mut events = Vec::new();
-        let mut notes = Vec::new();
-        let mut at = from;
-        for step in &steps {
-            if walking {
-                gates(task, store, at, *step).map_err(|e| {
-                    usage(format!("stopped at `{at} → {step}`: {e}"))
-                })?;
-            } else {
-                gates(task, store, at, *step)?;
-            }
-            let outcome = advance_step(root, task, config, at, *step);
-            events.extend(outcome.events);
-            notes.extend(outcome.note);
-            at = *step;
+        walk(root, task, store, config, &steps)
+    })
+}
+
+/// Take `steps` in order, checking each gate; on a multi-step walk a failed
+/// gate names the step it stopped at. Updates `task`'s frontmatter and
+/// returns the events to log and the positions passed through.
+pub(super) fn walk(
+    root: &Path,
+    task: &mut Task,
+    store: &TaskStore,
+    config: &Config,
+    steps: &[Position],
+) -> Result<Change, Error> {
+    let walking = steps.len() > 1;
+    let mut events = Vec::new();
+    let mut notes = Vec::new();
+    let mut at = task.position();
+    for step in steps {
+        if walking {
+            gates(task, store, at, *step)
+                .map_err(|e| usage(format!("stopped at `{at} → {step}`: {e}")))?;
+        } else {
+            gates(task, store, at, *step)?;
         }
-        let via = steps[..steps.len() - 1]
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        Ok(Change {
-            events,
-            note: (!notes.is_empty()).then(|| notes.join("\n")),
-            via,
-        })
+        let outcome = advance_step(root, task, config, at, *step);
+        events.extend(outcome.events);
+        notes.extend(outcome.note);
+        at = *step;
+    }
+    let via = steps[..steps.len().saturating_sub(1)]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    Ok(Change {
+        events,
+        note: (!notes.is_empty()).then(|| notes.join("\n")),
+        via,
     })
 }
 

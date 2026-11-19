@@ -1484,6 +1484,84 @@ fn advance_walks_forward_checking_every_gate() {
 }
 
 #[test]
+fn task_done_walks_an_accepted_task_to_done() {
+    let tmp = init_tmp();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    let changelog = dir.join("CHANGELOG.md");
+    let before = fs::read_to_string(&changelog).unwrap();
+
+    // Draft and blocked never walk: those moves are the user's.
+    step(dir, &["task", "new", "d"]);
+    let d = dir.join("specs/tasks/0001-d.md");
+    refused(
+        dir,
+        &d,
+        &["task", "done", "d", "--approval", "ok"],
+        "only ready or in-progress tasks walk to done",
+    );
+    let b = ready_to_go(dir, "b");
+    step(
+        dir,
+        &["task", "block", "b", "--reason", "waiting on a decision"],
+    );
+    refused(
+        dir,
+        &b,
+        &["task", "done", "b", "--approval", "ok"],
+        "only ready or in-progress tasks walk to done",
+    );
+
+    // A failing gate on the way writes nothing, changelog included.
+    let x = ready_to_go(dir, "x");
+    edit(&x, "## Log", "## Summary\n\nShips x.\n\n## Log");
+    edit(&x, "- [x] cargo test", "- [ ] cargo test");
+    refused(
+        dir,
+        &x,
+        &["task", "done", "x", "--approval", "Accepted 0003: ships x."],
+        "stopped at `in-progress/verify → in-progress/review`: `0003-x`: 1 of 1 `## Acceptance` items unticked",
+    );
+    assert_eq!(fs::read_to_string(&changelog).unwrap(), before);
+
+    // All gates pass: one call from ready, every step logged.
+    edit(&x, "- [ ] cargo test", "- [x] cargo test");
+    let (out, _, code) = run(
+        dir,
+        &[
+            "task",
+            "done",
+            "x",
+            "--approval",
+            "Accepted 0003: ships x.",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("via in-progress/implement"), "got {out}");
+    assert!(x.exists());
+    let out = step(
+        dir,
+        &["task", "done", "x", "--approval", "Accepted 0003: ships x."],
+    );
+    assert!(
+        out.starts_with(
+            "0003-x — ready → done (via in-progress/implement, in-progress/verify, in-progress/review, approval)"
+        ),
+        "got {out}"
+    );
+    let archived =
+        fs::read_to_string(dir.join("specs/tasks/done/0003-x.md")).unwrap();
+    assert!(
+        archived.contains(" advance ready → in-progress/implement\n")
+            && archived.contains(" advance in-progress/review → approval\n")
+            && archived.contains(" approved: Accepted 0003: ships x.\n")
+            && archived.ends_with(" advance approval → done\n"),
+        "got {archived}"
+    );
+}
+
+#[test]
 fn task_done_closes_a_batch_all_or_nothing() {
     let tmp = init_tmp();
     let dir = tmp.path();
@@ -1578,7 +1656,7 @@ fn task_done_archives_and_writes_changelog() {
         dir,
         &x,
         &["task", "done", "x"],
-        "only tasks in approval can be done",
+        "`0001-x` is `ready`, not in approval; show the user the result and pass their acceptance with --approval",
     );
     to_approval(dir, "x");
     let (out, _, _) = run(dir, &["check"]);
