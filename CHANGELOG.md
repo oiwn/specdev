@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-19 — markdown for humans
+
+- Readable specs: the skill now tells agents to format actively (bold key words, lead-in labels, inline code, italics, links, page structure, long-bullet spacing), and `specdev tui` now renders inline styles with the Markdown syntax hidden, numbered lists, nested items as their own rows, and blank lines between bullets.
+- Task `0044-markdown-for-humans`; source: specs/ideas.md Rule to format markdown for humans; operator 2026-11-17
+
 ## 2026-11-17 — tui viewer
 
 - Interactive `specdev tui` viewer: a content-sized file browser (tracks, open tasks with status, specs, foldable read-only done archive; `r`/`t`/`s` jumps) with live preview, a soft-wrapping block view with saturated truecolor defaults and thick-border selection, item mode (`>`) for commenting single list items, and a compact wrapping comment modal whose drafts survive Esc; remarks insert through `Task::render`, and files live-reload as agents edit them.

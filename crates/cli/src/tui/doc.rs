@@ -106,9 +106,7 @@ impl Doc {
     /// Content as written back: for task files, joined as-is (writes go
     /// through `insert_remark`, which routes through `Task::render`).
     fn joined(&self) -> String {
-        let mut out = self.lines.join("\n");
-        out.push('\n');
-        out
+        join(&self.lines)
     }
 
     /// The text a block is quoted by in the composer: its first non-blank
@@ -184,23 +182,79 @@ impl Doc {
             }
             None => (format!("^^^ {text}"), *vb.md.lines.end(), true),
         };
-        match self.kind {
-            FileKind::Task => self.insert_in_task(after, &line, pad),
-            _ => Ok(insert_lines(
-                self.lines.iter().map(String::as_str),
-                after,
-                &line,
-                pad,
-            )),
+        self.edit_at(after, |lines, at| {
+            insert_lines(lines.iter().map(String::as_str), at, &line, pad)
+        })
+    }
+
+    /// The `^^^` line an edit at the cursor targets: the remark block
+    /// itself, or the last remark under a list item. `None` when there is
+    /// no editable remark there (`&&&` answers and read-only regions).
+    pub fn remark_line(&self, block: usize, item: Option<usize>) -> Option<usize> {
+        let vb = self.blocks.get(block)?;
+        match item {
+            Some(i) if vb.commentable => self
+                .item(block, i)?
+                .markers
+                .iter()
+                .rev()
+                .find(|(_, m)| *m == Marker::Remark)
+                .map(|(line, _)| *line),
+            Some(_) => None,
+            None => match vb.md.kind {
+                DocKind::Paragraph {
+                    marker: Some(Marker::Remark),
+                } if vb.reason == READ_ONLY_MARKER => Some(*vb.md.lines.start()),
+                _ => None,
+            },
         }
     }
 
-    fn insert_in_task(
+    /// Replace the text of the `^^^` remark on 1-based `line`, keeping its
+    /// indent and marker, and return the new file content. Refuses when the
+    /// line no longer reads `original` or isn't an editable remark.
+    pub fn replace_remark(
         &self,
-        after_line: usize,
-        line: &str,
-        pad: bool,
+        line: usize,
+        original: &str,
+        text: &str,
     ) -> Result<String, String> {
+        let editable = (0..self.blocks.len()).any(|b| {
+            self.remark_line(b, None) == Some(line)
+                || match &self.blocks[b].md.kind {
+                    DocKind::List { items } => (0..items.len())
+                        .any(|i| self.remark_line(b, Some(i)) == Some(line)),
+                    _ => false,
+                }
+        });
+        let current = line.checked_sub(1).and_then(|i| self.lines.get(i));
+        if !editable || current.is_none_or(|c| c != original) {
+            return Err("remark changed on disk".to_string());
+        }
+        let text = text.trim().replace(['\n', '\r'], " ");
+        if text.is_empty() {
+            return Err("empty comment".to_string());
+        }
+        let indent = &original[..original.len() - original.trim_start().len()];
+        let new = format!("{indent}^^^ {text}");
+        self.edit_at(line, |lines, at| {
+            let mut lines = lines.to_vec();
+            lines[at - 1] = new;
+            join(&lines)
+        })
+    }
+
+    /// Apply `edit` (lines, 1-based line) at file line `line`. Task files
+    /// are edited in their body and rewritten through `Task::render`, so
+    /// frontmatter and `## Log` stay specdev-owned.
+    fn edit_at(
+        &self,
+        line: usize,
+        edit: impl FnOnce(&[String], usize) -> String,
+    ) -> Result<String, String> {
+        if self.kind != FileKind::Task {
+            return Ok(edit(&self.lines, line));
+        }
         let content = self.joined();
         let mut task = Task::parse(&self.path, &content).map_err(|d| d.message)?;
         // File line → body line: the body starts right after the closing
@@ -208,13 +262,11 @@ impl Doc {
         let fm_lines =
             frontmatter_lines(&content).ok_or("unterminated frontmatter")?;
         let body: Vec<String> = task.body.lines().map(str::to_string).collect();
-        let body_line = after_line
+        let body_line = line
             .checked_sub(fm_lines)
             .filter(|l| *l >= 1 && *l <= body.len())
             .ok_or("target outside the task body")?;
-        let body =
-            insert_lines(body.iter().map(String::as_str), body_line, line, pad);
-        task.body = body;
+        task.body = edit(&body, body_line);
         Ok(task.render())
     }
 
@@ -277,6 +329,18 @@ fn section_heading_line(outline: &md::Outline, name: &str) -> Option<usize> {
         .rev()
         .find(|h| h.level == 2 && h.text == name)
         .map(|h| h.line)
+}
+
+/// A remark line's text, without its indent and `^^^` marker.
+pub fn remark_text(line: &str) -> &str {
+    let line = line.trim_start();
+    line.strip_prefix("^^^").unwrap_or(line).trim()
+}
+
+fn join(lines: &[String]) -> String {
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 fn frontmatter_lines(content: &str) -> Option<usize> {
@@ -516,6 +580,52 @@ Some paragraph.
         assert_eq!(again.item(0, 0).unwrap().markers.len(), 1);
         assert_eq!(again.item(0, 1).unwrap().markers.len(), 1);
         assert_eq!(again.target_quote(0, Some(0)), "parent");
+    }
+
+    #[test]
+    fn remarks_are_edited_in_place() {
+        let content = "para\n\n^^^ old block\n\n&&& answer\n\n- one\n  ^^^ first\n  ^^^ last\n";
+        let doc = Doc::from_content(Path::new("specs/ctx.md"), content).unwrap();
+        // Block remark: the block itself; answers are not editable.
+        assert_eq!(doc.remark_line(1, None), Some(3));
+        assert_eq!(doc.remark_line(2, None), None);
+        // Item remark: the item's last `^^^`.
+        assert_eq!(doc.remark_line(3, Some(0)), Some(9));
+        assert_eq!(remark_text(&doc.lines[8]), "last");
+
+        let out = doc.replace_remark(3, "^^^ old block", " new ").unwrap();
+        assert_eq!(out, content.replace("^^^ old block", "^^^ new"));
+        let out = doc.replace_remark(9, "  ^^^ last", "edited").unwrap();
+        assert_eq!(out, content.replace("  ^^^ last", "  ^^^ edited"));
+
+        // Stale original, an answer line, or a non-remark line: refused.
+        assert!(doc.replace_remark(3, "^^^ older", "x").is_err());
+        assert!(doc.replace_remark(5, "&&& answer", "x").is_err());
+        assert!(doc.replace_remark(1, "para", "x").is_err());
+        assert!(doc.replace_remark(3, "^^^ old block", "  ").is_err());
+    }
+
+    #[test]
+    fn task_remark_edit_keeps_frontmatter_and_log() {
+        let content =
+            TASK.replace("Some paragraph.\n", "Some paragraph.\n\n^^^ why\n");
+        let doc = task_file(&content);
+        let block = doc
+            .blocks
+            .iter()
+            .position(|b| {
+                b.md.kind
+                    == (DocKind::Paragraph {
+                        marker: Some(Marker::Remark),
+                    })
+            })
+            .unwrap();
+        let line = doc.remark_line(block, None).unwrap();
+        let out = doc.replace_remark(line, "^^^ why", "why not").unwrap();
+        assert_eq!(out, content.replace("^^^ why\n", "^^^ why not\n"));
+        let before = Task::parse(Path::new("x.md"), &content).unwrap();
+        let after = Task::parse(Path::new("x.md"), &out).unwrap();
+        assert_eq!((after.front, after.log), (before.front, before.log));
     }
 
     #[test]

@@ -16,6 +16,7 @@ depends: [0043-tui-viewer]
 - [ ] Decide with the operator whether the TUI gets task actions (advance, approve) or stays a viewer that writes only remarks
 
 ^^^ pageUp / pageDown also, context dependent. Not sure about dashboard view. Certainly need to make better edit box (too small atm, need padding on right). Maybe we can integrate Jev somewhere near.
+&&& Done outside this task: PageUp/PageDown page the files pane or the view, and the edit box is bigger with padding (plus `e` edits a `^^^` remark, and ←/→ now move between panes, with `[`/`]` for groups). Still open for discussion: the dashboard view and where Jev could fit.
 
 ## Acceptance
 

@@ -34,4 +34,4 @@ New ideas for the track go here; "refresh the track" moves them into the track f
 
 ## Next
 
-Operator: live-check and accept 0044-markdown-for-humans (in approval). Then review and commit (0043 closed; `cargo install --path crates/cli` to get `specdev tui` into the installed binary), then publish 0.5 (specdev-service track unit "publish 0.5 — operator"). Agent: work the insights track's first unit, "skill close-out recipes".
+Operator: review and commit (0043 and 0044 closed), then publish 0.5 (specdev-service track unit "publish 0.5 — operator"). Agent: work the insights track's first unit, "skill close-out recipes".

@@ -8,7 +8,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Widget,
+    Block, BorderType, Clear, List, ListItem, ListState, Padding, Paragraph, Widget,
 };
 
 use crate::md::{DocKind, InlineSpan, Marker};
@@ -116,13 +116,14 @@ fn draw_browser(f: &mut Frame, area: Rect, app: &App) {
     }
     let mut state = ListState::default();
     state.select(selected_row);
-    let list = List::new(items)
-        .block(pane_block(" files ", focused, theme))
-        .highlight_style(if focused {
-            theme.selection_bar
-        } else {
-            theme.selection
-        });
+    let block = pane_block(" files ", focused, theme);
+    let (_, view_rows) = app.page.get();
+    app.page.set((block.inner(area).height, view_rows));
+    let list = List::new(items).block(block).highlight_style(if focused {
+        theme.selection_bar
+    } else {
+        theme.selection
+    });
     f.render_stateful_widget(list, area, &mut state);
 }
 
@@ -195,7 +196,9 @@ fn draw_doc(f: &mut Frame, area: Rect, app: &App) {
     let mut canvas = Buffer::empty(Rect::new(0, 0, inner.width, total.max(1)));
     let mut top = 0u16;
     let mut focus = (0u16, 0u16);
+    let mut tops = Vec::with_capacity(views.len());
     for (i, view) in views.iter().enumerate() {
+        tops.push(top);
         let area = Rect::new(0, top, inner.width, view.height());
         let picked = draw_view(&mut canvas, area, &app.theme, view);
         if i == app.doc_sel {
@@ -206,6 +209,9 @@ fn draw_doc(f: &mut Frame, area: Rect, app: &App) {
     }
     // Scroll only when the selection would leave the window.
     let height = inner.height;
+    let (files_rows, _) = app.page.get();
+    app.page.set((files_rows, height));
+    *app.block_tops.borrow_mut() = tops;
     let mut scroll = app.scroll.get().min(total.saturating_sub(height));
     if focus.1 >= scroll + height {
         scroll = focus.1 + 1 - height;
@@ -514,9 +520,9 @@ fn draw_composer(f: &mut Frame, area: Rect, composer: &super::Composer, app: &Ap
     let theme = &app.theme;
     // Centered, compact, tall enough to read what you write: the quote on
     // top (up to 3 rows), then a wrapping input area.
-    const QUOTE_ROWS: usize = 3;
-    const INPUT_ROWS: usize = 5;
-    let width = area.width.saturating_sub(4).min(64);
+    const QUOTE_ROWS: usize = 4;
+    const INPUT_ROWS: usize = 8;
+    let width = area.width.saturating_sub(4).min(80);
     let height = (QUOTE_ROWS + INPUT_ROWS + 3) as u16; // + rule + borders
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
@@ -524,20 +530,20 @@ fn draw_composer(f: &mut Frame, area: Rect, composer: &super::Composer, app: &Ap
         width,
         height: height.min(area.height),
     };
-    let target = if composer.item.is_some() {
-        " comment on item "
-    } else {
-        " comment "
+    let (target, hint) = match (&composer.edit, composer.item) {
+        (Some(_), _) => (" edit remark ", " Enter saves · Esc keeps draft "),
+        (None, Some(_)) => {
+            (" comment on item ", " Enter adds ^^^ · Esc keeps draft ")
+        }
+        (None, None) => (" comment ", " Enter adds ^^^ · Esc keeps draft "),
     };
     let block = Block::bordered()
         .border_type(BorderType::Thick)
         .border_style(theme.dialog)
+        .padding(Padding::horizontal(1))
         .title(target)
         .title_style(theme.dialog.bold())
-        .title_bottom(Line::styled(
-            " Enter adds ^^^ · Esc keeps draft ",
-            theme.muted,
-        ));
+        .title_bottom(Line::styled(hint, theme.muted));
     let inner = block.inner(popup);
     f.render_widget(Clear, popup);
     f.render_widget(block, popup);
@@ -624,20 +630,20 @@ fn wrap_chars(text: &str, width: usize) -> Vec<String> {
 
 fn draw_notice(f: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
-    let hint = if app.composer.is_some() {
-        "Enter add · Esc keeps the draft"
-    } else {
-        match app.focus {
+    let hint = match &app.composer {
+        Some(c) if c.edit.is_some() => "Enter save · Esc keeps the draft",
+        Some(_) => "Enter add · Esc keeps the draft",
+        None => match app.focus {
             Focus::Browser => {
-                "↑↓ file · r/t/s tracks/tasks/specs · d done · Tab view · q quit · ? help"
+                "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/t/s · d done · q quit · ? help"
             }
             Focus::Doc if app.item_sel.is_some() => {
-                "↑↓ item · c comment item · < or Esc leave list · q quit"
+                "↑↓ item · c comment item · e edit remark · ← or Esc leave list · q quit"
             }
             Focus::Doc => {
-                "↑↓ block · > list items · c comment · Tab files · Esc back · q quit"
+                "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit remark · q quit"
             }
-        }
+        },
     };
     let line = if app.notice.is_empty() {
         Line::styled(hint, theme.muted)
@@ -651,18 +657,20 @@ fn draw_notice(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
-    let popup = centered(area, 60, 20);
+    let popup = centered(area, 60, 24);
     let text = vec![
         Line::raw(""),
         Line::styled("specdev tui", Style::new().bold()),
         Line::raw(""),
         Line::raw("  Tab        switch files / view pane"),
         Line::raw("  ↑↓ or j/k  move (files: entry, view: block or item)"),
-        Line::raw("  ←→ or h/l  files: jump group (tracks · tasks · specs · done)"),
-        Line::raw("  > or →     view: step into a list, pick single items"),
-        Line::raw("  < or ←     view: back to whole blocks"),
+        Line::raw("  PgUp/PgDn  page the files or the view"),
+        Line::raw("  → or l     files → view → list items (> also steps in)"),
+        Line::raw("  ← or h     list items → view → files (< also steps out)"),
+        Line::raw("  [ / ]      previous / next group of files"),
         Line::raw("  Enter/g    focus view (files) · comment (view)"),
         Line::raw("  c          comment the selected block or item"),
+        Line::raw("  e          edit a ^^^ remark (the block, or the item's last)"),
         Line::raw("  r / t / s  jump to tracks / tasks / specs"),
         Line::raw("  d          fold / unfold the done archive"),
         Line::raw("  Esc        keep draft · leave list · back to files · quit"),
@@ -726,6 +734,8 @@ mod tests {
             doc_sel: 0,
             item_sel: None,
             scroll: Default::default(),
+            page: Default::default(),
+            block_tops: Default::default(),
             show_done: false,
             focus: Focus::Doc,
             composer: None,
@@ -813,6 +823,7 @@ mod tests {
             span: 3..=3,
             quote: "a paragraph".to_string(),
             input,
+            edit: None,
         });
         let mut term = ratatui::Terminal::new(TestBackend::new(60, 20)).unwrap();
         term.draw(|f| draw(f, &app)).unwrap();
@@ -827,6 +838,48 @@ mod tests {
         assert!(plain.contains("a paragraph"), "quote missing");
         assert!(plain.contains("check this"), "input missing");
         assert!(plain.contains("Esc keeps draft"));
+    }
+
+    #[test]
+    fn composer_is_wide_and_padded_inside_its_border() {
+        let doc = Doc::from_content(
+            std::path::Path::new("specs/ctx.md"),
+            "# Current Task Context: x\n\na paragraph\n",
+        )
+        .unwrap();
+        let mut app = app_with(doc);
+        app.composer = Some(Composer {
+            block: 1,
+            item: None,
+            span: 3..=3,
+            quote: "a paragraph".to_string(),
+            input: Input::with_text(&"x".repeat(300)),
+            edit: Some((3, "^^^ old".to_string())),
+        });
+        let mut term = ratatui::Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buffer = term.backend().buffer();
+        let rows: Vec<Vec<&str>> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        let row = rows
+            .iter()
+            .find(|r| r.concat().contains("› x"))
+            .expect("an input row");
+        // The view pane's frame is thick too: take the borders nearest the
+        // input gutter.
+        let gutter = row.iter().position(|s| *s == "›").unwrap();
+        let left = row[..gutter].iter().rposition(|s| *s == "┃").unwrap();
+        let right = gutter + row[gutter..].iter().position(|s| *s == "┃").unwrap();
+        assert_eq!(right - left + 1, 80, "modal width");
+        // One blank column on each side, and the text fills up to it.
+        assert_eq!((row[left + 1], row[right - 1]), (" ", " "));
+        assert_eq!(row[right - 2], "x");
+        assert!(rows.iter().any(|r| r.concat().contains("edit remark")));
     }
 
     #[test]

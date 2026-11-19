@@ -155,7 +155,7 @@ impl Default for Palette {
             checkbox_open: "#ffaf00".to_string(),
             remark: "#ff875f".to_string(),
             answer: "#5fd7ff".to_string(),
-            selection: "#ff5fd7".to_string(),
+            selection: "#ffd75f".to_string(),
             dialog: "#5fafff".to_string(),
             border: "#6c6c6c".to_string(),
         }

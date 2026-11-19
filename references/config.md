@@ -113,7 +113,7 @@ calls = true   # record every specdev call made in this project
 [tui.palette]
 remark = "#ff875f"     # ^^^ blocks (rounded border and text)
 answer = "#5fd7ff"     # &&& blocks (rounded border and text)
-selection = "#ff5fd7"  # cursor: solid bar in the files pane, thick border around the selected block
+selection = "#ffd75f"  # cursor: solid bar in the files pane, thick border around the selected block
 ```
 
 - Colors the `specdev tui` viewer. Each key is a color name (`yellow`, `light red`, `dark gray`, …) or `#rrggbb`; unknown keys and unknown colors fail at startup with the key named.

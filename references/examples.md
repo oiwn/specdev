@@ -78,16 +78,16 @@ The first remark is an instruction: the agent applied it and removed the line, w
 - **LLM e2e tests.** A harness in `e2e/` drives a real agent through scripted user turns in a throwaway git repo, then asserts on specdev's deterministic state: status, log lines, `check`, no commits. Scenarios: small task, revision, partial praise. CI: `workflow_dispatch` + weekly, not a required check (cost, secrets, nondeterminism). Start with a local spike, run 3 times, to measure reliability.
 ```
 
-**After** (a bold lead-in per idea; the short nested bullets stay tight):
+**After** (lead-in labels, bold on the words that carry the point, code for literals, nested detail):
 
 ```md
-- **LLM e2e tests.** A harness in `e2e/` drives a real agent through scripted user turns in a throwaway git repo, then asserts on specdev's deterministic state: status, log lines, `check`, no commits.
+- **LLM e2e tests.** A harness in `e2e/` drives **a real agent** through scripted user turns in a throwaway git repo, then asserts on specdev's **deterministic state**: status, log lines, `check`, no commits.
   - **Scenarios:** small task, revision, partial praise.
-  - **CI:** `workflow_dispatch` + weekly, not a required check (cost, secrets, nondeterminism).
-  - **Next:** a local spike, run 3 times, to measure reliability.
+  - **CI:** `workflow_dispatch` + weekly, **not a required check** (cost, secrets, nondeterminism).
+  - **Next:** a local spike, *run 3 times*, to measure reliability.
 ```
 
-Nothing was cut. The reader can now find the CI decision without reading the whole note.
+Nothing was cut, but it reads better: the highlighted words alone tell the story, and the CI decision can be found without reading the whole note.
 
 ## Example 3: Compression
 
@@ -281,3 +281,84 @@ Task 0010 is in verify. The focused tests passed, but the repo's hook command `c
 
 - Don't reopen 0012. `task new sitemap-link-fix`, `task set 15 depends 0012-seo-audit-fixes`, `task set 15 source "user report: broken sitemap link"`.
 - The history of 0012 stays intact; the fix is its own task.
+
+## Example 11: Checking a spec change
+
+Task 0016 rewrites the login design in `specs/auth.md`.
+
+**Before** (text searches that pass even if the design is wrong):
+
+```md
+## Acceptance
+
+- [ ] `grep -n 'httpOnly' specs/auth.md`
+- [ ] `grep -n 'revoke' specs/auth.md`
+- [ ] `! grep -n 'JWT' specs/auth.md`
+- [ ] `specdev check`
+```
+
+**After** (the tool checks the file, a person checks the meaning):
+
+```md
+## Acceptance
+
+- [ ] `specdev check`
+
+## Manual checks
+
+- [ ] `specs/auth.md`, sessions: logins use `httpOnly` session cookies, and JWT is gone
+- [ ] `specs/auth.md`, logout: logout revokes the session on the server
+```
+
+Each Manual check names where to look and what must be true, so the user can confirm it in one read.
+
+## Example 12: Snippets, not implementation
+
+Task 0017 adds a rate limiter.
+
+**Bad** (the implementation and its tests are pasted into the spec):
+
+````md
+## Plan
+
+- [ ] Add the limiter:
+
+```rust
+pub fn allow(&mut self, now: Instant) -> bool {
+    let elapsed = now.duration_since(self.last).as_secs_f64();
+    self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+    self.last = now;
+    if self.tokens < 1.0 {
+        return false;
+    }
+    self.tokens -= 1.0;
+    true
+}
+
+#[test]
+fn rejects_when_empty() {
+    let now = Instant::now();
+    let mut limiter = Limiter::new(1.0, 1.0, now);
+    assert!(limiter.allow(now));
+    assert!(!limiter.allow(now));
+}
+```
+````
+
+**Good** (the decisions, a type, and a signature):
+
+````md
+## Plan
+
+- [ ] Add a token-bucket `Limiter`, one per client:
+
+```rust
+pub struct Limiter { rate: f64, burst: f64, tokens: f64, last: Instant }
+pub fn allow(&mut self, now: Instant) -> bool;
+```
+
+- [ ] Test: a full bucket allows `burst` calls, then rejects
+- [ ] Test: tokens refill at `rate` and never exceed `burst`
+````
+
+The reviewer sees the design at a glance, and the code exists in one place: the repo.

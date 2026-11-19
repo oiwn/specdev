@@ -1,6 +1,6 @@
 ---
 id: 0044-markdown-for-humans
-status: approval
+status: done
 scope: [skills/SKILL.md, crates/cli/src/tui/render.rs, references/examples.md, crates/cli/src/md.rs, crates/cli/src/tui/doc.rs, crates/cli/src/tui/mod.rs]
 created: 2026-11-17
 source: specs/ideas.md Rule to format markdown for humans; operator 2026-11-17
@@ -28,11 +28,11 @@ source: specs/ideas.md Rule to format markdown for humans; operator 2026-11-17
 
 ## Summary
 
-Readable specs: the skill gains rules for bold lead-ins, long-bullet spacing, and long paragraphs, and `specdev tui` now renders inline styles with the Markdown syntax hidden, numbered lists, nested items as their own rows, and blank lines between bullets.
+Readable specs: the skill now tells agents to format actively (bold key words, lead-in labels, inline code, italics, links, page structure, long-bullet spacing), and `specdev tui` now renders inline styles with the Markdown syntax hidden, numbered lists, nested items as their own rows, and blank lines between bullets.
 
 ## Manual checks
 
-- [ ] Rendering looks right on real specs in a live terminal, and a comment on a nested item lands under it
+- [x] Rendering looks right on real specs in a live terminal, and a comment on a nested item lands under it — user confirmed
 
 ## Context
 
@@ -44,7 +44,9 @@ House rules already in force: no tables or ASCII diagrams in specs, soft wraps, 
 
 ## Findings
 
-- **Highlights: bold lead-ins, no callouts.** The specs already have 121 bullets with a bold lead-in and no block quotes at all. A `> [!NOTE]` callout takes three lines where a lead-in takes none, reads noisier raw in helix, and is a dead end for review: the TUI refuses comments on block quotes and `scan` doesn't see a remark behind `>`. Compared on the `specs/ideas.md` "LLM e2e tests" entry, condensed into `references/examples.md` Example 2c.
+- **Skill stance (operator revision 2026-11-19): format actively.** The first version only allowed one bold label per bullet under a "write for plain text" opener. "Formatting specs" now asks agents to highlight what matters: bold key words, lead-in labels, inline code, italics, links, and a clear page shape.
+
+- **Highlights: bold, no callouts.** The specs already have 121 bullets with a bold lead-in and no block quotes at all. A `> [!NOTE]` callout takes three lines where a lead-in takes none, reads noisier raw in helix, and is a dead end for review: the TUI refuses comments on block quotes and `scan` doesn't see a remark behind `>`. Compared on the `specs/ideas.md` "LLM e2e tests" entry, condensed into `references/examples.md` Example 2c.
 
 - **Spacing threshold: 160 characters.** Measured over the 79 lists in `specs/`: 46 lists get spaced and files grow by 269 lines in total. No file passes its line limit; the largest growth is `overview.md`, 100 → 160 against 200. Thresholds of 240 and 320 add 176 and 123 lines but leave two-to-three-row bullets packed together.
 
@@ -77,3 +79,10 @@ Same session as the implementation, so not an independent review. The diff match
 - 2026-11-19 advance in-progress/implement → in-progress/verify
 - 2026-11-19 advance in-progress/verify → in-progress/review
 - 2026-11-19 advance in-progress/review → approval
+- 2026-11-19 advance approval → in-progress/fix (revision)
+- 2026-11-19 baseline: .agents/skills/code-health/specdev.meta@18dad45850b3, .agents/skills/decide/specdev.meta@18dad45850b3
+- 2026-11-19 advance in-progress/fix → in-progress/verify
+- 2026-11-19 advance in-progress/verify → in-progress/review
+- 2026-11-19 advance in-progress/review → approval
+- 2026-11-19 approved: Accepted 0044-markdown-for-humans: skill tells agents to format actively with bold key words, lead-in labels, inline code, italics, links, page structure, and long-bullet spacing; TUI renders inline styles with syntax hidden, numbered lists, nested items as rows, and source bullet spacing; excluded: fmt enforcement of spacing.
+- 2026-11-19 advance approval → done

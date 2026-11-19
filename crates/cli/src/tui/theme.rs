@@ -49,7 +49,11 @@ impl Theme {
             remark: Style::new().fg(color("remark", &palette.remark)?),
             answer: Style::new().fg(color("answer", &palette.answer)?),
             selection: Style::new().fg(selection).bold(),
-            selection_bar: Style::new().bg(selection).fg(Color::Black).bold(),
+            // Truecolor black: terminal themes can remap ANSI black to gray.
+            selection_bar: Style::new()
+                .bg(selection)
+                .fg(Color::Rgb(0, 0, 0))
+                .bold(),
             dialog: Style::new().fg(color("dialog", &palette.dialog)?),
             border: Style::new().fg(color("border", &palette.border)?),
         })
@@ -123,6 +127,13 @@ mod tests {
         assert_eq!(parse_color("broun"), None);
         assert_eq!(parse_color("#00"), None);
         assert_eq!(parse_color("#00AAZZ"), None);
+    }
+
+    #[test]
+    fn default_selection_bar_is_true_black_on_amber() {
+        let bar = theme(&[]).unwrap().selection_bar;
+        assert_eq!(bar.fg, Some(Color::Rgb(0, 0, 0)));
+        assert_eq!(bar.bg, Some(Color::Rgb(0xff, 0xd7, 0x5f)));
     }
 
     #[test]

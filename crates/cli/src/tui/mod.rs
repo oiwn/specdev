@@ -48,6 +48,8 @@ pub struct Composer {
     pub span: std::ops::RangeInclusive<usize>,
     pub quote: String,
     pub input: Input,
+    /// Editing an existing `^^^`: its source line and original text.
+    pub edit: Option<(usize, String)>,
 }
 
 pub struct App {
@@ -63,6 +65,11 @@ pub struct App {
     /// First visible row of the view. The render keeps the selection in
     /// view and only scrolls when it would leave, so it stays put otherwise.
     pub scroll: std::cell::Cell<u16>,
+    /// Visible rows of the files pane and of the view, from the last draw;
+    /// PageUp/PageDown move by these.
+    pub page: std::cell::Cell<(u16, u16)>,
+    /// Top row of each view block on the layout canvas, from the last draw.
+    pub block_tops: std::cell::RefCell<Vec<u16>>,
     /// The `done/` archive is folded unless toggled open with `d`.
     pub show_done: bool,
     pub focus: Focus,
@@ -91,6 +98,8 @@ pub fn run(root: &Path) -> Result<(), Error> {
         doc_sel: 0,
         item_sel: None,
         scroll: Default::default(),
+        page: Default::default(),
+        block_tops: Default::default(),
         show_done: false,
         focus: Focus::Browser,
         composer: None,
@@ -183,15 +192,30 @@ impl App {
             event::KeyCode::Down | event::KeyCode::Char('j') => {
                 self.move_selection(1)
             }
-            // In the view, →/← double as >/< (into and out of a list).
+            event::KeyCode::PageUp => self.page(-1),
+            event::KeyCode::PageDown => self.page(1),
+            // →/← walk right and left: files → view → list items, and back.
             event::KeyCode::Left | event::KeyCode::Char('h') => match self.focus {
-                Focus::Browser => self.jump_group(-1),
-                Focus::Doc => self.item_sel = None,
+                Focus::Browser => {}
+                Focus::Doc if self.item_sel.is_some() => self.item_sel = None,
+                Focus::Doc => self.focus = Focus::Browser,
             },
             event::KeyCode::Right | event::KeyCode::Char('l') => match self.focus {
-                Focus::Browser => self.jump_group(1),
+                Focus::Browser => {
+                    if self.doc.is_some() {
+                        self.focus = Focus::Doc;
+                    }
+                }
                 Focus::Doc => self.enter_items(),
             },
+            event::KeyCode::Char('[') => {
+                self.focus = Focus::Browser;
+                self.jump_group(-1);
+            }
+            event::KeyCode::Char(']') => {
+                self.focus = Focus::Browser;
+                self.jump_group(1);
+            }
             event::KeyCode::Enter | event::KeyCode::Char('g') => match self.focus {
                 Focus::Browser => {
                     if self.doc.is_some() {
@@ -203,6 +227,10 @@ impl App {
             event::KeyCode::Char('c') => {
                 self.focus = Focus::Doc;
                 self.start_compose();
+            }
+            event::KeyCode::Char('e') => {
+                self.focus = Focus::Doc;
+                self.start_edit();
             }
             _ => {}
         }
@@ -252,6 +280,62 @@ impl App {
                     self.doc_sel =
                         (self.doc_sel as i32 + delta).clamp(0, len - 1) as usize;
                 }
+            }
+        }
+    }
+
+    /// PageUp/PageDown: one page of the focused pane, using the sizes of the
+    /// last draw. Before any draw it is a single step.
+    fn page(&mut self, delta: i32) {
+        let (files_rows, view_rows) = self.page.get();
+        match self.focus {
+            Focus::Browser => {
+                let len = self.items.len() as i32;
+                if len == 0 || files_rows == 0 {
+                    return self.move_selection(delta);
+                }
+                let target = (self.browser_sel as i32 + delta * files_rows as i32)
+                    .clamp(0, len - 1) as usize;
+                // Land on a file: onward past headers, else back toward the cursor.
+                let file = |i: &usize| self.items[*i].entry.is_some();
+                let found = if delta > 0 {
+                    (target..self.items.len())
+                        .find(file)
+                        .or_else(|| (self.browser_sel..target).rev().find(file))
+                } else {
+                    (0..=target)
+                        .rev()
+                        .find(file)
+                        .or_else(|| (target..self.browser_sel).find(file))
+                };
+                if let Some(i) = found
+                    && i != self.browser_sel
+                {
+                    self.browser_sel = i;
+                    self.preview();
+                }
+            }
+            Focus::Doc => {
+                let tops = self.block_tops.borrow().clone();
+                let Some(&top) = tops.get(self.doc_sel) else {
+                    return self.move_selection(delta);
+                };
+                let blocks = self.doc.as_ref().map_or(0, |d| d.blocks.len());
+                if view_rows == 0 || tops.len() < 2 || tops.len() != blocks {
+                    return self.move_selection(delta);
+                }
+                self.item_sel = None;
+                let last = tops.len() - 1;
+                // The block a page away, but always at least one block.
+                self.doc_sel = if delta > 0 {
+                    let far = top.saturating_add(view_rows);
+                    let i = tops.iter().rposition(|&t| t <= far).unwrap_or(0);
+                    i.max(self.doc_sel + 1).min(last)
+                } else {
+                    let near = top.saturating_sub(view_rows);
+                    let i = tops.iter().position(|&t| t >= near).unwrap_or(0);
+                    i.min(self.doc_sel.saturating_sub(1))
+                };
             }
         }
     }
@@ -378,6 +462,12 @@ impl App {
         let Some(block) = doc.blocks.get(self.doc_sel) else {
             return;
         };
+        // Commenting a `^^^` block means rewording it.
+        if self.item_sel.is_none() && doc.remark_line(self.doc_sel, None).is_some()
+        {
+            self.start_edit();
+            return;
+        }
         if !block.commentable {
             self.notice = block.reason.to_string();
             return;
@@ -395,6 +485,47 @@ impl App {
             span,
             quote: doc.target_quote(self.doc_sel, self.item_sel),
             input,
+            edit: None,
+        });
+    }
+
+    /// `e`: reopen the `^^^` under the cursor (a remark block, or the
+    /// picked item's last remark) with its text in the editor.
+    fn start_edit(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let Some(line) = doc.remark_line(self.doc_sel, self.item_sel) else {
+            self.notice = "no ^^^ remark here to edit".to_string();
+            return;
+        };
+        self.notice = String::new();
+        let original = doc.lines[line - 1].clone();
+        let span = line..=line;
+        let input = match self.draft.take() {
+            Some((draft_span, input)) if draft_span == span => input,
+            _ => Input::with_text(doc::remark_text(&original)),
+        };
+        // Quote what the remark is about: the item, or the nearest block
+        // above that isn't a marker.
+        let quote = match self.item_sel {
+            Some(_) => doc.target_quote(self.doc_sel, self.item_sel),
+            None => (0..self.doc_sel)
+                .rev()
+                .find(|&b| {
+                    !matches!(
+                        doc.blocks[b].md.kind,
+                        md::DocKind::Paragraph { marker: Some(_) }
+                    )
+                })
+                .map(|b| doc.quote(b))
+                .unwrap_or_default(),
+        };
+        self.composer = Some(Composer {
+            block: self.doc_sel,
+            item: self.item_sel,
+            span,
+            quote,
+            input,
+            edit: Some((line, original)),
         });
     }
 
@@ -425,11 +556,18 @@ impl App {
 
     /// Insert, take the project lock only for the write, reload in place.
     fn submit(&mut self, text: String) {
-        let target = self.composer.as_ref().map(|c| (c.block, c.item));
-        let (Some(doc), Some((block, item))) = (&self.doc, target) else {
+        let target = self
+            .composer
+            .as_ref()
+            .map(|c| (c.block, c.item, c.edit.clone()));
+        let (Some(doc), Some((block, item, edit))) = (&self.doc, target) else {
             return;
         };
-        let content = match doc.insert_remark(block, item, &text) {
+        let result = match &edit {
+            Some((line, original)) => doc.replace_remark(*line, original, &text),
+            None => doc.insert_remark(block, item, &text),
+        };
+        let content = match result {
             Ok(content) => content,
             Err(e) => {
                 self.notice = e;
@@ -445,7 +583,8 @@ impl App {
             Ok(()) => {
                 self.composer = None;
                 self.draft = None;
-                self.notice = format!("remark added: {}", short(&text));
+                let done = if edit.is_some() { "updated" } else { "added" };
+                self.notice = format!("remark {done}: {}", short(&text));
                 self.reload_doc(true);
             }
             Err(e) => self.notice = format!("write failed: {e}"),
@@ -478,24 +617,30 @@ impl App {
         match Doc::open(&path) {
             Ok(new) => {
                 if let (Some(composer), Some(span)) = (&mut self.composer, target) {
-                    let found = match composer.item {
-                        // An item target: any list item with the same span.
-                        Some(_) => (0..new.blocks.len()).find_map(|b| {
-                            let md::DocKind::List { items } =
-                                &new.blocks[b].md.kind
-                            else {
-                                return None;
-                            };
-                            items
+                    // An edit holds while its line still reads the same.
+                    let found = if let Some((line, original)) = &composer.edit {
+                        (new.lines.get(line - 1) == Some(original))
+                            .then_some((composer.block, composer.item))
+                    } else {
+                        match composer.item {
+                            // An item target: any list item with the same span.
+                            Some(_) => (0..new.blocks.len()).find_map(|b| {
+                                let md::DocKind::List { items } =
+                                    &new.blocks[b].md.kind
+                                else {
+                                    return None;
+                                };
+                                items
+                                    .iter()
+                                    .position(|it| (it.line..=it.end) == span)
+                                    .map(|i| (b, Some(i)))
+                            }),
+                            None => new
+                                .blocks
                                 .iter()
-                                .position(|it| (it.line..=it.end) == span)
-                                .map(|i| (b, Some(i)))
-                        }),
-                        None => new
-                            .blocks
-                            .iter()
-                            .position(|b| b.md.lines == span)
-                            .map(|b| (b, None)),
+                                .position(|b| b.md.lines == span)
+                                .map(|b| (b, None)),
+                        }
                     };
                     match found {
                         Some((block, item)) => {
@@ -584,6 +729,8 @@ mod tests {
             doc_sel: 1,
             item_sel: None,
             scroll: Default::default(),
+            page: Default::default(),
+            block_tops: Default::default(),
             show_done: false,
             focus: Focus::Doc,
             composer: None,
@@ -662,6 +809,38 @@ mod tests {
         app.on_key(key(KeyCode::Right));
         app.on_key(key(KeyCode::Esc));
         assert_eq!((app.item_sel, app.focus), (None, Focus::Doc));
+    }
+
+    #[test]
+    fn e_and_c_reopen_a_remark_with_its_text() {
+        let doc = Doc::from_content(
+            std::path::Path::new("specs/ctx.md"),
+            "para\n\n^^^ block note\n\n- one\n  ^^^ item note\n",
+        )
+        .unwrap();
+        let mut app = app(doc, vec![file(Group::Specs, "ctx")]);
+        // `c` on a `^^^` block edits it, quoting the block above.
+        app.doc_sel = 1;
+        app.on_key(key(KeyCode::Char('c')));
+        let composer = app.composer.as_ref().unwrap();
+        assert_eq!(composer.input.text(), "block note");
+        assert_eq!(composer.quote, "para");
+        assert_eq!(composer.edit, Some((3, "^^^ block note".to_string())));
+        app.on_compose_key(key(KeyCode::Esc));
+        // `e` in item mode edits the item's remark.
+        app.doc_sel = 2;
+        app.on_key(key(KeyCode::Char('>')));
+        app.on_key(key(KeyCode::Char('e')));
+        let composer = app.composer.as_ref().unwrap();
+        assert_eq!(composer.input.text(), "item note");
+        assert_eq!(composer.edit, Some((6, "  ^^^ item note".to_string())));
+        app.on_compose_key(key(KeyCode::Esc));
+        // Nothing to edit on a plain paragraph.
+        app.item_sel = None;
+        app.doc_sel = 0;
+        app.on_key(key(KeyCode::Char('e')));
+        assert!(app.composer.is_none());
+        assert_eq!(app.notice, "no ^^^ remark here to edit");
     }
 
     #[test]
@@ -744,5 +923,90 @@ mod tests {
         app.browser_sel = 5;
         app.jump_group(1);
         assert_eq!(app.browser_sel, 5);
+        // `]` jumps from the view too, focusing the files.
+        app.browser_sel = 1;
+        app.focus = Focus::Doc;
+        app.on_key(key(KeyCode::Char(']')));
+        assert_eq!((app.browser_sel, app.focus), (4, Focus::Browser));
+    }
+
+    #[test]
+    fn arrows_walk_between_panes() {
+        let doc = Doc::from_content(
+            std::path::Path::new("specs/ctx.md"),
+            "para\n\n- one\n- two\n",
+        )
+        .unwrap();
+        let mut app = app(doc, vec![file(Group::Specs, "ctx")]);
+        app.focus = Focus::Browser;
+        app.on_key(key(KeyCode::Left));
+        assert_eq!(app.focus, Focus::Browser);
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(app.focus, Focus::Doc);
+        // → steps into the list, ← steps out, ← again goes to the files.
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(app.item_sel, Some(0));
+        app.on_key(key(KeyCode::Char('h')));
+        assert_eq!((app.item_sel, app.focus), (None, Focus::Doc));
+        app.on_key(key(KeyCode::Left));
+        assert_eq!(app.focus, Focus::Browser);
+    }
+
+    #[test]
+    fn page_keys_move_a_page_of_blocks() {
+        let content = (0..6).map(|i| format!("p{i}\n\n")).collect::<String>();
+        let doc = Doc::from_content(std::path::Path::new("specs/ctx.md"), &content)
+            .unwrap();
+        let mut app = app(doc, vec![file(Group::Specs, "ctx")]);
+        app.doc_sel = 0;
+        // Before a draw: one step.
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.doc_sel, 1);
+        // Block 3 is tall (rows 9..19); a page is 5 rows.
+        *app.block_tops.borrow_mut() = vec![0, 3, 6, 9, 20, 22];
+        app.page.set((0, 5));
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.doc_sel, 2); // from row 3, the last block by row 8
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.doc_sel, 3);
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.doc_sel, 4); // nothing starts by row 14: one block anyway
+        app.on_key(key(KeyCode::PageDown));
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.doc_sel, 5); // clamped
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.doc_sel, 4); // from row 22, the first block from row 17
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.doc_sel, 3);
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.doc_sel, 2); // from row 9, the first block from row 4
+    }
+
+    #[test]
+    fn page_keys_move_a_page_of_files() {
+        let mut items = vec![FlatItem {
+            group: Group::Tasks,
+            entry: None,
+        }];
+        items.extend((0..4).map(|i| file(Group::Tasks, &format!("t{i}"))));
+        items.push(FlatItem {
+            group: Group::Specs,
+            entry: None,
+        });
+        items.extend((0..4).map(|i| file(Group::Specs, &format!("s{i}"))));
+        let mut app = app(doc(), items);
+        app.focus = Focus::Browser;
+        app.browser_sel = 1;
+        app.page.set((4, 0));
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.browser_sel, 6); // row 5 is a header: lands on s0
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.browser_sel, 9); // clamped to the last file
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.browser_sel, 4); // row 5 is a header: lands on t3
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.browser_sel, 1); // row 0 is a header: back to t0
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.browser_sel, 1); // already the first file
     }
 }

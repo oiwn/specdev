@@ -11,6 +11,15 @@ pub struct Input {
 }
 
 impl Input {
+    /// An editor holding `text`, cursor at the end (editing a remark).
+    pub fn with_text(text: &str) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        Self {
+            cursor: chars.len(),
+            chars,
+        }
+    }
+
     pub fn text(&self) -> String {
         self.chars.iter().collect()
     }

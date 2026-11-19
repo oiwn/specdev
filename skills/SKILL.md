@@ -159,8 +159,11 @@ grade: huge
 
 - **Match the `grade` to the task's real size** (`task set <id> grade <name>`; the project's `[quality.grade.<name>]` tables define them, `tiny`/`huge` ship by default). Prefer splitting into smaller tasks ordered by `depends` over raising the grade — `huge` is for user-mandated umbrella/working-manual tasks, and a grade you didn't justify gets eyeballed at the draft gate.
 
+- **Write the plan, not the implementation.** A draft is ready when its decisions are settled. The code gets written after approval, in the repo.
 - Acceptance items are exact commands with their flags (`cargo test --workspace --all-features`), not prose. Include what the repo's commit hooks and CI run (read `prek.toml`, `.pre-commit-config.yaml`, CI workflows); `[acceptance] default` in `specdev.toml` should hold those.
-- Manual checks: at most three short items, only what a human must see (a layout, a flow). Everything else is a Suggested check or nothing.
+- **Acceptance commands test behavior.** Use tests, builds, linters, `specdev check`, or a run of the feature: each must be able to fail because the work is wrong. **Never list `grep` or other text searches as Acceptance.** Finding a word doesn't prove the text is right; it only repeats the edit you just made. A quick search while working is fine.
+- **A person checks the meaning of spec and docs changes.** Keep the repo's checks in Acceptance, and put each claim to confirm in Manual checks as `<file>, <section>: <what must be true>`.
+- Manual checks: at most three short items, only what a human must see (a layout, a flow, what a spec now says). Everything else is a Suggested check or nothing.
 - Findings and Review hold the *current* state. When a revision supersedes an entry, replace it; don't prepend another paragraph per round. History lives in the log and git.
 - Don't restate test counts, dates, or approvals in several sections. Say it once.
 
@@ -241,18 +244,35 @@ Every command, flag, gate, and exit code is in `references/cli.md`; read it befo
 
 ## Formatting specs
 
-Specs are often read in a terminal editor where rendered Markdown is unavailable. Write for plain text:
+People read these files, in a terminal editor and in `specdev tui`. **Make every spec easy to skim and pleasant to look at:** the important parts should stand out at a glance, and a reader who sees only the highlighted text should still get the point. Apply this whenever you write or rewrite spec text.
 
-- **Plain, simple English; say less.** Short sentences, common words, no filler or restating. Keep decisions, facts, and next steps; drop narration, hedging, and background the reader already has. If `check` reports `quality-words`, cut before you split.
-- **No Markdown tables.** One bullet per item, key in bold: `- **verify** — run Acceptance; pass → review, fail → fix.`
-- **No ASCII diagrams.** Describe flows as numbered steps; a one-line `draft → ready → done` is fine.
-- **Bullets and short sections** over long paragraphs. One idea per bullet.
-- **Bold lead-ins for key notes.** Start a bullet or paragraph that matters with a short bold label: its topic, or `**Decision:**`, `**Risk:**`, `**Open:**`. One per bullet; never bold a whole sentence. No callout blocks (`> [!NOTE]`): remarks can't attach to them.
-- **Space out long bullets.** When any bullet in a list runs past about two lines (roughly 160 characters), put a blank line between all its bullets. Keep short lists and checkbox plans tight.
-- **Break up long paragraphs.** Past about four lines, split at the change of idea, or turn the parts into bullets. Leave a blank line after each paragraph.
-- **Soft wraps.** One line per paragraph or bullet; `specdev fmt` fixes hard wraps.
-- **Code blocks only for literal content** — file formats, frontmatter, commands, config.
-- **Shallow headings.** `##` for sections, `###` sparingly.
+**Highlight what matters:**
+
+- **Bold** decisions, requirements, risks, outcomes, warnings, and key terms. Bold the exact words that carry the point, not whole sentences.
+- **Lead-in labels** open bullets and paragraphs that matter: the topic's name, or `**Decision:**`, `**Why:**`, `**Risk:**`, `**Open:**`, `**Next:**`.
+- `Inline code` for every command, flag, path, identifier, config key, and literal value.
+- *Italics* for a term on first use, or a light caveat.
+- Links to related specs and tasks: `[0043](tasks/done/0043-tui-viewer.md)`.
+
+Highlighting is signal: if most of a line is bold, nothing stands out.
+
+**Give the page a shape:**
+
+- `##` sections with a one-line opener that says what the section is for; `###` sparingly.
+- Numbered lists for steps, bullets for sets, checkboxes for work, nested bullets for detail.
+- One idea per bullet. Split a bullet that carries several ideas into a lead-in with nested bullets.
+- Paragraphs of at most about four lines, with a blank line after each.
+- A blank line between bullets when any bullet in the list runs past about two lines (roughly 160 characters). Short lists and checkbox plans stay tight.
+
+**Keep it plain and portable:**
+
+- Simple English, short sentences, no filler. Keep decisions, facts, and next steps; drop narration, hedging, and background the reader already has. If `check` reports `quality-words`, cut before you split.
+- No Markdown tables and no ASCII diagrams: use bullets and numbered steps. A one-line `draft → ready → done` is fine.
+- No callout blocks (`> [!NOTE]`): remarks can't attach to them. Use a bold label.
+- **Specs record decisions, not code.** Code blocks hold short snippets only: types and data shapes, function signatures, file formats, commands, and config, each with a language tag. Never paste whole source files, routine function bodies, or test code. Describe each test in one line.
+- Soft wraps: one line per paragraph or bullet; `specdev fmt` fixes hard wraps.
+
+Format what you write. Don't restyle text you aren't otherwise changing unless the user asks.
 
 ## Marker protocol
 
