@@ -187,38 +187,67 @@ impl Doc {
         })
     }
 
-    /// The `^^^` line an edit at the cursor targets: the remark block
-    /// itself, or the last remark under a list item. `None` when there is
-    /// no editable remark there (`&&&` answers and read-only regions).
-    pub fn remark_line(&self, block: usize, item: Option<usize>) -> Option<usize> {
-        let vb = self.blocks.get(block)?;
-        match item {
-            Some(i) if vb.commentable => self
-                .item(block, i)?
-                .markers
-                .iter()
-                .rev()
-                .find(|(_, m)| *m == Marker::Remark)
-                .map(|(line, _)| *line),
-            Some(_) => None,
-            None => match vb.md.kind {
+    /// The marker lines that belong to a target: an item's own `^^^`/`&&&`
+    /// lines, the run of marker blocks right after a content block, or a
+    /// `^^^` block itself. Empty for read-only targets.
+    pub fn remarks_of(
+        &self,
+        block: usize,
+        item: Option<usize>,
+    ) -> Vec<(usize, Marker)> {
+        let Some(vb) = self.blocks.get(block) else {
+            return Vec::new();
+        };
+        match (item, &vb.md.kind) {
+            (Some(i), _) if vb.commentable => self
+                .item(block, i)
+                .map(|it| it.markers.clone())
+                .unwrap_or_default(),
+            (Some(_), _) => Vec::new(),
+            (
+                None,
                 DocKind::Paragraph {
                     marker: Some(Marker::Remark),
-                } if vb.reason == READ_ONLY_MARKER => Some(*vb.md.lines.start()),
-                _ => None,
-            },
+                },
+            ) if vb.reason == READ_ONLY_MARKER => {
+                vec![(*vb.md.lines.start(), Marker::Remark)]
+            }
+            (None, _) if vb.commentable => self.blocks[block + 1..]
+                .iter()
+                .map_while(|b| match b.md.kind {
+                    DocKind::Paragraph { marker: Some(m) } => {
+                        Some((*b.md.lines.start(), m))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            (None, _) => Vec::new(),
         }
     }
 
-    /// Replace the text of the `^^^` remark on 1-based `line`, keeping its
-    /// indent and marker, and return the new file content. Refuses when the
-    /// line no longer reads `original` or isn't an editable remark.
-    pub fn replace_remark(
-        &self,
-        line: usize,
-        original: &str,
-        text: &str,
-    ) -> Result<String, String> {
+    /// The `^^^` line an edit or delete at the cursor targets: the target's
+    /// last remark, answered or not. `None` when there is none (`&&&`
+    /// answers and read-only regions included).
+    pub fn remark_line(&self, block: usize, item: Option<usize>) -> Option<usize> {
+        self.remarks_of(block, item)
+            .into_iter()
+            .rev()
+            .find(|(_, m)| *m == Marker::Remark)
+            .map(|(line, _)| line)
+    }
+
+    /// The target's open remark: its last marker, when that is a `^^^` no
+    /// `&&&` has answered yet. Commenting reopens it instead of stacking.
+    pub fn open_remark(&self, block: usize, item: Option<usize>) -> Option<usize> {
+        match self.remarks_of(block, item).last() {
+            Some(&(line, Marker::Remark)) => Some(line),
+            _ => None,
+        }
+    }
+
+    /// Refuse unless 1-based `line` is an editable remark that still reads
+    /// `original`.
+    fn check_remark(&self, line: usize, original: &str) -> Result<(), String> {
         let editable = (0..self.blocks.len()).any(|b| {
             self.remark_line(b, None) == Some(line)
                 || match &self.blocks[b].md.kind {
@@ -231,6 +260,19 @@ impl Doc {
         if !editable || current.is_none_or(|c| c != original) {
             return Err("remark changed on disk".to_string());
         }
+        Ok(())
+    }
+
+    /// Replace the text of the `^^^` remark on 1-based `line`, keeping its
+    /// indent and marker, and return the new file content. Refuses when the
+    /// line no longer reads `original` or isn't an editable remark.
+    pub fn replace_remark(
+        &self,
+        line: usize,
+        original: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        self.check_remark(line, original)?;
         let text = text.trim().replace(['\n', '\r'], " ");
         if text.is_empty() {
             return Err("empty comment".to_string());
@@ -240,6 +282,43 @@ impl Doc {
         self.edit_at(line, |lines, at| {
             let mut lines = lines.to_vec();
             lines[at - 1] = new;
+            join(&lines)
+        })
+    }
+
+    /// Delete the `^^^` remark on 1-based `line` and return the new file
+    /// content. Refuses an answered remark (the `&&&` would be orphaned)
+    /// and, like `replace_remark`, a line that changed on disk.
+    pub fn remove_remark(
+        &self,
+        line: usize,
+        original: &str,
+    ) -> Result<String, String> {
+        self.check_remark(line, original)?;
+        let next = self.lines[line..].iter().find(|l| !l.trim().is_empty());
+        if next.and_then(|l| Marker::of_line(l)) == Some(Marker::Answer) {
+            return Err(
+                "answered remarks stay; edit it, or let the agent compress the dialogue"
+                    .to_string(),
+            );
+        }
+        let top_level = original.trim_start().len() == original.len();
+        self.edit_at(line, |lines, at| {
+            let mut lines = lines.to_vec();
+            let i = at - 1;
+            lines.remove(i);
+            // A top-level remark sat between blank lines: keep only one.
+            let blank = |l: Option<&String>| l.is_none_or(|l| l.trim().is_empty());
+            if top_level
+                && blank(i.checked_sub(1).and_then(|p| lines.get(p)))
+                && blank(lines.get(i))
+            {
+                if i < lines.len() {
+                    lines.remove(i);
+                } else if i > 0 {
+                    lines.remove(i - 1);
+                }
+            }
             join(&lines)
         })
     }
@@ -603,6 +682,73 @@ Some paragraph.
         assert!(doc.replace_remark(5, "&&& answer", "x").is_err());
         assert!(doc.replace_remark(1, "para", "x").is_err());
         assert!(doc.replace_remark(3, "^^^ old block", "  ").is_err());
+    }
+
+    #[test]
+    fn remarks_belong_to_the_target_above_them() {
+        let content = "para\n\n^^^ q\n\n&&& a\n\n^^^ follow-up\n\n- one\n  ^^^ x\n  ^^^ y\n  ^^^ z\n- two\n\n^^^ on the list\n\nlast\n";
+        let doc = Doc::from_content(Path::new("specs/ctx.md"), content).unwrap();
+        // The paragraph owns the marker run below it; its open remark is last.
+        assert_eq!(
+            doc.remarks_of(0, None),
+            vec![
+                (3, Marker::Remark),
+                (5, Marker::Answer),
+                (7, Marker::Remark)
+            ]
+        );
+        assert_eq!(doc.open_remark(0, None), Some(7));
+        // Three remarks on one item: edit and delete act on the last.
+        assert_eq!(doc.remark_line(4, Some(0)), Some(12));
+        assert_eq!(doc.open_remark(4, Some(0)), Some(12));
+        assert_eq!(doc.remarks_of(4, Some(1)), vec![]);
+        // A list block owns the remark after the list, not its items'.
+        assert_eq!(doc.remarks_of(4, None), vec![(15, Marker::Remark)]);
+        assert_eq!(doc.remarks_of(6, None), vec![]);
+
+        let answered = "para\n\n^^^ q\n&&& a\n";
+        let doc = Doc::from_content(Path::new("specs/ctx.md"), answered).unwrap();
+        assert_eq!(doc.open_remark(0, None), None);
+        assert_eq!(doc.remark_line(0, None), Some(3));
+    }
+
+    #[test]
+    fn removing_a_remark_keeps_the_layout() {
+        let content = "para\n\n^^^ gone\n\nnext\n\n- one\n  ^^^ item\n- two\n\n^^^ asked\n\n&&& answered\n";
+        let doc = Doc::from_content(Path::new("specs/ctx.md"), content).unwrap();
+        // Top-level: one blank line stays between the neighbors.
+        assert_eq!(
+            doc.remove_remark(3, "^^^ gone").unwrap(),
+            content.replace("^^^ gone\n\n", "")
+        );
+        // Item: the list stays tight.
+        assert_eq!(
+            doc.remove_remark(8, "  ^^^ item").unwrap(),
+            content.replace("  ^^^ item\n", "")
+        );
+        // Answered, stale, or not a remark: refused.
+        assert!(
+            doc.remove_remark(11, "^^^ asked")
+                .unwrap_err()
+                .contains("answered")
+        );
+        assert!(doc.remove_remark(3, "^^^ older").is_err());
+        assert!(doc.remove_remark(1, "para").is_err());
+        // Last line of the file: the trailing blank goes too.
+        let tail =
+            Doc::from_content(Path::new("specs/ctx.md"), "para\n\n^^^ end\n")
+                .unwrap();
+        assert_eq!(tail.remove_remark(3, "^^^ end").unwrap(), "para\n");
+    }
+
+    #[test]
+    fn task_remark_delete_keeps_frontmatter_and_log() {
+        let content =
+            TASK.replace("Some paragraph.\n", "Some paragraph.\n\n^^^ why\n");
+        let doc = task_file(&content);
+        let line = doc.lines.iter().position(|l| l == "^^^ why").unwrap() + 1;
+        let out = doc.remove_remark(line, "^^^ why").unwrap();
+        assert_eq!(out, TASK);
     }
 
     #[test]

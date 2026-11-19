@@ -107,9 +107,12 @@ calls = true   # record every specdev call made in this project
 
 - Calls go to `~/.specdev/logs/calls-YYYY-MM.jsonl` with full arguments; see `references/cli.md` (Call log). `false` stops it for this project; `SPECDEV_CALL_LOG=0` stops it everywhere. Turning it off is the user's choice: don't change it to hide calls.
 
-## `[tui]` — the viewer palette
+## `[tui]` — the viewer
 
 ```toml
+[tui]
+confirm_delete = true  # ask y/n before `d` deletes a ^^^ remark (default true)
+
 [tui.palette]
 remark = "#ff875f"     # ^^^ blocks (rounded border and text)
 answer = "#5fd7ff"     # &&& blocks (rounded border and text)

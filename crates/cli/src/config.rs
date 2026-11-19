@@ -88,6 +88,9 @@ complexity_warn = 10
 nesting_warn = 4
 length_warn = 60
 
+# [tui]
+# confirm_delete = true        # ask y/n before `d` deletes a ^^^ remark
+
 # [tui.palette]
 # Colors for `specdev tui`: names (yellow, light red, dark gray, ...) or
 # #rrggbb. Copy only the keys you change; unknown keys are rejected.
@@ -119,10 +122,18 @@ pub struct Config {
 
 /// `[tui]`: the `specdev tui` viewer. Colors are names (`yellow`) or
 /// `#rrggbb`; unknown keys and colors fail loudly at startup.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "RawTui")]
 pub struct Tui {
     pub palette: Palette,
+    /// Ask y/n before `d` deletes a `^^^` remark.
+    pub confirm_delete: bool,
+}
+
+impl Default for Tui {
+    fn default() -> Self {
+        Self::from(RawTui::default())
+    }
 }
 
 /// Palette keys → color strings; the viewer resolves them to styles.
@@ -166,6 +177,7 @@ impl Default for Palette {
 #[serde(default, deny_unknown_fields)]
 struct RawTui {
     palette: RawPalette,
+    confirm_delete: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -188,6 +200,7 @@ impl From<RawTui> for Tui {
     fn from(raw: RawTui) -> Self {
         Self {
             palette: Palette::from(raw.palette),
+            confirm_delete: raw.confirm_delete.unwrap_or(true),
         }
     }
 }
@@ -566,6 +579,23 @@ mod tests {
             p.heading,
             Palette::default().heading,
             "unset keys keep defaults"
+        );
+    }
+
+    #[test]
+    fn tui_confirm_delete_defaults_on() {
+        assert!(Config::default().tui.confirm_delete);
+        assert!(
+            Config::parse("[tui.palette]\nremark = \"red\"\n")
+                .unwrap()
+                .tui
+                .confirm_delete
+        );
+        assert!(
+            !Config::parse("[tui]\nconfirm_delete = false\n")
+                .unwrap()
+                .tui
+                .confirm_delete
         );
     }
 

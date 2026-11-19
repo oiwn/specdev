@@ -77,6 +77,10 @@ pub struct App {
     /// Comment text kept across modal closes, keyed by the target span.
     pub draft: Option<(std::ops::RangeInclusive<usize>, Input)>,
     pub notice: String,
+    /// A delete waiting for `y`: the remark's line and its text.
+    pub confirm: Option<(usize, String)>,
+    /// `[tui] confirm_delete`: ask before `d` deletes a remark.
+    pub confirm_delete: bool,
     pub help: bool,
     pub quit: bool,
 }
@@ -105,6 +109,8 @@ pub fn run(root: &Path) -> Result<(), Error> {
         composer: None,
         draft: None,
         notice: String::new(),
+        confirm: None,
+        confirm_delete: config.tui.confirm_delete,
         help: false,
         quit: false,
         root: root.to_path_buf(),
@@ -153,6 +159,14 @@ impl App {
             self.help = false;
             return;
         }
+        if let Some((line, original)) = self.confirm.take() {
+            if key.code == event::KeyCode::Char('y') {
+                self.delete_remark(line, &original);
+            } else {
+                self.notice = "kept".to_string();
+            }
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, event::KeyCode::Char('c' | 'd'))
         {
@@ -168,10 +182,13 @@ impl App {
                 };
             }
             event::KeyCode::Char('?') => self.help = true,
-            event::KeyCode::Char('d') => {
-                self.show_done = !self.show_done;
-                self.refresh_items();
-            }
+            event::KeyCode::Char('d') => match self.focus {
+                Focus::Browser => {
+                    self.show_done = !self.show_done;
+                    self.refresh_items();
+                }
+                Focus::Doc => self.start_delete(),
+            },
             event::KeyCode::Char('r') => self.jump_to(Group::Tracks),
             event::KeyCode::Char('t') => self.jump_to(Group::Tasks),
             event::KeyCode::Char('s') => self.jump_to(Group::Specs),
@@ -462,9 +479,9 @@ impl App {
         let Some(block) = doc.blocks.get(self.doc_sel) else {
             return;
         };
-        // Commenting a `^^^` block means rewording it.
-        if self.item_sel.is_none() && doc.remark_line(self.doc_sel, None).is_some()
-        {
+        // One open remark per target: commenting again rewords it. After an
+        // `&&&` answer, a new remark is a follow-up.
+        if doc.open_remark(self.doc_sel, self.item_sel).is_some() {
             self.start_edit();
             return;
         }
@@ -489,12 +506,12 @@ impl App {
         });
     }
 
-    /// `e`: reopen the `^^^` under the cursor (a remark block, or the
-    /// picked item's last remark) with its text in the editor.
+    /// `e`: reopen the target's last `^^^` (a remark block, the one under a
+    /// block, or the picked item's) with its text in the editor.
     fn start_edit(&mut self) {
         let Some(doc) = &self.doc else { return };
         let Some(line) = doc.remark_line(self.doc_sel, self.item_sel) else {
-            self.notice = "no ^^^ remark here to edit".to_string();
+            self.notice = self.no_remark_notice("edit");
             return;
         };
         self.notice = String::new();
@@ -504,11 +521,11 @@ impl App {
             Some((draft_span, input)) if draft_span == span => input,
             _ => Input::with_text(doc::remark_text(&original)),
         };
-        // Quote what the remark is about: the item, or the nearest block
-        // above that isn't a marker.
+        // Quote what the remark is about: the item, else the selected block
+        // or, on a marker, the nearest block above that isn't one.
         let quote = match self.item_sel {
             Some(_) => doc.target_quote(self.doc_sel, self.item_sel),
-            None => (0..self.doc_sel)
+            None => (0..=self.doc_sel)
                 .rev()
                 .find(|&b| {
                     !matches!(
@@ -574,12 +591,7 @@ impl App {
                 return;
             }
         };
-        let path = doc.path.clone();
-        let write = (|| -> Result<(), Error> {
-            let _lock = ProjectLock::acquire(&self.root)?;
-            write_atomic(&path, &content)
-        })();
-        match write {
+        match self.write_doc(&content) {
             Ok(()) => {
                 self.composer = None;
                 self.draft = None;
@@ -589,6 +601,79 @@ impl App {
             }
             Err(e) => self.notice = format!("write failed: {e}"),
         }
+    }
+
+    /// `d` in the view: delete the target's last `^^^`, after a y/n prompt
+    /// unless `[tui] confirm_delete = false`.
+    fn start_delete(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let Some(line) = doc.remark_line(self.doc_sel, self.item_sel) else {
+            self.notice = self.no_remark_notice("delete");
+            return;
+        };
+        let original = doc.lines[line - 1].clone();
+        // Refusals (an answered remark) show before any prompt.
+        if let Err(e) = doc.remove_remark(line, &original) {
+            self.notice = e;
+            return;
+        }
+        if self.confirm_delete {
+            self.notice =
+                format!("delete \"^^^ {}\"?", short(doc::remark_text(&original)));
+            self.confirm = Some((line, original));
+        } else {
+            self.delete_remark(line, &original);
+        }
+    }
+
+    fn delete_remark(&mut self, line: usize, original: &str) {
+        let Some(doc) = &self.doc else { return };
+        let content = match doc.remove_remark(line, original) {
+            Ok(content) => content,
+            Err(e) => {
+                self.notice = e;
+                return;
+            }
+        };
+        match self.write_doc(&content) {
+            Ok(()) => {
+                if self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|(span, _)| *span == (line..=line))
+                {
+                    self.draft = None;
+                }
+                self.notice = "remark deleted".to_string();
+                self.reload_doc(true);
+            }
+            Err(e) => self.notice = format!("write failed: {e}"),
+        }
+    }
+
+    /// Why `e`/`d` found nothing: on a list whose items carry the remarks,
+    /// point at item mode.
+    fn no_remark_notice(&self, verb: &str) -> String {
+        let items_have_remarks = self.item_sel.is_none()
+            && self.doc.as_ref().is_some_and(|doc| {
+                matches!(
+                    doc.blocks.get(self.doc_sel).map(|b| &b.md.kind),
+                    Some(md::DocKind::List { items })
+                        if items.iter().any(|it| !it.markers.is_empty())
+                )
+            });
+        if items_have_remarks {
+            format!("pick an item with → to {verb} its remark")
+        } else {
+            format!("no ^^^ remark here to {verb}")
+        }
+    }
+
+    /// Write the open file, holding the project lock only for the write.
+    fn write_doc(&self, content: &str) -> Result<(), Error> {
+        let Some(doc) = &self.doc else { return Ok(()) };
+        let _lock = ProjectLock::acquire(&self.root)?;
+        write_atomic(&doc.path, content)
     }
 
     /// Live reload: the open file when its stamp changed, the browser list
@@ -736,6 +821,8 @@ mod tests {
             composer: None,
             draft: None,
             notice: String::new(),
+            confirm: None,
+            confirm_delete: true,
             help: false,
             quit: false,
         }
@@ -835,12 +922,96 @@ mod tests {
         assert_eq!(composer.input.text(), "item note");
         assert_eq!(composer.edit, Some((6, "  ^^^ item note".to_string())));
         app.on_compose_key(key(KeyCode::Esc));
-        // Nothing to edit on a plain paragraph.
+        // `e` on a paragraph edits the remark right under it.
         app.item_sel = None;
         app.doc_sel = 0;
         app.on_key(key(KeyCode::Char('e')));
+        let composer = app.composer.as_ref().unwrap();
+        assert_eq!(
+            (composer.quote.as_str(), composer.input.text().as_str()),
+            ("para", "block note")
+        );
+        app.on_compose_key(key(KeyCode::Esc));
+        // A list whose items hold the remarks points at item mode.
+        app.doc_sel = 2;
+        app.on_key(key(KeyCode::Char('e')));
         assert!(app.composer.is_none());
-        assert_eq!(app.notice, "no ^^^ remark here to edit");
+        assert_eq!(app.notice, "pick an item with → to edit its remark");
+    }
+
+    #[test]
+    fn c_reopens_an_open_remark_and_follows_up_after_an_answer() {
+        let doc = Doc::from_content(
+            std::path::Path::new("specs/ctx.md"),
+            "- one\n  ^^^ open\n- two\n  ^^^ asked\n  &&& answered\n\nplain\n",
+        )
+        .unwrap();
+        let mut app = app(doc, vec![file(Group::Specs, "ctx")]);
+        app.doc_sel = 0;
+        app.on_key(key(KeyCode::Char('>')));
+        app.on_key(key(KeyCode::Char('c')));
+        let composer = app.composer.as_ref().unwrap();
+        assert_eq!(composer.edit, Some((2, "  ^^^ open".to_string())));
+        app.on_compose_key(key(KeyCode::Esc));
+        // Answered: `c` adds a follow-up, `e` still rewords the question.
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(app.composer.as_ref().unwrap().edit, None);
+        app.on_compose_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('e')));
+        assert_eq!(
+            app.composer.as_ref().unwrap().edit,
+            Some((4, "  ^^^ asked".to_string()))
+        );
+        app.on_compose_key(key(KeyCode::Esc));
+        // No remark: a plain new comment.
+        app.item_sel = None;
+        app.doc_sel = 1;
+        app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(app.composer.as_ref().unwrap().edit, None);
+    }
+
+    /// An app on a real file in a temp project, for keys that write.
+    fn app_on_disk(content: &str) -> (tempfile::TempDir, App) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("specs")).unwrap();
+        let path = tmp.path().join("specs/ctx.md");
+        std::fs::write(&path, content).unwrap();
+        let mut app =
+            app(Doc::open(&path).unwrap(), vec![file(Group::Specs, "ctx")]);
+        app.root = tmp.path().to_path_buf();
+        (tmp, app)
+    }
+
+    #[test]
+    fn d_deletes_a_remark_after_confirming() {
+        let (tmp, mut app) =
+            app_on_disk("- one\n  ^^^ first\n  ^^^ second\n- two\n");
+        let path = tmp.path().join("specs/ctx.md");
+        app.doc_sel = 0;
+        app.on_key(key(KeyCode::Char('>')));
+        // `n` (any key but `y`) keeps it.
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.confirm, Some((3, "  ^^^ second".to_string())));
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!((app.confirm.is_none(), app.notice.as_str()), (true, "kept"));
+        // `y` deletes the item's last remark; again clears the next one.
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "- one\n  ^^^ first\n- two\n"
+        );
+        assert_eq!(app.notice, "remark deleted");
+        app.confirm_delete = false;
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "- one\n- two\n");
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.notice, "no ^^^ remark here to delete");
+        // In the files pane, `d` still folds the done archive.
+        app.focus = Focus::Browser;
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(app.show_done);
     }
 
     #[test]

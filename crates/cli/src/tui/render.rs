@@ -633,15 +633,16 @@ fn draw_notice(f: &mut Frame, area: Rect, app: &App) {
     let hint = match &app.composer {
         Some(c) if c.edit.is_some() => "Enter save · Esc keeps the draft",
         Some(_) => "Enter add · Esc keeps the draft",
+        None if app.confirm.is_some() => "y delete · any other key keeps it",
         None => match app.focus {
             Focus::Browser => {
                 "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/t/s · d done · q quit · ? help"
             }
             Focus::Doc if app.item_sel.is_some() => {
-                "↑↓ item · c comment item · e edit remark · ← or Esc leave list · q quit"
+                "↑↓ item · c comment item · e edit · d delete remark · ← or Esc leave list · q quit"
             }
             Focus::Doc => {
-                "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit remark · q quit"
+                "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit · d delete remark · q quit"
             }
         },
     };
@@ -669,10 +670,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::raw("  ← or h     list items → view → files (< also steps out)"),
         Line::raw("  [ / ]      previous / next group of files"),
         Line::raw("  Enter/g    focus view (files) · comment (view)"),
-        Line::raw("  c          comment the selected block or item"),
-        Line::raw("  e          edit a ^^^ remark (the block, or the item's last)"),
+        Line::raw("  c          comment (reopens an open remark)"),
+        Line::raw("  e          edit the ^^^ remark of the block or item"),
+        Line::raw("  d          files: fold done · view: delete a remark"),
         Line::raw("  r / t / s  jump to tracks / tasks / specs"),
-        Line::raw("  d          fold / unfold the done archive"),
         Line::raw("  Esc        keep draft · leave list · back to files · quit"),
         Line::raw("  q          quit"),
         Line::raw(""),
@@ -741,6 +742,8 @@ mod tests {
             composer: None,
             draft: None,
             notice: String::new(),
+            confirm: None,
+            confirm_delete: true,
             help: false,
             quit: false,
         }
