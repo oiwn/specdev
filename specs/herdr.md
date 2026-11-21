@@ -153,6 +153,81 @@ Still open, each needs the operator:
 - **Worker permissions:** which opencode permission settings keep a GLM worker out of `blocked`. Needs a real prompt.
 - **Attach** after a headless start (`herdr session attach <name>`) from a real terminal.
 
+## Phase 0 trial
+
+Run 2026-11-22 in session `specdev`, tab `crew`: orchestrator Claude Code (`orch`) driving opencode workers `coder` and `tester` (GLM-5.3, Z.AI Coding Plan) on task [0052](tasks/done/0052-ws-up-progress.md) with the raw `herdr agent` CLI. The operator had installed the claude and opencode integrations before the run. Herdr 0.9.5.
+
+### Measured
+
+- **Integrations report state while working.** `orch` showed `working` during its own turn; the workers went `idle → working` within seconds of a prompt. This closes the "state reporting while working" question above.
+- **Delivery:** `agent prompt` returns `agent_prompted` in about 0.3 s while the agent is still `idle`, so it confirms queue admission only. `agent wait --until working --timeout 30000` right after it confirms the start.
+- **No dialog blocked a worker.** opencode ran shell commands, `cargo` builds and tests, and file edits with its current config; no permission change was needed. Not yet tried: commands outside the repo or network access.
+- **Timings:** smoke test (`specdev task list`, first line) 3.2 s of model time. Coder: 3 m 34 s, 6 edits, 47.3K context. Tester: 5 m 1 s, 56.2K context. Prompts were 442 and 818 characters.
+- **`done` is not reliable as the finish signal.** The smoke test ended in `done`, but both task turns ended in `idle` (`working → idle`, no `done`). A wait on `--until done --until blocked` hung after coder had finished.
+- **Wait recipe that works:** wait `--until working` (short timeout), then `--until idle --until done --until blocked` as a background command. Waiting on `idle` straight after a prompt returns at once (0.02 s), because the agent hasn't left `idle` yet.
+- **A 1 s `agent.wait`** returns the `timeout` code after 1.05 s; `timeout_ms` has no lower bound (unlike `agent.start`'s 3000 ms).
+- **`agent read`** prints plain text, not JSON, and works on an opencode pane that has finished its turn.
+- **The task file was enough as the report channel.** Coder ticked Plan boxes and wrote `## Findings`; tester wrote `## Test report` with pass or fail per point and the exact error. The orchestrator read `task show --format toon`, those sections, and the diff, and read the screen only to confirm the finish and the footers. **Cost:** two worker reports pushed the task file over the 1000-word limit (1026); the orchestrator trimmed Findings at review.
+- **Worker boundaries held.** Coder edited only its scope, left the full Acceptance for the orchestrator as asked, and noted that `_index.md` was dirty before it started. Tester edited no source.
+- **Tester found a pre-existing `ws up` race:** in fish-shell panes the first `agent.start` fails 5 of 5 with `agent_pane_busy: … is not an available shell`, because the shell isn't ready right after `layout.apply`. It succeeded when the session server was started with `SHELL=/bin/zsh`. The tester changed that environment on its own to finish the check.
+
+### Where the operator was needed
+
+1. The draft approval of 0052 (by design).
+2. **Finish detection:** the operator saw that coder had finished while the orchestrator's wait on `done` hung. Fixed by the wait recipe above.
+3. The result acceptance of 0052 (by design).
+
+### Prompts that worked
+
+- **Coder:** role, task id and file, "edit only the files in its scope", "tick each Plan box", the narrow checks to run (`cargo check -p specdev`, `cargo test -p specdev ws::`), "do not run `specdev task` state commands and do not commit", and "finish with a `## Findings` section, at most 5 bullets".
+- **Tester:** role, "never edit source files", the exact stand commands (`script -q ../up.log …` for a real pty, `ws status`, `ws down`, the same with `--format json`), what to inspect, and "write `## Test report` above `## Manual checks`, at most 6 bullets, pass or fail per point, the exact failing output; do not tick boxes".
+
+### Guesses, not measured
+
+- `done` may mean "finished, not yet seen": the operator was watching coder's pane when it went straight to `idle`. Check this with an unfocused, unwatched pane before `specdev agent wait` relies on either state.
+- **Orchestrator tokens:** rough estimate, about 100–150K for the whole trial, mostly reading specs at startup and reviewing the diff. That is far less than doing the implementation itself, but the startup reading would have to be paid for by any agent. The worker contexts above are measured.
+
+### Context resets
+
+Measured 2026-11-22 on the `task_0052` stand for task [0053](tasks/0053-agent-context-and-tui-quit.md): Claude Code v2.1.323 and opencode, every command sent with `--session task_0052`.
+
+The `ctrl+c` restart and typed `/new` and `/compact` below are measured fallbacks, not the design; the design is quit by pid (below, and `specs/swarm.md` Context lifetime).
+
+- **opencode `/new`** via `agent prompt`: a fresh welcome screen within 4 s; same name, pane, and `idle`. herdr's `agent_session` kept the old session id: the integration doesn't report the switch.
+- **opencode restart:** `agent send-keys <name> ctrl+c` returns the pane to an idle shell within about 0.75 s (`foreground_process_group_id == shell_pid`); `agent start <name> --kind opencode --pane <id>` is `idle` about 4 s later with the old conversation gone and `agent_session` `null`.
+- **opencode `/compact`** via `agent prompt`: `working` at once, `idle` after 3 s; the footer went from 25.6K to 15.3K (after one follow-up turn); same name, pane, and session id; a question about files read before the compact was answered correctly.
+- **Claude Code `/context`** via `agent prompt`: prints the full usage breakdown (`46.2k/1m tokens (5%)`); back to `idle`. Its output enters the conversation.
+- **Claude Code `/compact`** via `agent prompt`: `Compacted`, `idle` after about 15 s, same name and session; the 46.2k test context barely shrank (44.3k).
+- **Claude Code's status line** showed `ctx:95%` (percent remaining) after one prompt, so the status-line input carries context usage; the screen otherwise shows no token count.
+- **opencode by session id** (second stand run, opencode v2.3.2):
+  - **Quit by pid:** `kill -TERM <pid>`, with the pid from `herdr pane process-info --pane <id>`, stopped only that TUI in 527 ms. The pane went back to an idle shell, the other agents kept running, and the old session stayed in `session.list`. `agent start` in the same pane was `idle` after 3.9 s.
+  - **First live use** (coder in session `specdev`, fish pane): the shell was idle 0.16 s after `SIGTERM`, but herdr still held the name, so `agent start` failed with `agent_name_taken`. **Wait until the name leaves `agent list`**, not only for the idle shell; then `agent start` was `idle` in 3.78 s.
+  - **`agent_session` is `null` after a start** until the first prompt creates the session.
+  - **`DELETE /api/session/<id>`** sends that one TUI back to its welcome screen and erases the session; herdr keeps reporting the deleted id until the next prompt.
+  - **`POST /api/session/<id>/prompt -d '{"text": …}'`** shows in that TUI (`delivery: "steer"`), and herdr reports `working → idle`.
+  - **The footer is the last turn's total** (input + cache read + output + reasoning of the last assistant message). `session.get` tokens are a running total; `GET /api/session/<id>/context` lists messages with per-message `tokens`.
+  - **`tui.command.execute` can't be called** from `opencode api` (`Operation not found`): it is a server-to-TUI event, and its commands don't include `app.exit`.
+  - **`opencode api` reaches every project's sessions** on the shared background service: call it only with ids known to be the worker's.
+- **herdr has no context tools:** no context size in `agent list`, and no new-session or compact method in the API. Integrations report session identity (`pane.report_agent_session`). `pane.wait_for_output` and `events.subscribe` could later confirm a finished `/compact` or replace the two-step wait.
+
+### For `specdev agent …` (build step 3)
+
+- `agent wait` should do the two-step wait itself and treat `idle` after `working` as the finish.
+- `agent assign` should refuse while the agent is `working`, and confirm `working` after the prompt.
+- `ws up` must wait for an idle shell (`pane.process_info`) before each `agent.start`; see the race above.
+- The role templates are the two prompts above, with the task id filled in.
+- **`AgentSession`, one implementation per agent kind** (decided in 0053, `specs/swarm.md` Context lifetime). opencode is first; it calls the `opencode api` CLI, as specdev calls `git`, with no HTTP client crate:
+
+  ```rust
+  trait AgentSession {
+      fn session_id(&self, agent: &Agent) -> Option<String>;  // herdr agent_session; None until the first prompt
+      fn fresh(&self, agent: &Agent) -> Result<()>;           // SIGTERM the pane's pid, wait for the idle shell and the freed name, agent start
+      fn context_tokens(&self, session: &str) -> Result<u64>; // last assistant message tokens, GET /api/session/<id>/context
+  }
+  ```
+
+  Kinds without an implementation get `fresh` only (the same pid route); the others return "unsupported".
+
 ## Build order
 
 1. **Done (0049):** `crates/herdr` client with ping, version check, workspace, tab, pane, layout, agent, and snapshot calls.

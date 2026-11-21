@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-22 — ws up progress
+
+- `specdev ws up` shows its steps live on a terminal, with a counting wait line per settling agent; JSON, TOON, and piped output are unchanged.
+- Task `0052-ws-up-progress`; source: specs/roadmap.md: ws up progress display (operator 2026-11-22)
+
 ## 2026-11-22 — ws up down
 
 - `specdev ws up|down` build the herdr workspace from `.ws.ron` with the crew running, and tear it down; the repo moves off rmux.

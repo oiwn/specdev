@@ -28,6 +28,7 @@ New track: `specs/tracks/insights.md` — skill/CLI friction fixes from the `~/.
 - `specs/overview.md` is at 2282 words against its 1500 limit; trim or move detail out.
 - 0043 palette check was waived: `[tui.palette]` overrides from `specdev.toml` are unit-tested but never tried in a live terminal.
 - Task 0012 has a scope entry for a path that doesn't exist (`packaging/homebrew/specdev.rb`).
+- Pre-release bugs are collected in the track `specs/tracks/release-bugs.md` (recording only; fixing later). The phase 0 trial is recorded in `specs/herdr.md` (Phase 0 trial).
 
 ## Inbox
 

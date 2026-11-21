@@ -3,6 +3,7 @@
 
 mod config;
 mod down;
+mod progress;
 mod status;
 mod up;
 

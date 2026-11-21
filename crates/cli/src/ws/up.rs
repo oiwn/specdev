@@ -3,7 +3,7 @@
 //! to when its agents are live, else the user is told to rebuild it.
 
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -16,6 +16,7 @@ use specdev_herdr::{
 };
 
 use super::config::{Dir, Leaf, LeafKind, Node, WsFile};
+use super::progress::Progress;
 use crate::Error;
 use crate::output::{self, Format, Report};
 
@@ -23,6 +24,8 @@ use crate::output::{self, Format, Report};
 const AGENT_READY_MS: u64 = 60_000;
 /// How long a freshly spawned session server may take to answer.
 const SERVER_START: Duration = Duration::from_secs(15);
+/// How long one settle slice waits before the wait line is redrawn.
+const SETTLE_SLICE: Duration = Duration::from_secs(1);
 
 /// One tab to build: its layout and what runs in its panes.
 #[derive(Debug, PartialEq)]
@@ -167,13 +170,17 @@ pub fn run(
     format: Format,
 ) -> Result<(), Error> {
     let label = file.workspace_label().to_owned();
-    let mut steps = Vec::new();
+    // Live progress only for humans watching a terminal; a piped or
+    // machine-read report stays one block at the end.
+    let live = format == Format::Text && std::io::stdout().is_terminal();
+    let mut progress = Progress::new(live, std::io::stdout());
 
     match client.connect() {
         Ok(_) => {}
         Err(specdev_herdr::Error::ServerNotRunning { .. }) => {
+            progress.waiting(&format!("starting herdr session {}…", file.session));
             let pong = start_server(&file.session, SERVER_START)?;
-            steps.push(format!(
+            progress.push(format!(
                 "started herdr session {} (herdr {})",
                 file.session, pong.version
             ));
@@ -183,7 +190,7 @@ pub fn run(
 
     match existing(file, &client.session_snapshot()?) {
         Existing::Live => {
-            steps.push(format!("workspace {label} is up; nothing to build"))
+            progress.push(format!("workspace {label} is up; nothing to build"))
         }
         Existing::Stale(missing) => {
             return Err(Error::Usage(format!(
@@ -191,18 +198,25 @@ pub fn run(
                 missing.join(", ")
             )));
         }
-        Existing::Absent => build(file, root, client, &mut steps)?,
+        Existing::Absent => build(file, root, client, &mut progress)?,
     }
 
-    let report = UpReport {
-        session: file.session.clone(),
-        workspace: label,
-        steps,
-        attach: format!("herdr session attach {}", file.session),
-    };
-    output::emit(&report, format)?;
+    if live {
+        // Every step was already printed as it happened; the report would
+        // only repeat them, so all that is left is the attach line.
+        println!("attach: herdr session attach {}", file.session);
+    } else {
+        let (steps, _) = progress.into_inner();
+        let report = UpReport {
+            session: file.session.clone(),
+            workspace: label,
+            steps,
+            attach: format!("herdr session attach {}", file.session),
+        };
+        output::emit(&report, format)?;
+    }
 
-    if !no_attach && format == Format::Text && std::io::stdout().is_terminal() {
+    if !no_attach && live {
         // Replaces this process; returns only when exec fails.
         let err = Command::new(specdev_herdr::herdr_binary())
             .args(["session", "attach", &file.session])
@@ -212,11 +226,11 @@ pub fn run(
     Ok(())
 }
 
-fn build(
+fn build<W: Write>(
     file: &WsFile,
     root: &Path,
     client: &Client,
-    steps: &mut Vec<String>,
+    progress: &mut Progress<W>,
 ) -> Result<(), Error> {
     let cwd =
         std::fs::canonicalize(root.join(file.workspace_cwd())).map_err(|err| {
@@ -235,7 +249,7 @@ fn build(
         focus: false,
     })?;
     let workspace_id = created.workspace.workspace_id;
-    steps.push(format!(
+    progress.push(format!(
         "created workspace {label} ({workspace_id}) in {cwd}"
     ));
 
@@ -267,7 +281,7 @@ fn build(
         if tab.focus {
             focus_tab = Some(layout.tab_id.clone());
         }
-        steps.push(format!("tab {} ({})", tab.label, layout.tab_id));
+        progress.push(format!("tab {} ({})", tab.label, layout.tab_id));
     }
     let pane = |tab: &str, label: &str| {
         panes.get(label).cloned().ok_or_else(|| {
@@ -282,7 +296,7 @@ fn build(
             client
                 .pane_send_input(&pane(&tab.label, label)?, cmd, &["enter"])
                 .map_err(|err| at(&tab.label, Some(label), err))?;
-            steps.push(format!("  {label}: {cmd}"));
+            progress.push(format!("  {label}: {cmd}"));
         }
     }
     // The socket's `agent.start` returns while the launch is still pending
@@ -303,9 +317,10 @@ fn build(
     }
     for tab in &tabs {
         for agent in &tab.agents {
-            let state = settle(client, &agent.name)
+            let state = settle(progress, client, &agent.name, &agent.kind)
                 .map_err(|err| at(&tab.label, Some(&agent.name), err))?;
-            steps.push(format!("  {}: {} agent {state}", agent.name, agent.kind));
+            progress
+                .push(format!("  {}: {} agent {state}", agent.name, agent.kind));
         }
     }
 
@@ -318,17 +333,34 @@ fn build(
 
 /// Wait until a launched agent is idle, blocked, or done, and describe it.
 /// Not settling in time is reported, not an error: the agent may be slow.
-fn settle(client: &Client, name: &str) -> Result<String, specdev_herdr::Error> {
+/// The wait runs in 1 s slices, redrawing the agent's wait line each
+/// second (live mode) instead of sitting silent for the whole cap.
+fn settle<W: Write>(
+    progress: &mut Progress<W>,
+    client: &Client,
+    name: &str,
+    kind: &str,
+) -> Result<String, specdev_herdr::Error> {
     let until = [AgentStatus::Idle, AgentStatus::Blocked, AgentStatus::Done];
-    match client.agent_wait(name, &until, Duration::from_millis(AGENT_READY_MS)) {
-        Ok(()) => {}
-        Err(err) if err.is(specdev_herdr::code::TIMEOUT) => {
-            return Ok(format!(
-                "launched, not ready after {} s",
-                AGENT_READY_MS / 1000
-            ));
+    let mut waited = Duration::ZERO;
+    loop {
+        match client.agent_wait(name, &until, SETTLE_SLICE) {
+            Ok(()) => break,
+            Err(err) if err.is(specdev_herdr::code::TIMEOUT) => {
+                waited += SETTLE_SLICE;
+                if waited.as_millis() >= u128::from(AGENT_READY_MS) {
+                    return Ok(format!(
+                        "launched, not ready after {} s",
+                        AGENT_READY_MS / 1000
+                    ));
+                }
+                progress.waiting(&format!(
+                    "  {name}: waiting for {kind}… {} s",
+                    waited.as_secs()
+                ));
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
     }
     Ok(match client.agent_get(name)?.agent_status {
         AgentStatus::Idle => "ready (idle)".into(),

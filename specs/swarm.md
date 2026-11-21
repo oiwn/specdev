@@ -103,6 +103,24 @@ Split per project:
 - Cheap models do implementation and testing; the orchestrator plans and reviews.
 - Workers run narrow builds and tests; the full workspace acceptance runs once per task.
 
+## Context lifetime
+
+Long-running agents accumulate context across tasks: after one task each, coder held 47.3K and tester 56.2K. Decided in task [0053](tasks/0053-agent-context-and-tui-quit.md) from measurements on a stand; the facts are in `specs/herdr.md` (Context resets).
+
+- **Orchestrator: operator-managed for now** (2026-11-22). The operator compacts or clears it by hand while tuning the workflow; specdev builds nothing for it yet.
+- **Workers: a fresh session at each new task.** `specdev agent assign` gives the worker a new session before the prompt; a fix round on the same task keeps the session.
+- **How, for opencode: quit by pid, then start again.**
+  1. Take the agent's pane from herdr (`agent list`).
+  2. Take its `opencode` pid from `pane.process_info`.
+  3. Send `SIGTERM`.
+  4. Wait for the idle shell.
+  5. `agent start` with the same name in the same pane.
+
+  Measured: only that worker exits (0.5 s), the old session stays in opencode's history, and the new one is `idle` after 3.9 s. **No keystrokes and no typed commands.**
+- **Rejected: `DELETE /api/session/<id>`.** It does reset just that one TUI, but it erases the session's history (the audit trail of the task), and herdr keeps reporting the deleted id until the next prompt. opencode's API has no per-TUI "new session" or "quit": `tui.*` commands are server-to-TUI events, matched by directory, not callable.
+- **Behind an interface.** Each agent kind implements `AgentSession` (`specs/herdr.md`, build step 3); opencode is the first. Kinds without one fall back to quit by pid and `agent start`.
+- **Later, by session id:** opencode accepts prompts through `POST /api/session/<id>/prompt`, and herdr sees the turn as `working → idle` (measured). Its context size is the last assistant message's `tokens` in `GET /api/session/<id>/context`. Both need the session id, which herdr learns only after the first prompt of a fresh session. **Open:** starting opencode with `--session <id>` so the id is known up front (not tried).
+
 ## Phases
 
 0. **herdr session up.** `crates/herdr`, `specdev ws up|down|status`, and `specdev agent` commands (build order in `specs/herdr.md`; Rust, no shell scripts); move the specdev repo off rmux; the orchestrator drives one coder on one real task (0048 or 0047). Log every place it wasted tokens or needed the operator.
