@@ -88,5 +88,7 @@ fn kind(error: &Error) -> &'static str {
         Error::Diagnostic(_) => "diagnostic",
         Error::CheckFailed(_) => "check_failed",
         Error::Service(_) => "service",
+        #[cfg(feature = "herdr")]
+        Error::Herdr(_) => "herdr",
     }
 }

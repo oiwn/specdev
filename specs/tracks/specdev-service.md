@@ -38,7 +38,7 @@ Goal: 0.5 is on crates.io and tagged.
 - [ ] Commit the working tree.
 - [ ] `cargo publish -p specdev-api`, then `-p specdev-server`, then `-p specdev`; tag `v0.5.0`.
 - Release notes: `specdev stats` now needs a running server (`specdev service start`); the `decide-metal` cargo feature is gone (Metal is automatic on Apple Silicon); new `specdev track` and `specdev service start|stop`.
-- `website/content/docs/` still describes the MCP era; refresh it before the Pages deploy.
+- Website: docs refresh and the first Pages deploy are task 0047.
 
 ### after 0.5 — from logs
 

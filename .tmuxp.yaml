@@ -10,18 +10,18 @@ windows:
     start-directory: ./
     panes:
       - shell_command:
-        - hx
+        - specdev tui
   - window_name: agent
     start-directory: ./
     panes:
       - shell_command:
         - opencode
-  - window_name: cmd
+  - window_name: code
     start-directory: ./
     panes:
       - shell_command:
-        - eza --long
-  - window_name: cmd2
+        - hx
+  - window_name: cmd1
     panes:
       - shell_command:
         - eza --long

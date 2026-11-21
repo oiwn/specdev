@@ -25,6 +25,8 @@ mod track;
 mod trust;
 mod tui;
 mod vcs;
+#[cfg(feature = "herdr")]
+mod ws;
 
 use output::Format;
 
@@ -46,6 +48,10 @@ enum Error {
     #[cfg_attr(not(feature = "service"), allow(dead_code))]
     #[error("{0}")]
     Service(String),
+    /// herdr is unreachable or answered with an error (`specdev ws`).
+    #[cfg(feature = "herdr")]
+    #[error("{0}")]
+    Herdr(String),
 }
 
 #[derive(Parser)]
@@ -136,6 +142,12 @@ enum Commands {
     /// ({"state": "...", "questions": {...}}), probabilities on stdout
     #[cfg(feature = "service")]
     Decide,
+    /// The herdr workspace described by .ws.ron
+    #[cfg(feature = "herdr")]
+    Ws {
+        #[command(subcommand)]
+        command: ws::WsCommands,
+    },
 }
 
 #[cfg(feature = "service")]
@@ -334,6 +346,8 @@ fn main() {
         },
         #[cfg(feature = "service")]
         Commands::Decide => service::decide(format),
+        #[cfg(feature = "herdr")]
+        Commands::Ws { command } => ws::run(command, format),
     };
     call.finish(result.as_ref().err());
     if let Err(e) = result {

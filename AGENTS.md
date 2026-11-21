@@ -18,6 +18,7 @@ task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
 
 - **A tool for agents, not an orchestrator.** specdev never launches agents, never creates branches, commits, or PRs, and never generates text with a model: the opt-in `decide` cargo feature (off by default) runs a local decision model in-process and returns probabilities only. Git is only ever read, by calling the `git` CLI — no `git2`/`gix` bindings.
 - **Agent-agnostic.** No code or docs may assume a specific agent, harness, or CI.
+- **Exception: the herdr workspace.** Behind the `herdr` cargo feature (on by default), `specdev ws up` starts the project's herdr session and the agents listed in `.ws.ron`, and `ws down` closes them. That feature is the one place specdev launches agents and assumes a harness (herdr); the core stays agent-agnostic. Design: `specs/herdr.md`, `specs/swarm.md`.
 - **Runs no project commands.** specdev never executes tests, lints, or builds; the agent does and records the result (ticked Acceptance boxes).
 - **Platforms: macOS first, then Linux.** No Windows support; don't add Windows-specific code paths.
 - **Structured state goes through commands; prose stays agent-edited.** Commands rewrite only what they own (frontmatter, `## Log`, generated indexes) and must keep the rest of a file byte-for-byte.

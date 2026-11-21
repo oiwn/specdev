@@ -14,13 +14,14 @@ State: in progress
 
 Active track: `specs/tracks/specdev-service.md` (plan, decisions, and units live there). Contract: `specs/binaries.md`.
 
-New track: `specs/tracks/insights.md` — skill/CLI friction fixes from the `~/.specdev` call-log analysis (failure evidence at its top). TUI milestone 1 (0043) is done; search, task-state pane, and dashboard views are later tasks.
+New track: `specs/tracks/insights.md` — skill/CLI friction fixes from the `~/.specdev` call-log analysis (failure evidence at its top). TUI milestone 1 (0043) is done, plus direct fixes since (paging, pane arrows, remark edit/delete); milestone 2 is draft 0045, under operator review; the tui-realm refactor (draft 0048) goes before it. Website deploy to GitHub Pages is draft 0047. Swarm design: `specs/swarm.md`; herdr was verified hands-on (`specs/herdr.md`, Hands-on results), and build steps 1–2 are built: 0049 (herdr client), 0050 (`.ws.ron` + `ws status`), 0051 (`ws up|down`), all in approval.
 
 ## Open
 
 - Check that the names `specdev-api` and `specdev-server` are free on crates.io before publishing.
 - Release notes must name the breaking changes: `specdev stats` needs a running server; the `decide-metal` cargo feature is gone.
-- `website/content/docs/` still describes the MCP era; refresh it before a Pages deploy.
+- The website was never deployed (404) and its check fails on the removed `docs/mcp.md`; 0047 covers the fix, a docs refresh, and the experimental note on the decision model.
+- Symposium's plugin sync rewrites `.agents/skills/specdev` without `references/`, so `check` reports the local skill stale; `specdev skill install --local` restores it until the next sync.
 - Remove the stale `specdev` MCP server entry from the operator's Claude Code config (it fails to connect).
 - Run `cargo agents sync` to review agent plugins after the dependency changes.
 - Review the track e2e test appended to `crates/cli/tests/cli.rs` (added with a shell heredoc, not the edit tool).
@@ -34,4 +35,4 @@ New ideas for the track go here; "refresh the track" moves them into the track f
 
 ## Next
 
-Operator: review and commit (0043 and 0044 closed), then publish 0.5 (specdev-service track unit "publish 0.5 — operator"). Agent: work the insights track's first unit, "skill close-out recipes".
+Operator: accept 0049–0051 (`cargo install --path crates/cli`, then the manual checks: `specdev ws up` in a real terminal, `ws down`, `ws status`), and commit them. Then review drafts 0045 (answered remarks), 0048 (tui-realm refactor), and 0047 (approval string proposed), review and commit (0043 and 0044 closed), then publish 0.5 (specdev-service track unit "publish 0.5 — operator"). Agent: work the insights track's first unit, "skill close-out recipes".

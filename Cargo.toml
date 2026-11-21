@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/api", "crates/cli", "crates/server"]
+members = ["crates/api", "crates/cli", "crates/herdr", "crates/server"]
 default-members = ["crates/cli"]
 resolver = "3"
 

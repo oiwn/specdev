@@ -4,7 +4,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Architecture
 
-- `crates/cli/src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `tui`, `skill`, `task`, `track`, and with the `service` feature `service`, `stats`, `decide`; global `--format text|json|toon`; crate-level `Error`.
+- `crates/cli/src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `tui`, `skill`, `task`, `track`, with the `service` feature `service`, `stats`, `decide`, and with the `herdr` feature `ws`; global `--format text|json|toon`; crate-level `Error`.
 - `crates/cli/src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
 - `crates/cli/src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
 - `crates/cli/src/output.rs` — `Format` and the `Report` trait; renders commands as text, JSON, or TOON.
@@ -23,6 +23,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - `crates/cli/src/track.rs` — tracks (`specs/tracks/*.md`, plain Markdown, no frontmatter): parse through `md`, `with_checkpoint` (the only write, `## Checkpoints` only), `track-section` diagnostics.
   - `crates/cli/src/track/cmd.rs` — `track new|list|show|checkpoint`; a day's checkpoints of one track share one CHANGELOG entry while it is the newest.
 - `crates/cli/src/service.rs` — the server client commands: `service start|stop|status`, `decide`, and `presence` for `status`; `service/client.rs` is the std-only HTTP client.
+- `crates/cli/src/ws.rs` — `specdev ws` (default `herdr` feature): the herdr workspace from `.ws.ron`. `ws/config.rs` (model, validation, pane labels and env per leaf), `ws/status.rs` (`.ws.ron` next to one `session.snapshot`), `ws/up.rs` (fresh build: layout per tab, typed commands, agents launched then settled, attach by `exec`), `ws/down.rs` (one `workspace.close`). herdr quirks (argv commands close their pane, `layout.apply` takes a tab or a workspace, socket `agent.start` returns while pending): `specs/herdr.md` Gotchas.
 - `crates/cli/src/stats.rs` — `specdev stats [paths...]`: asks the server for raw per-fn metrics and flags hotspots against `[stats.rust]`; signal only.
 - `crates/cli/src/vcs.rs` — changed files from the `git` CLI (read-only).
 - `crates/cli/src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
@@ -34,6 +35,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - `crates/cli/src/list.rs` — `list` and `list --stats`.
 - `crates/cli/src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
 - `skills/SKILL.md` — the shipped skill; `references/examples.md` — bundled examples.
+- `crates/herdr` (`specdev-herdr`) — blocking client for herdr's Unix-socket API, protocol 22 (`specs/herdr.md`): socket resolution (`socket.rs`), one connection per request (`client.rs`), typed params and results (`types.rs`), `Error` keeping herdr's error code (`error.rs`), detached `herdr --session <name> server` start (`server.rs`). Live test: `cargo test -p specdev-herdr -- --ignored`.
 - `crates/api` (`specdev-api`) — the CLI/server contract: v1 bodies and route paths (`v1.rs`), `~/.specdev` and socket paths plus root-relative path checks (`paths.rs`), trusted roots and project resolution (`trust.rs`).
 - `crates/server` (`specdev-server`) — independently versioned service on a user-only Unix socket: `server.rs` (commands, env, socket bind/stale cleanup/shutdown), `http.rs` (axum `/v1` routes, error bodies), `worker.rs` (bounded queue, one inference thread), `store.rs` (the cache: plain in-memory maps per project), `code.rs` (syn stats engine, file walk, per-file cache by mtime + size), `decide.rs` (TinyJev/Candle). Metal is compiled in and the default on Apple Silicon; CPU elsewhere.
 - `crates/cli/tests/cli.rs` — end-to-end binary tests.
@@ -68,6 +70,7 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 Keep the tree small; justify any addition in the change that adds it.
 
 - `comrak` (defaults off) — Markdown AST with source positions; never used to re-render.
+- `ron` 0.12 (`herdr` feature) — parses `.ws.ron`; with `specdev-herdr` measured +256 KB on the release binary (2.72 → 2.98 MB). Rejected: TOML/YAML (the file already exists in RON).
 - `ratatui` 0.30 (+ its crossterm backend) — `specdev tui` only; measured +289 KB on the release binary (2.28 → 2.57 MB). Rejected: `cursive` (bigger tree, backend abstraction we don't need), hand-rolled crossterm rendering (the viewer's panes want widgets and layout), `notify`/`tui-textarea` (mtime polling and a one-line editor are smaller than any crate).
 - `serde` + `toml` (config), `serde_json` (JSON), `toon-format` (TOON, defaults off — its `cli` feature pulls clap, ratatui, syntect).
 - `chrono` (`clock`, `std`) — local dates.

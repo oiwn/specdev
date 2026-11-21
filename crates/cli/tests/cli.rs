@@ -28,6 +28,11 @@ fn isolated(program: &str, cwd: &Path) -> Command {
         // Never write to the real ~/.specdev; call-log tests opt back in.
         .env("SPECDEV_CALL_LOG", "0")
         .env_remove("SPECDEV_SESSION")
+        // herdr's config dir moves into the tempdir, so `specdev ws` never
+        // reaches a real herdr session.
+        .env("XDG_CONFIG_HOME", cwd.join("xdg"))
+        .env_remove("HERDR_SOCKET_PATH")
+        .env_remove("HERDR_SESSION")
         .current_dir(cwd);
     cmd
 }
@@ -2624,4 +2629,97 @@ fn tui_is_text_only_and_needs_specs() {
     let (_, err, code) = run(tmp.path(), &["tui", "--format", "toon"]);
     assert_eq!(code, 1);
     assert!(err.contains("does not support --format"), "{err}");
+}
+
+/// `specdev ws` exists only with the `herdr` feature (on by default).
+#[cfg(feature = "herdr")]
+mod ws {
+    use super::*;
+
+    const WS_RON: &str = r#"(
+    session: "wstest",
+    tabs: [
+        (label: "spec", layout: Cmd("specdev tui")),
+        (label: "crew", focus: true, layout: Split(Right, 0.5,
+            Agent(name: "orch", kind: "claude"),
+            Agent(name: "coder", kind: "opencode"),
+        )),
+    ],
+)"#;
+
+    /// `ws` needs a `.ws.ron`; the message says what the file is for.
+    #[test]
+    fn ws_status_without_ws_ron() {
+        let tmp = TempDir::new().unwrap();
+        let (_, err, code) = run(tmp.path(), &["ws", "status"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("no .ws.ron"), "{err}");
+    }
+
+    /// Syntax errors carry a position; the old rmux format names its stray field.
+    #[test]
+    fn ws_status_with_invalid_ws_ron() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join(".ws.ron"),
+            "(\n  session: \"s\",\n  tabs: [ oops ],\n)",
+        )
+        .unwrap();
+        let (_, err, code) = run(tmp.path(), &["ws", "status"]);
+        assert_eq!(code, 1);
+        assert!(err.contains(".ws.ron:3:"), "{err}");
+
+        fs::write(
+            tmp.path().join(".ws.ron"),
+            r#"(session: "s", windows: [(name: "a", commands: ["x"])])"#,
+        )
+        .unwrap();
+        let (_, err, code) = run(tmp.path(), &["ws", "status"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("windows"), "{err}");
+    }
+
+    /// No herdr server for the session (the config dir is a tempdir): a normal
+    /// report, exit 0, in text and JSON.
+    #[test]
+    fn ws_status_of_a_stopped_session() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(".ws.ron"), WS_RON).unwrap();
+        let (out, err, code) = run(tmp.path(), &["ws", "status"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.starts_with("session wstest: stopped"), "{out}");
+
+        let (out, _, code) = run(tmp.path(), &["ws", "status", "--format", "json"]);
+        assert_eq!(code, 0);
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["running"], false);
+        assert_eq!(json["tabs"][1]["panes"][1]["label"], "coder");
+    }
+
+    /// `up` on a stopped session starts herdr; without the binary it fails
+    /// cleanly and names the override.
+    #[test]
+    fn ws_up_without_herdr_fails_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(".ws.ron"), WS_RON).unwrap();
+        let missing = tmp.path().join("no-herdr");
+        let (out, err, code) = run_env(
+            tmp.path(),
+            &["ws", "up", "--no-attach"],
+            &[("SPECDEV_HERDR_BIN", &missing)],
+        );
+        assert_eq!(code, 1, "{out}");
+        assert!(err.contains("not found"), "{err}");
+        assert!(err.contains("SPECDEV_HERDR_BIN"), "{err}");
+    }
+
+    /// `down` with no server running: nothing to close, exit 0.
+    #[test]
+    fn ws_down_of_a_stopped_session() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(".ws.ron"), WS_RON).unwrap();
+        let (out, err, code) = run(tmp.path(), &["ws", "down"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("stopped; nothing to close"), "{out}");
+    }
 }
