@@ -1,6 +1,6 @@
 ---
 id: 0049-herdr-client
-status: approval
+status: done
 scope: [crates/herdr, Cargo.toml, Cargo.lock]
 created: 2026-11-21
 source: operator 2026-11-21: herdr build step 1 (specs/herdr.md)
@@ -83,3 +83,5 @@ Self-review of the diff against Plan and scope (same session; a fresh-session re
 - 2026-11-22 advance in-progress/implement → in-progress/verify
 - 2026-11-22 advance in-progress/verify → in-progress/review
 - 2026-11-22 advance in-progress/review → approval
+- 2026-11-22 approved: Accepted 0049, 0050, 0051: specdev-herdr client crate for herdr protocol 22; the .ws.ron model and specdev ws status behind the default herdr feature; specdev ws up|down with this repo's .ws.ron in the new format and the AGENTS.md exception.
+- 2026-11-22 advance approval → done

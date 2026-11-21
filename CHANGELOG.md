@@ -11,6 +11,21 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-22 — ws up down
+
+- `specdev ws up|down` build the herdr workspace from `.ws.ron` with the crew running, and tear it down; the repo moves off rmux.
+- Task `0051-ws-up-down`; source: operator 2026-11-21: herdr build step 2, part 2 (specs/herdr.md)
+
+## 2026-11-22 — ws config status
+
+- `.ws.ron` model with validation, and `specdev ws status` comparing it with the live herdr session, behind the default `herdr` feature.
+- Task `0050-ws-config-status`; source: operator 2026-11-21: herdr build step 2, part 1 (specs/herdr.md)
+
+## 2026-11-22 — herdr client
+
+- `crates/herdr` (`specdev-herdr`): a blocking Unix-socket client for herdr protocol 22 with typed calls, typed errors, and a detached server start.
+- Task `0049-herdr-client`; source: operator 2026-11-21: herdr build step 1 (specs/herdr.md)
+
 ## 2026-11-19 — markdown for humans
 
 - Readable specs: the skill now tells agents to format actively (bold key words, lead-in labels, inline code, italics, links, page structure, long-bullet spacing), and `specdev tui` now renders inline styles with the Markdown syntax hidden, numbered lists, nested items as their own rows, and blank lines between bullets.

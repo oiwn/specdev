@@ -1,6 +1,6 @@
 ---
 id: 0050-ws-config-status
-status: approval
+status: done
 scope: [crates/cli/src/ws.rs, crates/cli/src/ws, crates/cli/src/main.rs, crates/cli/Cargo.toml, Cargo.lock, crates/cli/tests/cli.rs, crates/cli/src/calllog.rs]
 created: 2026-11-21
 source: operator 2026-11-21: herdr build step 2, part 1 (specs/herdr.md)
@@ -31,7 +31,7 @@ depends: [0049-herdr-client]
 
 ## Manual checks
 
-- [ ] `specdev ws status` against the operator's running `specdev` herdr session reads sensibly in text and `--format toon` — user: "…"
+- [x] `specdev ws status` against the operator's running `specdev` herdr session reads sensibly in text and `--format toon` — user: pasted the text report (all 5 tabs, crew agents idle) and the "workspace specdev: missing" report after `ws down`; agent: ran `specdev ws status --format toon` on the rebuilt session (w2), all tabs and panes listed, no extra panes
 
 ## Context
 
@@ -81,3 +81,5 @@ Self-review of the diff against Plan and scope (same session).
 - 2026-11-22 advance in-progress/implement → in-progress/verify
 - 2026-11-22 advance in-progress/verify → in-progress/review
 - 2026-11-22 advance in-progress/review → approval
+- 2026-11-22 approved: Accepted 0049, 0050, 0051: specdev-herdr client crate for herdr protocol 22; the .ws.ron model and specdev ws status behind the default herdr feature; specdev ws up|down with this repo's .ws.ron in the new format and the AGENTS.md exception.
+- 2026-11-22 advance approval → done

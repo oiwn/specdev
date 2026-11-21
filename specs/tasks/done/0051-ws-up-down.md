@@ -1,6 +1,6 @@
 ---
 id: 0051-ws-up-down
-status: approval
+status: done
 scope: [crates/cli/src/ws.rs, crates/cli/src/ws, crates/cli/tests/cli.rs, .ws.ron, AGENTS.md]
 created: 2026-11-21
 source: operator 2026-11-21: herdr build step 2, part 2 (specs/herdr.md)
@@ -31,8 +31,8 @@ depends: [0050-ws-config-status]
 
 ## Manual checks
 
-- [ ] In a real terminal: `specdev ws up` from this repo builds the layout with the crew running and attaches; a second `up` only attaches — user: "…"
-- [ ] `specdev ws down` stops the agents and closes the workspace without touching other herdr sessions — user: "…"
+- [x] In a real terminal: `specdev ws up` from this repo builds the layout with the crew running and attaches; a second `up` only attaches — user: "ok it works i'm in session and layout is great", "second ws up - works fine"
+- [x] `specdev ws down` stops the agents and closes the workspace without touching other herdr sessions — user: pasted `ws down` ("closed workspace specdev (w1); herdr session specdev keeps running") and the following `ws status` ("workspace specdev: missing"); "ok i up again no problems"
 
 ## Context
 
@@ -81,3 +81,5 @@ Self-review of the diff against Plan and scope (same session).
 - 2026-11-22 advance in-progress/implement → in-progress/verify
 - 2026-11-22 advance in-progress/verify → in-progress/review
 - 2026-11-22 advance in-progress/review → approval
+- 2026-11-22 approved: Accepted 0049, 0050, 0051: specdev-herdr client crate for herdr protocol 22; the .ws.ron model and specdev ws status behind the default herdr feature; specdev ws up|down with this repo's .ws.ron in the new format and the AGENTS.md exception.
+- 2026-11-22 advance approval → done
