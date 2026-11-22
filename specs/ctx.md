@@ -14,7 +14,7 @@ State: in progress
 
 Active track: `specs/tracks/specdev-service.md` (plan, decisions, and units live there). Contract: `specs/binaries.md`.
 
-New track: `specs/tracks/insights.md` — skill/CLI friction fixes from the `~/.specdev` call-log analysis (failure evidence at its top). TUI milestone 1 (0043) is done, plus direct fixes since (paging, pane arrows, remark edit/delete); milestone 2 is draft 0045, under operator review; the tui-realm refactor (draft 0048) goes before it. Website deploy to GitHub Pages is draft 0047. Swarm design: `specs/swarm.md`; herdr was verified hands-on (`specs/herdr.md`, Hands-on results), build steps 1–2 are done (0049–0051, `specdev ws up|down|status`); this repo now runs on herdr. Next herdr step: 3, `specdev agent …` (`specs/herdr.md` Build order).
+New track: `specs/tracks/insights.md` — skill/CLI friction fixes from the `~/.specdev` call-log analysis (failure evidence at its top). TUI milestone 1 (0043) is done, plus direct fixes since (paging, pane arrows, remark edit/delete); milestone 2 is draft 0045, under operator review; the tui-realm refactor (draft 0048) goes before it. Website deploy to GitHub Pages is draft 0047. Swarm design: `specs/swarm.md`; herdr was verified hands-on (`specs/herdr.md`, Hands-on results), build steps 1–3 are done (0049–0053); this repo runs on herdr, and the orchestrator drives the crew with the `herdr` CLI (no `specdev agent` commands; 0054 dropped). Next herdr step: 4, the orchestrator and crew skills (`specs/herdr.md` Build order).
 
 ## Open
 

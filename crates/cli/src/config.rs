@@ -90,6 +90,7 @@ length_warn = 60
 
 # [tui]
 # confirm_delete = true        # ask y/n before `d` deletes a ^^^ remark
+# confirm_quit = true          # ask y/n before `q` or Esc quits
 
 # [tui.palette]
 # Colors for `specdev tui`: names (yellow, light red, dark gray, ...) or
@@ -128,6 +129,8 @@ pub struct Tui {
     pub palette: Palette,
     /// Ask y/n before `d` deletes a `^^^` remark.
     pub confirm_delete: bool,
+    /// Ask y/n before `q` or Esc quits.
+    pub confirm_quit: bool,
 }
 
 impl Default for Tui {
@@ -178,6 +181,7 @@ impl Default for Palette {
 struct RawTui {
     palette: RawPalette,
     confirm_delete: Option<bool>,
+    confirm_quit: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -201,6 +205,7 @@ impl From<RawTui> for Tui {
         Self {
             palette: Palette::from(raw.palette),
             confirm_delete: raw.confirm_delete.unwrap_or(true),
+            confirm_quit: raw.confirm_quit.unwrap_or(true),
         }
     }
 }
@@ -596,6 +601,23 @@ mod tests {
                 .unwrap()
                 .tui
                 .confirm_delete
+        );
+    }
+
+    #[test]
+    fn tui_confirm_quit_defaults_on() {
+        assert!(Config::default().tui.confirm_quit);
+        assert!(
+            Config::parse("[tui.palette]\nremark = \"red\"\n")
+                .unwrap()
+                .tui
+                .confirm_quit
+        );
+        assert!(
+            !Config::parse("[tui]\nconfirm_quit = false\n")
+                .unwrap()
+                .tui
+                .confirm_quit
         );
     }
 

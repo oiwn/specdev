@@ -14,7 +14,7 @@ Design draft from the operator session 2026-11-21 (planning only, nothing built)
 
 - **No worktrees for now.** One coder edits the main checkout; the tester never edits source. Worktrees go to `specs/ideas.md` (see "Later").
 - **herdr is the agent runtime and the visible workspace.** It replaces rmux for this project first. Details: `specs/herdr.md`.
-- **specdev manages herdr.** It builds the session from `.ws.ron` and starts, prompts, stops, and restarts agents; the orchestrator drives the crew through `specdev agent …`. The "specdev never launches agents" principle is relaxed; `AGENTS.md` (Design principles) and `specs/factory.md` (Direction) need updating when this is built.
+- **specdev builds the workspace; herdr runs the agents.** `specdev ws up` builds the session from `.ws.ron` and starts the crew (the `herdr` feature exception in `AGENTS.md`). After that, the orchestrator drives the agents with the `herdr` CLI directly; specdev has no `agent` commands (operator 2026-11-22, 0054 dropped). Recipes: `skills/orchestrator/SKILL.md`.
 - **Local TinyJev is dropped.** It was weak for general use, Candle is a heavy dependency, and the 0.6B model held about 1.2 GB of memory for little value. Decisions go to cloud Jev through a backend interface.
 - **The coordination store is SurrealDB in the cloud** (free tier), reachable from Surrealist or Studio. The CLI keeps no database dependency; only the server holds a client.
 - **No polling.** Agents never poll the database or each other. herdr carries the wake-up signal; the store is touched only when an agent posts or reads after waking.
@@ -41,7 +41,7 @@ Tabs follow today's `.ws.ron`, with its second tab (a single opencode today) bec
 
 ## herdr
 
-herdr hosts the agents and the operator's tabs; specdev manages it (`specdev ws up|down|status` from `.ws.ron`, `specdev agent …`). Research, gotchas, the client crate, the session file format, and the commands live in `specs/herdr.md`.
+herdr hosts the agents and the operator's tabs; specdev builds and closes the workspace (`specdev ws up|down|status` from `.ws.ron`), and the orchestrator drives the agents through the `herdr` CLI. Research, gotchas, the client crate, the session file format, and the commands live in `specs/herdr.md`.
 
 ## Mailbox and audit — SurrealDB (research next)
 
@@ -105,25 +105,25 @@ Split per project:
 
 ## Context lifetime
 
-Long-running agents accumulate context across tasks: after one task each, coder held 47.3K and tester 56.2K. Decided in task [0053](tasks/0053-agent-context-and-tui-quit.md) from measurements on a stand; the facts are in `specs/herdr.md` (Context resets).
+Long-running agents accumulate context across tasks: after one task each, coder held 47.3K and tester 56.2K. Decided in task [0053](tasks/done/0053-agent-context-and-tui-quit.md) from measurements on a stand; the facts are in `specs/herdr.md` (Context resets).
 
 - **Orchestrator: operator-managed for now** (2026-11-22). The operator compacts or clears it by hand while tuning the workflow; specdev builds nothing for it yet.
-- **Workers: a fresh session at each new task.** `specdev agent assign` gives the worker a new session before the prompt; a fix round on the same task keeps the session.
-- **How, for opencode: quit by pid, then start again.**
-  1. Take the agent's pane from herdr (`agent list`).
-  2. Take its `opencode` pid from `pane.process_info`.
-  3. Send `SIGTERM`.
-  4. Wait for the idle shell.
-  5. `agent start` with the same name in the same pane.
+- **Workers: a fresh session at each new task.** A fix round on the same task keeps the session.
+- **How: herdr's prompt plus the agent's own commands; no specdev machinery for now** (operator 2026-11-22, after the live tries). The orchestrator calls the `herdr` CLI directly:
+  - **new task:** `herdr agent prompt <name> "/new"` gives a fresh session in a few seconds. No model turn runs, so herdr never reports `working`: wait for `idle`, not for `working`. herdr keeps showing the old session id until the next prompt.
+  - **long fix round:** `herdr agent prompt <name> "/compact"` keeps a summary; `working → done` in 4.8 s on the live coder, same session id.
+  - **Only real command names:** opencode 2.3.2 has no `/clear`. Typed through herdr, it reached the model as the chat text `/new/clear` (mangled by the slash autocomplete) and cost a turn. Use `/new` and `/compact` only.
+- **Fallback, measured:** quit the agent's `opencode` pid (`SIGTERM`, the pid from `pane.process_info`), wait until the name has left `agent list`, then `agent start` with the same name and pane: about 4 s, the old session kept in opencode's history.
+- **Rejected:**
+  - **`DELETE /api/session/<id>`:** it resets one TUI but erases the session's history.
+  - **A worker clearing itself:** a worker deleting its own session only cut off its turn.
 
-  Measured: only that worker exits (0.5 s), the old session stays in opencode's history, and the new one is `idle` after 3.9 s. **No keystrokes and no typed commands.**
-- **Rejected: `DELETE /api/session/<id>`.** It does reset just that one TUI, but it erases the session's history (the audit trail of the task), and herdr keeps reporting the deleted id until the next prompt. opencode's API has no per-TUI "new session" or "quit": `tui.*` commands are server-to-TUI events, matched by directory, not callable.
-- **Behind an interface.** Each agent kind implements `AgentSession` (`specs/herdr.md`, build step 3); opencode is the first. Kinds without one fall back to quit by pid and `agent start`.
+  opencode's API has no callable per-TUI "new session" or "quit": `tui.*` commands are server-to-TUI events.
 - **Later, by session id:** opencode accepts prompts through `POST /api/session/<id>/prompt`, and herdr sees the turn as `working → idle` (measured). Its context size is the last assistant message's `tokens` in `GET /api/session/<id>/context`. Both need the session id, which herdr learns only after the first prompt of a fresh session. **Open:** starting opencode with `--session <id>` so the id is known up front (not tried).
 
 ## Phases
 
-0. **herdr session up.** `crates/herdr`, `specdev ws up|down|status`, and `specdev agent` commands (build order in `specs/herdr.md`; Rust, no shell scripts); move the specdev repo off rmux; the orchestrator drives one coder on one real task (0048 or 0047). Log every place it wasted tokens or needed the operator.
+0. **herdr session up.** Done: `crates/herdr` and `specdev ws up|down|status`; the specdev repo is off rmux. The orchestrator drove coder and tester through the `herdr` CLI on 0052 and 0053 (`specs/herdr.md`, Phase 0 trial).
 1. **Tester and stand runner,** per-project `~/.specdev` layout, `SPECDEV_SESSION` per role, opencode versus Pi.
 2. **Routing and parallel tasks:** `kind` and `complexity`, several in-progress tasks with disjoint scopes, `task claim|release`.
 3. **Mailbox and audit** on SurrealDB, after the research session.

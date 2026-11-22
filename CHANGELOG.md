@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-22 — agent context and tui quit
+
+- Agent context reset decided and measured (orchestrator operator-managed; opencode workers fresh per task with `herdr agent prompt <name> "/new"`, `/compact` for long rounds), and `specdev tui` asks y/n before `q` or Esc quits, behind `[tui] confirm_quit`.
+- Task `0053-agent-context-and-tui-quit`; source: operator 2026-11-22: agent context handling (specs/swarm.md, Context lifetime) + roadmap TUI quit confirmation
+
 ## 2026-11-22 — ws up progress
 
 - `specdev ws up` shows its steps live on a terminal, with a counting wait line per settling agent; JSON, TOON, and piped output are unchanged.

@@ -4,7 +4,7 @@
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -15,7 +15,8 @@ use crate::md::{DocKind, InlineSpan, Marker};
 use crate::task::Status;
 
 use super::browser::Group;
-use super::{App, Focus};
+use super::doc::remark_text;
+use super::{App, Focus, Pending, short};
 
 pub fn draw(f: &mut Frame, app: &App) {
     let [main, notice_area] =
@@ -34,6 +35,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(composer) = &app.composer {
         draw_composer(f, f.area(), composer, app);
     }
+    draw_confirm(f, f.area(), app);
     if app.help {
         draw_help(f, f.area());
     }
@@ -630,11 +632,12 @@ fn wrap_chars(text: &str, width: usize) -> Vec<String> {
 
 fn draw_notice(f: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
-    let hint = match &app.composer {
-        Some(c) if c.edit.is_some() => "Enter save · Esc keeps the draft",
-        Some(_) => "Enter add · Esc keeps the draft",
-        None if app.confirm.is_some() => "y delete · any other key keeps it",
-        None => match app.focus {
+    let hint = match (&app.composer, &app.confirm) {
+        (Some(c), _) if c.edit.is_some() => "Enter save · Esc keeps the draft",
+        (Some(_), _) => "Enter add · Esc keeps the draft",
+        (None, Some(Pending::Delete(..))) => "y delete · n or Esc keeps it",
+        (None, Some(Pending::Quit)) => "y quit · n or Esc stays",
+        (None, None) => match app.focus {
             Focus::Browser => {
                 "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/t/s · d done · q quit · ? help"
             }
@@ -657,8 +660,51 @@ fn draw_notice(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(line), area);
 }
 
+/// A pending confirmation, drawn over everything else: the notice bar's
+/// hint is easy to miss, the same box serves quit and delete, and only `y`,
+/// `n` and Esc answer it.
+fn draw_confirm(f: &mut Frame, area: Rect, app: &App) {
+    let Some(pending) = &app.confirm else { return };
+    let theme = &app.theme;
+    let (title, question) = match pending {
+        Pending::Quit => (" quit ", "Quit specdev tui?".to_string()),
+        Pending::Delete(_, original) => (
+            " delete remark ",
+            format!("Delete \"^^^ {}\"?", short(remark_text(original))),
+        ),
+    };
+    let popup = centered(area, 40, 5);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme.dialog)
+        .padding(Padding::horizontal(1))
+        .title(title)
+        .title_style(theme.dialog.bold());
+    let inner = block.inner(popup);
+    f.render_widget(Clear, popup);
+    f.render_widget(block, popup);
+    let key = |ch: &str, label: &str, style: Style| {
+        [
+            Span::styled(ch.to_string(), style.bold()),
+            Span::styled(label.to_string(), style),
+        ]
+    };
+    let mut keys = Vec::new();
+    keys.extend(key("y", " yes", theme.checkbox_done));
+    keys.push(Span::raw("   "));
+    keys.extend(key("n", " no", theme.remark));
+    keys.push(Span::raw("   "));
+    keys.push(Span::styled("esc cancel", theme.muted));
+    let text = vec![
+        Line::styled(question, theme.heading),
+        Line::raw(""),
+        Line::from(keys),
+    ];
+    f.render_widget(Paragraph::new(text).alignment(Alignment::Center), inner);
+}
+
 fn draw_help(f: &mut Frame, area: Rect) {
-    let popup = centered(area, 60, 24);
+    let popup = centered(area, area.width * 60 / 100, 24);
     let text = vec![
         Line::raw(""),
         Line::styled("specdev tui", Style::new().bold()),
@@ -675,7 +721,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::raw("  d          files: fold done · view: delete a remark"),
         Line::raw("  r / t / s  jump to tracks / tasks / specs"),
         Line::raw("  Esc        keep draft · leave list · back to files · quit"),
-        Line::raw("  q          quit"),
+        Line::raw("  q          quit: asks y / n (Ctrl-C quits at once)"),
         Line::raw(""),
         Line::raw("  moving the files cursor previews the file at once;"),
         Line::raw("  comment drafts survive Esc and reopen on the same target."),
@@ -689,8 +735,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(text).block(block), popup);
 }
 
-fn centered(area: Rect, percent_x: u16, height: u16) -> Rect {
-    let w = area.width * percent_x / 100;
+/// A centered box of a fixed width and height, clipped to `area`.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
     Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -715,7 +762,7 @@ mod tests {
     use crate::tui::doc::Doc;
     use crate::tui::input::Input;
     use crate::tui::theme::Theme;
-    use crate::tui::{Composer, Focus};
+    use crate::tui::{Composer, Focus, Pending};
     use ratatui::backend::TestBackend;
 
     fn app_with(doc: Doc) -> App {
@@ -744,6 +791,7 @@ mod tests {
             notice: String::new(),
             confirm: None,
             confirm_delete: true,
+            confirm_quit: true,
             help: false,
             quit: false,
         }
@@ -976,6 +1024,102 @@ mod tests {
             })
             .collect();
         (app, buffer, rows)
+    }
+
+    /// The rows `app` draws in a 70x20 terminal.
+    fn drawn(app: &App) -> (ratatui::buffer::Buffer, Vec<String>) {
+        let mut term = ratatui::Terminal::new(TestBackend::new(70, 20)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let rows = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        (buffer, rows)
+    }
+
+    fn doc() -> Doc {
+        Doc::from_content(
+            std::path::Path::new("specs/ctx.md"),
+            "# Current Task Context: x\n\na paragraph\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn quit_prompt_draws_a_centered_box() {
+        use ratatui::style::Modifier;
+        let mut app = app_with(doc());
+        app.confirm = Some(Pending::Quit);
+        let (buffer, rows) = drawn(&app);
+        let all = rows.join("\n");
+        assert!(all.contains(" quit "), "title missing: {all}");
+        assert!(all.contains("Quit specdev tui?"), "question missing");
+        assert!(
+            all.contains("y yes   n no   esc cancel"),
+            "key line missing"
+        );
+        // Rounded border, 40 columns wide, in the middle of the screen.
+        let top = rows.iter().find(|r| r.contains(" quit ")).expect("a box");
+        let left = top.chars().position(|c| c == '╭').unwrap();
+        let right = top.chars().position(|c| c == '╮').unwrap();
+        assert_eq!(right - left + 1, 40);
+        assert_eq!(left, (70 - 40) / 2);
+        // The question and the key line are centered in the box.
+        let question = rows
+            .iter()
+            .find(|r| r.contains("Quit specdev tui?"))
+            .unwrap();
+        let keys = rows.iter().find(|r| r.contains("esc cancel")).unwrap();
+        let gaps = |row: &str, text: &str| -> (usize, usize) {
+            let start = row[..row.find(text).unwrap()].chars().count();
+            let end = start + text.chars().count();
+            (start - (left + 2), (right - 1) - end)
+        };
+        let (qs, qe) = gaps(question, "Quit specdev tui?");
+        assert!(qs.abs_diff(qe) <= 1, "question not centered: {question:?}");
+        let (ks, ke) = gaps(keys, "y yes   n no   esc cancel");
+        assert!(ks.abs_diff(ke) <= 1, "keys not centered: {keys:?}");
+        // `y` and `n` carry their answer colors, `esc cancel` stays muted.
+        let y = cell_of(&buffer, &rows, "y yes");
+        assert!(y.modifier.contains(Modifier::BOLD));
+        assert_eq!(y.fg, app.theme.checkbox_done.fg.unwrap());
+        let n = cell_of(&buffer, &rows, "n no");
+        assert!(n.modifier.contains(Modifier::BOLD));
+        assert_eq!(n.fg, app.theme.remark.fg.unwrap());
+        assert_eq!(
+            cell_of(&buffer, &rows, "esc cancel").fg,
+            app.theme.muted.fg.unwrap()
+        );
+    }
+
+    #[test]
+    fn delete_prompt_draws_the_same_box_with_its_question() {
+        let mut app = app_with(doc());
+        app.confirm = Some(Pending::Delete(3, "  ^^^ second".to_string()));
+        let (_, rows) = drawn(&app);
+        let all = rows.join("\n");
+        assert!(all.contains(" delete remark "), "title missing: {all}");
+        assert!(all.contains("Delete \"^^^ second\"?"), "question missing");
+        assert!(
+            all.contains("y yes   n no   esc cancel"),
+            "key line missing"
+        );
+        assert!(rows.iter().any(|r| r.contains('╭')), "no box");
+    }
+
+    #[test]
+    fn no_pending_confirmation_draws_no_box() {
+        let app = app_with(doc());
+        let (_, rows) = drawn(&app);
+        let all = rows.join("\n");
+        assert!(!all.contains("Quit specdev tui?"));
+        assert!(!all.contains("y yes"));
+        assert!(!all.contains("delete remark"));
+        assert!(!rows.iter().any(|r| r.contains('╭')), "a box");
     }
 
     /// The cell where `needle` starts on the row that holds it.

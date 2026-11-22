@@ -37,6 +37,15 @@ pub enum Focus {
     Doc,
 }
 
+/// A pending confirmation, answered with `y`, `n`, or Esc: one slot, so a
+/// delete prompt and a quit prompt can never be open at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    /// Delete the `^^^` remark on this line, with its original text.
+    Delete(usize, String),
+    Quit,
+}
+
 /// The comment being written: which block it targets, the quoted line, and
 /// the one-line editor. Closed with Esc, the draft is kept and reopens with
 /// the same text when the same block is commented again.
@@ -77,10 +86,12 @@ pub struct App {
     /// Comment text kept across modal closes, keyed by the target span.
     pub draft: Option<(std::ops::RangeInclusive<usize>, Input)>,
     pub notice: String,
-    /// A delete waiting for `y`: the remark's line and its text.
-    pub confirm: Option<(usize, String)>,
+    /// A pending confirmation: a delete or a quit.
+    pub confirm: Option<Pending>,
     /// `[tui] confirm_delete`: ask before `d` deletes a remark.
     pub confirm_delete: bool,
+    /// `[tui] confirm_quit`: ask before `q` or Esc quits.
+    pub confirm_quit: bool,
     pub help: bool,
     pub quit: bool,
 }
@@ -111,6 +122,7 @@ pub fn run(root: &Path) -> Result<(), Error> {
         notice: String::new(),
         confirm: None,
         confirm_delete: config.tui.confirm_delete,
+        confirm_quit: config.tui.confirm_quit,
         help: false,
         quit: false,
         root: root.to_path_buf(),
@@ -159,22 +171,39 @@ impl App {
             self.help = false;
             return;
         }
-        if let Some((line, original)) = self.confirm.take() {
-            if key.code == event::KeyCode::Char('y') {
-                self.delete_remark(line, &original);
-            } else {
-                self.notice = "kept".to_string();
-            }
-            return;
-        }
+        // Ctrl-C and Ctrl-D cut through a pending prompt too.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, event::KeyCode::Char('c' | 'd'))
         {
             self.quit = true;
             return;
         }
+        if let Some(pending) = self.confirm.clone() {
+            match key.code {
+                event::KeyCode::Char('y') => {
+                    self.confirm = None;
+                    match pending {
+                        Pending::Delete(line, original) => {
+                            self.delete_remark(line, &original);
+                        }
+                        Pending::Quit => self.quit = true,
+                    }
+                }
+                event::KeyCode::Char('n') | event::KeyCode::Esc => {
+                    self.confirm = None;
+                    self.notice = match pending {
+                        Pending::Delete(..) => "kept".to_string(),
+                        Pending::Quit => "staying".to_string(),
+                    };
+                }
+                // While the box is open only its keys count: the panes
+                // behind it stay put, and the question waits.
+                _ => {}
+            }
+            return;
+        }
         match key.code {
-            event::KeyCode::Char('q') => self.quit = true,
+            event::KeyCode::Char('q') => self.start_quit(),
             event::KeyCode::Tab => {
                 self.focus = match self.focus {
                     Focus::Browser => Focus::Doc,
@@ -200,7 +229,7 @@ impl App {
                 } else if self.focus == Focus::Doc && self.doc.is_some() {
                     self.focus = Focus::Browser;
                 } else {
-                    self.quit = true;
+                    self.start_quit();
                 }
             }
             event::KeyCode::Up | event::KeyCode::Char('k') => {
@@ -603,6 +632,17 @@ impl App {
         }
     }
 
+    /// `q`, or Esc with nowhere left to go: quit after a y/n prompt unless
+    /// `[tui] confirm_quit = false`.
+    fn start_quit(&mut self) {
+        if self.confirm_quit {
+            self.notice = "quit? y / n".to_string();
+            self.confirm = Some(Pending::Quit);
+        } else {
+            self.quit = true;
+        }
+    }
+
     /// `d` in the view: delete the target's last `^^^`, after a y/n prompt
     /// unless `[tui] confirm_delete = false`.
     fn start_delete(&mut self) {
@@ -620,7 +660,7 @@ impl App {
         if self.confirm_delete {
             self.notice =
                 format!("delete \"^^^ {}\"?", short(doc::remark_text(&original)));
-            self.confirm = Some((line, original));
+            self.confirm = Some(Pending::Delete(line, original));
         } else {
             self.delete_remark(line, &original);
         }
@@ -823,6 +863,7 @@ mod tests {
             notice: String::new(),
             confirm: None,
             confirm_delete: true,
+            confirm_quit: true,
             help: false,
             quit: false,
         }
@@ -990,10 +1031,23 @@ mod tests {
         let path = tmp.path().join("specs/ctx.md");
         app.doc_sel = 0;
         app.on_key(key(KeyCode::Char('>')));
-        // `n` (any key but `y`) keeps it.
+        // `n` keeps it, and `j` is ignored while the box is open.
         app.on_key(key(KeyCode::Char('d')));
-        assert_eq!(app.confirm, Some((3, "  ^^^ second".to_string())));
+        assert_eq!(
+            app.confirm,
+            Some(Pending::Delete(3, "  ^^^ second".to_string()))
+        );
+        app.on_key(key(KeyCode::Char('j')));
+        assert!(app.confirm.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "- one\n  ^^^ first\n  ^^^ second\n- two\n"
+        );
         app.on_key(key(KeyCode::Char('n')));
+        assert_eq!((app.confirm.is_none(), app.notice.as_str()), (true, "kept"));
+        // Esc cancels the same way.
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Esc));
         assert_eq!((app.confirm.is_none(), app.notice.as_str()), (true, "kept"));
         // `y` deletes the item's last remark; again clears the next one.
         app.on_key(key(KeyCode::Char('d')));
@@ -1012,6 +1066,84 @@ mod tests {
         app.focus = Focus::Browser;
         app.on_key(key(KeyCode::Char('d')));
         assert!(app.show_done);
+    }
+
+    #[test]
+    fn q_and_esc_ask_before_quitting() {
+        let mut app = app(doc(), vec![file(Group::Specs, "ctx")]);
+        app.focus = Focus::Browser;
+        // `q` asks; `j` moves nothing while the box is open.
+        app.on_key(key(KeyCode::Char('q')));
+        assert_eq!(
+            (app.quit, app.confirm.clone(), app.notice.as_str()),
+            (false, Some(Pending::Quit), "quit? y / n")
+        );
+        let sel = app.browser_sel;
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(
+            (
+                app.quit,
+                app.confirm.clone(),
+                app.browser_sel,
+                app.notice.as_str()
+            ),
+            (false, Some(Pending::Quit), sel, "quit? y / n")
+        );
+        // `n` closes it with the old notice.
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            (app.quit, app.confirm.is_none(), app.notice.as_str()),
+            (false, true, "staying")
+        );
+        // Esc on the files pane asks too, and Esc cancels the box.
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.confirm, Some(Pending::Quit));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(
+            (app.quit, app.confirm.is_none(), app.notice.as_str()),
+            (false, true, "staying")
+        );
+        // It asks again, and `y` quits.
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(app.quit);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn esc_still_leaves_the_view_before_it_asks() {
+        let mut app = app(doc(), vec![file(Group::Specs, "ctx")]);
+        app.focus = Focus::Doc;
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!((app.focus, app.confirm.is_none()), (Focus::Browser, true));
+        // Now it would quit: the next Esc asks.
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.confirm, Some(Pending::Quit));
+    }
+
+    #[test]
+    fn ctrl_c_quits_at_once() {
+        let mut app = app(doc(), vec![file(Group::Specs, "ctx")]);
+        app.focus = Focus::Browser;
+        // Even with a quit prompt open, Ctrl-C leaves without asking.
+        app.on_key(key(KeyCode::Char('q')));
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn confirm_quit_off_quits_at_once() {
+        let mut q = app(doc(), vec![file(Group::Specs, "ctx")]);
+        q.confirm_quit = false;
+        q.focus = Focus::Browser;
+        q.on_key(key(KeyCode::Char('q')));
+        assert!(q.quit && q.confirm.is_none());
+        // Esc on the files pane takes the same shortcut.
+        let mut esc = app(doc(), vec![file(Group::Specs, "ctx")]);
+        esc.confirm_quit = false;
+        esc.focus = Focus::Browser;
+        esc.on_key(key(KeyCode::Esc));
+        assert!(esc.quit);
     }
 
     #[test]
