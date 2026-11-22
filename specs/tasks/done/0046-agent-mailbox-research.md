@@ -1,6 +1,6 @@
 ---
 id: 0046-agent-mailbox-research
-status: draft
+status: dropped
 scope: []
 created: 2026-11-17
 source: specs/ideas.md Mailbox for agent swarms; operator 2026-11-17
@@ -36,3 +36,4 @@ Moved from `specs/ideas.md` (operator 2026-11-14, research requested 2026-11-17)
 
 - 2026-11-17 created: agent mailbox research
 - 2026-11-17 set source specs/ideas.md Mailbox for agent swarms; operator 2026-11-17
+- 2026-11-22 dropped: resolved: mailbox not needed yet; parked in specs/mailbox.md

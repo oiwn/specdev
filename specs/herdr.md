@@ -44,7 +44,7 @@ herdr notification show "coder blocked" --body "task 0048"
 - `blocked` means an approval or question dialog is open. `agent prompt` then sends nothing and returns `agent_blocked`. Workers need permission configs that allow normal repo work, or the orchestrator burns tokens on dialogs and pings the operator.
 - On macOS oversized input lines can be rejected, and success means queue admission, not execution. Prompts are short pointers; the agent reads the task file.
 - A timeout or `agent_prompt_stalled` does not prove the prompt was not delivered. Read the pane before resending.
-- Full-screen agents (opencode, Claude Code) cannot be read with `--lines` while working (`agent_not_idle`). Results travel as mailbox reports, not screen reads.
+- Full-screen agents (opencode, Claude Code) cannot be read with `--lines` while working (`agent_not_idle`). Results travel as task-file reports, not screen reads.
 - Wait calls have no default timeout; always pass one.
 - `layout.apply` takes `workspace_id` (append a tab) **or** `tab_id` (replace it), never both: herdr answers `invalid_target` (measured 2026-11-22).
 - **The socket's `agent.start` returns while the launch is pending** (`launch_pending: true`, status `unknown`); only the `herdr agent start` CLI waits for readiness. Follow it with `agent.wait` until idle, blocked, or done (measured 2026-11-22). `ws up` launches all agents first, then waits for each.
@@ -123,7 +123,7 @@ Every command supports `--format text|json|toon` like the rest of the CLI.
 **specdev doesn't manage agents** (operator 2026-11-22; task 0054 dropped). Once `ws up` has started the crew, the orchestrator drives it with the `herdr` CLI directly: `agent prompt`, `agent wait`, `agent read`, `agent start`, and the agents' own `/new` and `/compact`. specdev's part is state (task files) and the workspace (`ws`).
 
 - **Recipes:** the orchestrator skill (`skills/orchestrator/SKILL.md`): role prompts, the two-step wait, reports from task files, and context.
-- **Reports:** workers write into the task file (`## Findings`, `## Test report`); a mailbox (`specs/swarm.md`) is later work.
+- **Reports:** workers write into the task file (`## Findings`, `## Test report`); a mailbox is parked (`specs/mailbox.md`).
 - **Permissions:** the orchestrator needs `Bash(herdr *)` and `Bash(specdev *)`; the operator decides.
 
 ## Hands-on results
@@ -219,4 +219,4 @@ The `ctrl+c` restart and typed `/new` and `/compact` below are measured fallback
 1. **Done (0049):** `crates/herdr` client with ping, version check, workspace, tab, pane, layout, agent, and snapshot calls.
 2. **Done (0050, 0051):** `.ws.ron` parser and `specdev ws up|down|status`; the specdev repo moves off rmux.
 3. **Done (0052, 0053):** the orchestrator drove coder and tester through herdr on real tasks (phase 0, "Phase 0 trial" above). There are no `specdev agent` commands: herdr does it (0054 dropped).
-4. The two skills: `skills/orchestrator/SKILL.md` (draft, written) and the worker `crew` skill (placeholder in `skills/crew/SKILL.md`: role, orchestrator, task, reports). Bundle them in `crates/cli/src/skill.rs` once they have been used for a few more tasks.
+4. **Done (2026-11-22, direct edit):** the `orchestrator`, `crew`, and `workspace` skills, bundled in `crates/cli/src/skill.rs` behind the `herdr` feature; `specdev skill install --local` ships them with the others.

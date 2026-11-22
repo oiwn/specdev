@@ -8,7 +8,6 @@
 - **0015-task-priority-ranking** — draft — task priority ranking (https://github.com/oiwn/specdev/issues/24)
 - **0016-task-complexity-hint** — draft — task complexity hint (https://github.com/oiwn/specdev/issues/24)
 - **0045-tui-milestone-2** — draft — tui milestone 2 (specs/ideas.md TUI simple interface; operator 2026-11-17; follow-ups recorded in 0043)
-- **0046-agent-mailbox-research** — draft — agent mailbox research (specs/ideas.md Mailbox for agent swarms; operator 2026-11-17)
 - **0047-website-pages-deploy** — draft — website pages deploy (operator 2026-11-20: deploy the website on github.io)
 - **0048-tui-realm-refactor** — draft — tui realm refactor (operator 2026-11-20: use tui-realm for the TUI, refactor in a separate task)
 
@@ -51,4 +50,6 @@
 
 ## Dropped
 
+- **0046-agent-mailbox-research** — dropped — agent mailbox research (specs/ideas.md Mailbox for agent swarms; operator 2026-11-17)
 - **0054-agent-commands** — dropped — agent commands (operator 2026-11-22: specdev shortcuts for multi-step herdr processes (herdr build step 3, cut down))
+- **0055-crew-skills** — dropped — crew skills (operator 2026-11-22: proper orchestrator and crew skills from the 0052/0053 runs; bundle behind the herdr feature)

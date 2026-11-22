@@ -4,6 +4,7 @@
 .claude/
 .codex/
 .opencode/
+.agents/
 
 # Python
 .venv/
@@ -12,6 +13,7 @@ __pycache__/
 
 # misc
 tmp/
+.env
 
 # Website build output
 /website/content/

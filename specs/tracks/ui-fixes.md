@@ -1,0 +1,107 @@
+# Track: UI fixes
+
+## Goal
+
+Make specdev's CLI output and TUI easy to read at a glance: grouped, aligned, color-coded where it helps, quiet where nothing is wrong. One unit per fix, small enough to do without a task file.
+
+## State
+
+- Unit 1 (`skill check` output) implemented and tested, 2026-11-22; waiting for the operator's look.
+
+## Decisions
+
+- **Colors:** raw ANSI, no new crate (as in `crates/cli/src/ws/progress.rs`). Only when stdout is a TTY and `NO_COLOR` is unset; piped output stays plain.
+- **Palette:** green ok, yellow needs action, red wrong or unexpected, dim absent or hints, bold headers.
+- **Quiet by default:** print detail only for what isn't fine.
+
+## Units
+
+### skill check output
+
+**Goal:** `specdev skill check` shows at a glance which skills are fine and which need action.
+
+Target (plain form; colors per Decisions):
+
+```
+Global  ~/.agents/skills         not installed
+Local   .agents/skills
+  specdev      needs update      3 missing    run: specdev skill install --local
+      references/examples.md   missing
+      references/config.md     missing
+      references/cli.md        missing
+  decide       up to date        0.5.1
+  code-health  up to date        0.5.1
+  orchestrator not installed
+  crew         not installed
+  workspace    not installed
+```
+
+- Grouped by scope (Global, Local). A scope with nothing installed collapses to one line.
+- One line per skill: name, overall state, short detail (installed-by version, or counts of missing/stale/modified files).
+- Per-file lines only for files that aren't up to date.
+- One install hint per scope when anything is missing or stale.
+- Only the printing changes: reuse `check_skill_at`, `FileState`, `render_state` in `crates/cli/src/skill.rs`.
+
+#### Findings
+
+- `check()` now builds per-scope reports and renders them in one pass: empty scopes collapse, each skill gets one aligned line, drifted files get indented lines, and the install hint prints once per scope on the first skill needing action.
+- Styling is raw ANSI behind `Palette::detect()` (`stdout().is_terminal()` and `NO_COLOR` unset): bold headers, green up to date, yellow needs action, red modified/newer/unknown, dim hints; otherwise plain.
+- Kept `check_skill_at` and `FileState`, shortened `render_state` to concise per-file labels, and added `skill_check_plain_rendering`, which pins the exact target text.
+- `cargo test -p specdev skill`: all 21 unit tests and all 3 e2e tests pass; `cargo clippy -p specdev --all-targets -- -D warnings` passes.
+- Updated `skill_check_reports_states` in `crates/cli/tests/cli.rs` to the grouped format: collapsed empty scopes, version on a fresh install, `1 modified` / `1 stale` / `1 unknown` with per-file detail, and the local install hint.
+
+#### Test report
+
+- PASS nothing installed: both scopes collapse to one line (`Global  ~/.agents/skills         not installed`, `Local   .agents/skills           not installed`); piped through `cat` and with `NO_COLOR=1` there are 0 escapes; on a pty the labels/paths are bold and `not installed` is dim.
+- PASS `skill install --local` then check: six aligned `up to date        0.5.1` rows; 0 escapes piped and with `NO_COLOR=1`; pty paints the states green; `NO_COLOR=1` on a pty is plain again (0 escapes).
+- PASS deleted `references/config.md`: `specdev      needs update      1 missing    run: specdev skill install --local` plus one indented `references/config.md   missing`; plain/`NO_COLOR` output matches the target shape, pty shows the state and file in yellow.
+- PASS hand-edited `SKILL.md`: `1 modified` with the same single hint and one indented `SKILL.md   modified`; that file line is red on a pty, plain/`NO_COLOR` stays escape-free.
+- PASS hint once per scope: with `specdev` and `decide` both drifted, `run: specdev skill install --local` prints once; colors appear only on a TTY with `NO_COLOR` unset.
+- Note: `script -q /dev/null` prepends its own `^D^H^H`; a control run (`script -q /dev/null echo hi`) shows the same, so it is harness noise, not specdev output.
+
+### skill install output
+
+**Goal:** `specdev skill install` says what it did to each skill: installed, updated, or left as it was.
+
+Today (operator 2026-11-22) every skill prints the same line whatever happened:
+
+```
+Installed specdev skill to .agents/skills/specdev
+Installed decide skill to .agents/skills/decide
+...
+```
+
+Target (plain form; colors per Decisions):
+
+```
+Local   .agents/skills
+  specdev      updated           0.5.1 → 0.5.2   3 added, 1 changed
+  decide       unchanged         0.5.2
+  code-health  unchanged         0.5.2
+  orchestrator installed         0.5.2
+  crew         installed         0.5.2
+  workspace    installed         0.5.2
+```
+
+- **States:**
+  - `installed`: wasn't there;
+  - `updated`: some files differed or were missing;
+  - `unchanged`: every file already matched.
+- **`updated` counts files** (added, changed). A hand-edited file that gets overwritten counts as `changed`.
+- **Colors:** `installed` and `updated` green, `unchanged` dim.
+- **Same layout as `skill check`:** reuse its scope header, aligned columns, and `Palette`.
+- **Don't rewrite unchanged files,** so their mtime stays.
+
+## Acceptance
+
+- [x] cargo fmt --check
+- [x] cargo build
+- [x] cargo build --no-default-features
+- [x] cargo test
+- [x] cargo test --all-features
+- [x] cargo clippy --all-targets -- -D warnings
+- [x] specdev check
+
+## Learned
+
+## Checkpoints

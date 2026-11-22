@@ -499,29 +499,35 @@ fn skill_check_reports_states() {
         out
     };
 
-    let out =
-        check("specdev @ Global (~/.agents/skills/specdev):\n  not installed");
+    let out = check("Global  ~/.agents/skills         not installed");
     assert!(
-        out.contains("specdev @ Local (.agents/skills/specdev):\n  not installed")
+        out.contains("Local   .agents/skills           not installed"),
+        "empty local scope collapses: {out}"
     );
-    assert!(out.contains("decide @ Local"), "extras listed: {out}");
 
     run_env(project.path(), &["skill", "install", "--local"], &env);
     let version = env!("CARGO_PKG_VERSION");
-    check(&format!("up to date (installed by specdev {version})"));
+    let out = check("up to date");
+    assert!(out.contains(version), "version shown: {out}");
+    assert!(
+        !out.contains("needs update"),
+        "fresh install is clean: {out}"
+    );
 
     let local = project.path().join(".agents/skills/specdev");
     let skill = local.join("SKILL.md");
     let mut content = fs::read_to_string(&skill).unwrap();
     content.push_str("\nlocal edit\n");
     fs::write(&skill, content).unwrap();
-    check("LOCALLY MODIFIED");
+    check("1 modified");
+    check("run: specdev skill install --local");
 
     fs::write(local.join("specdev.meta"), "specdev_version=0.0.1\n").unwrap();
-    check("STALE");
+    check("1 stale");
 
     fs::remove_file(local.join("specdev.meta")).unwrap();
-    check("UNKNOWN ORIGIN");
+    check("1 unknown");
+    check("no version stamp");
 }
 
 #[test]

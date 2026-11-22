@@ -1,0 +1,70 @@
+---
+name: workspace
+description: >
+  Write or change a project's `.ws.ron`, the file `specdev ws up` builds a
+  herdr workspace from: tabs, split layouts, commands, and the agents of a
+  crew. Use when setting up a project for herdr or editing its workspace.
+---
+
+# Skill: workspace — writing `.ws.ron`
+
+`.ws.ron` sits at the project root. `specdev ws up` reads it, starts the herdr session if needed, builds every tab, types each command into its pane, and starts the agents last. `specdev ws status` compares the file with what herdr holds, and `specdev ws down` closes the workspace (every pane and process in it). The format is [RON](https://github.com/ron-rs/ron); unknown fields are errors.
+
+## Shape
+
+```ron
+(
+    session: "myproj",                       // herdr session name: letters, digits, - or _
+    workspace: (label: "myproj", cwd: "."),  // optional; label defaults to session, cwd to "."
+    environment: { "EDITOR": "hx" },         // optional; set in every pane's shell
+    tabs: [
+        (label: "spec", layout: Cmd("specdev tui")),
+        (label: "crew", focus: true, layout: Split(Right, 0.5,
+            Agent(name: "orch", kind: "claude", env: { "SPECDEV_SESSION": "orch" }),
+            Split(Down, 0.5,
+                Agent(name: "coder", kind: "opencode", env: { "SPECDEV_SESSION": "coder" }),
+                Agent(name: "tester", kind: "opencode", env: { "SPECDEV_SESSION": "tester" }),
+            ),
+        )),
+        (label: "shell", layout: Shell),
+    ],
+)
+```
+
+## Layout nodes
+
+- `Split(Right | Down, ratio, first, second)`: two panes side by side (`Right`) or stacked (`Down`). `ratio` is the first pane's share, strictly between 0 and 1. Nest splits for more panes.
+- `Cmd("…")`: a shell pane with the command typed in. The shell stays when the command exits.
+- `Agent(name: "…", kind: "…", args: [...], env: {...})`: an agent herdr starts and tracks. `kind` is the herdr agent kind (`claude`, `opencode`, `pi`, …); `args` are passed to the agent (optional).
+- `Shell`: a plain shell.
+
+## Rules `ws up` checks
+
+- **Names:**
+  - `session` is letters, digits, `-` or `_`;
+  - agent names match `[a-z][a-z0-9_-]{0,31}`;
+  - an agent's `kind` is not empty.
+- **Tabs:**
+  - at least one tab;
+  - tab labels are unique and not empty;
+  - at most one tab has `focus: true`.
+- **Pane labels must be unique across the file.** An agent pane is labelled with its name. Any other pane is labelled with the tab label if the tab has one pane, else `<tab>.<n>` in tree order.
+- **Ratios are strictly between 0 and 1,** and a `Cmd` is not empty.
+
+## Environment
+
+- `environment` reaches every pane in the file; an `Agent`'s or leaf's `env` adds to it and wins on conflicts. herdr's own `HERDR_*` variables always win.
+- **Panes or tabs opened by hand in herdr don't get it**; neither does a session built from another `.ws.ron`. If an editor falls back to `pico` or `nano`, `EDITOR` is missing there.
+- **Crew convention:** give each agent `SPECDEV_SESSION: "<its name>"`, so it knows its role (see the `crew` skill).
+
+## Gotchas
+
+- **Agents start last,** after every tab and command; `ws up` waits for each to settle and reports `ready`, `blocked` (a dialog is open in its pane: answer it there), or `not ready`.
+- **Claude Code in a new folder** opens a "trust this folder" dialog and shows as `blocked`: answer it once in its pane.
+- **`ws up` builds only from scratch.** If the workspace exists with its agents live, it just attaches; if the agents are gone (after a restart), run `specdev ws down && specdev ws up`.
+- **The herdr window title** (shown in terminal tabs) comes from herdr's own config, `[ui] window_title` in `~/.config/herdr/config.toml` (default `"{hostname}: {workspace}"`), not from `.ws.ron`.
+
+## Checking a file
+
+1. Edit `.ws.ron`, then run `specdev ws status`: it parses and validates without building anything.
+2. To try a layout without touching the live workspace, copy the file into a scratch directory, give it its own `session`, and run `specdev ws up --no-attach` there; finish with `specdev ws down` in the same directory.

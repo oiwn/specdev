@@ -1,6 +1,6 @@
 # Swarm — multi-agent specdev
 
-Design draft from the operator session 2026-11-21 (planning only, nothing built). Target: the machinery for release 0.6. Built in small steps: first one orchestrator driving one worker, then the full crew. Related: `specs/factory.md` (pipeline, "Future: parallel execution"), `specs/tracks.md`, `specs/binaries.md`, task 0046 (mailbox research), task 0016 (complexity hint).
+Design draft from the operator session 2026-11-21 (planning only, nothing built). Target: the machinery for release 0.6. Built in small steps: first one orchestrator driving one worker, then the full crew. Related: `specs/factory.md` (pipeline, "Future: parallel execution"), `specs/tracks.md`, `specs/binaries.md`, `specs/mailbox.md` (parked), task 0016 (complexity hint).
 
 ## Goal
 
@@ -43,16 +43,9 @@ Tabs follow today's `.ws.ron`, with its second tab (a single opencode today) bec
 
 herdr hosts the agents and the operator's tabs; specdev builds and closes the workspace (`specdev ws up|down|status` from `.ws.ron`), and the orchestrator drives the agents through the `herdr` CLI. Research, gotchas, the client crate, the session file format, and the commands live in `specs/herdr.md`.
 
-## Mailbox and audit — SurrealDB (research next)
+## Mailbox and audit (parked)
 
-Needs a research session before any schema. Inputs for it:
-
-- **Products to compare:** SurrealDB Earth (serverless on Cloudflare; free tier 3M requests, 10 GB storage, 100 database hours per month; HTTP and WebSocket; ACID transactions), the regular Cloud Start instance, and SurrealDB Agent Memory (managed per-context data plane with its own data API; possible home for agentic memory).
-- **Unknowns:** how database hours are counted (scale-to-zero idle timeout), whether Earth supports live queries, request size limits, the Rust client's binary size with only the remote protocol enabled (measure it, as with the 54.3 MB → 8.4 MB removal).
-- **Access patterns:** an agent reads its unread messages; the orchestrator reads all reports for a task; claim and release a task atomically; the audit trail per task and per agent; Jev cost per day; retention and compaction to fit the free tier; later, agentic memory.
-- **Write discipline:** the server batches writes and caches reads; nothing polls; the store is touched on post and on read after a wake.
-- **Offline:** when the cloud is unreachable, mail commands fail softly and task files keep working.
-- **Commands sketch** (from 0046): `specdev mail post|read|wait`, `--kind`, `--task`, `--format json|toon`.
+Not needed yet (operator 2026-11-22; 0046 dropped). herdr delivers and wakes agents, task files carry reports, and parallel tasks need claims in frontmatter rather than a message store. Everything known so far, including the SurrealDB inputs, lives in `specs/mailbox.md`.
 
 ## Decisions model — cloud Jev
 
@@ -126,13 +119,13 @@ Long-running agents accumulate context across tasks: after one task each, coder 
 0. **herdr session up.** Done: `crates/herdr` and `specdev ws up|down|status`; the specdev repo is off rmux. The orchestrator drove coder and tester through the `herdr` CLI on 0052 and 0053 (`specs/herdr.md`, Phase 0 trial).
 1. **Tester and stand runner,** per-project `~/.specdev` layout, `SPECDEV_SESSION` per role, opencode versus Pi.
 2. **Routing and parallel tasks:** `kind` and `complexity`, several in-progress tasks with disjoint scopes, `task claim|release`.
-3. **Mailbox and audit** on SurrealDB, after the research session.
+3. **Mailbox and audit:** parked until a real need shows up (`specs/mailbox.md`).
 4. **Cloud Jev** as wake filter and task-label proposer, with the eval harness built on stand data; remove Candle and the local model from the server.
 
 ## Hands-on checks before building
 
 - herdr checks: done 2026-11-21, see `specs/herdr.md` (Hands-on results); integrations, worker permissions, and attach remain open there.
-- SurrealDB checks: see "Mailbox and audit" (unknowns).
+- SurrealDB checks: only if the mailbox is unparked (`specs/mailbox.md`, Storage options).
 - Jev on OpenRouter: whether its System One request and response shapes match the old local `/v1/decide` closely enough to keep the `decide` CLI surface.
 
 ## Later (ideas, not planned)

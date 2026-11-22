@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
@@ -13,6 +14,13 @@ const CONFIG_MD: &str = include_str!("../references/config.md");
 const CLI_MD: &str = include_str!("../references/cli.md");
 const DECIDE_MD: &str = include_str!("../skills/decide/SKILL.md");
 const CODE_HEALTH_MD: &str = include_str!("../skills/code-health/SKILL.md");
+// The crew skills assume a herdr workspace, so they ship with that feature.
+#[cfg(feature = "herdr")]
+const ORCHESTRATOR_MD: &str = include_str!("../skills/orchestrator/SKILL.md");
+#[cfg(feature = "herdr")]
+const CREW_MD: &str = include_str!("../skills/crew/SKILL.md");
+#[cfg(feature = "herdr")]
+const WORKSPACE_MD: &str = include_str!("../skills/workspace/SKILL.md");
 const META_FILENAME: &str = "specdev.meta";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -45,6 +53,21 @@ pub const SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "code-health",
         files: &[("SKILL.md", CODE_HEALTH_MD)],
+    },
+    #[cfg(feature = "herdr")]
+    BundledSkill {
+        name: "orchestrator",
+        files: &[("SKILL.md", ORCHESTRATOR_MD)],
+    },
+    #[cfg(feature = "herdr")]
+    BundledSkill {
+        name: "crew",
+        files: &[("SKILL.md", CREW_MD)],
+    },
+    #[cfg(feature = "herdr")]
+    BundledSkill {
+        name: "workspace",
+        files: &[("SKILL.md", WORKSPACE_MD)],
     },
 ];
 
@@ -91,23 +114,32 @@ fn install_skill_to(target: &Path, skill: &BundledSkill) -> Result<(), Error> {
 pub fn check() -> Result<(), Error> {
     let global_base = home_dir().join(".agents/skills");
     let local_base = PathBuf::from(".agents/skills");
+    let global_display = display_path("Global", &global_base);
+    let scopes = [
+        ("Global", global_base, global_display),
+        ("Local", local_base, ".agents/skills".to_string()),
+    ];
 
-    for (label, base) in [("Global", global_base), ("Local", local_base)] {
+    let mut reports = Vec::new();
+    for (label, base, display) in scopes {
+        let mut skills = Vec::new();
         for skill in SKILLS {
             let target = base.join(skill.name);
-            let display =
-                format!("{} @ {}", skill.name, format_target(label, &target));
             let report = check_skill_at(&target, CURRENT_VERSION, skill)?;
-            if !report.installed {
-                println!("{display}:\n  not installed");
-                continue;
-            }
-            println!("{display}:");
-            for f in &report.files {
-                println!("  {:<24} {}", f.path, render_state(f, CURRENT_VERSION));
-            }
+            skills.push(SkillCheck {
+                name: skill.name,
+                installed: report.installed,
+                files: report.files,
+            });
         }
+        reports.push(ScopeCheck {
+            label,
+            display,
+            skills,
+        });
     }
+
+    print!("{}", render_check(&reports, &Palette::detect()));
     Ok(())
 }
 
@@ -216,43 +248,319 @@ fn parse_parts(s: &str) -> Vec<u64> {
     s.split('.').filter_map(|p| p.parse::<u64>().ok()).collect()
 }
 
-fn format_target(label: &str, target: &Path) -> String {
-    match label {
-        "Global" => {
-            let home = home_dir();
-            let rest = target.strip_prefix(&home).unwrap_or(target);
-            format!("Global (~/{})", rest.display())
-        }
-        _ => format!("Local ({})", target.display()),
+fn display_path(label: &str, base: &Path) -> String {
+    if label != "Global" {
+        return base.display().to_string();
+    }
+    let home = home_dir();
+    match base.strip_prefix(&home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => base.display().to_string(),
     }
 }
 
-fn render_state(f: &FileReport, current: &str) -> String {
-    match f.state {
-        FileState::UpToDate => match &f.installed_by {
-            Some(v) => format!("up to date (installed by specdev {v})"),
-            None => "up to date".to_string(),
-        },
-        FileState::Stale => format!(
-            "STALE — installed by specdev {}, current is {}. Reinstall: `specdev skill install`.",
-            f.installed_by.as_deref().unwrap_or("?"),
-            current
-        ),
-        FileState::LocallyModified => {
-            "LOCALLY MODIFIED — differs from bundled. Reinstall will overwrite."
-                .to_string()
+/// ANSI palette for `skill check`: raw escapes, only when stdout is a
+/// terminal and `NO_COLOR` is unset.
+struct Palette {
+    color: bool,
+}
+
+impl Palette {
+    fn detect() -> Self {
+        Palette {
+            color: std::io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none(),
         }
-        FileState::NewerThanCurrent => format!(
-            "differs — installed by newer specdev {}, current is {}.",
-            f.installed_by.as_deref().unwrap_or("?"),
-            current
-        ),
-        FileState::UnknownOrigin => {
-            "UNKNOWN ORIGIN (no version stamp). Reinstall: `specdev skill install`."
-                .to_string()
-        }
-        FileState::Missing => "missing".to_string(),
     }
+
+    fn paint(&self, code: &str, text: &str) -> String {
+        if self.color && !text.is_empty() {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn bold(&self, text: &str) -> String {
+        self.paint("1", text)
+    }
+
+    fn green(&self, text: &str) -> String {
+        self.paint("32", text)
+    }
+
+    fn yellow(&self, text: &str) -> String {
+        self.paint("33", text)
+    }
+
+    fn red(&self, text: &str) -> String {
+        self.paint("31", text)
+    }
+
+    fn dim(&self, text: &str) -> String {
+        self.paint("2", text)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Ok,
+    Action,
+    Wrong,
+    Absent,
+}
+
+impl Tone {
+    fn paint(self, palette: &Palette, text: &str) -> String {
+        match self {
+            Tone::Ok => palette.green(text),
+            Tone::Action => palette.yellow(text),
+            Tone::Wrong => palette.red(text),
+            Tone::Absent => palette.dim(text),
+        }
+    }
+}
+
+struct ScopeCheck {
+    label: &'static str,
+    display: String,
+    skills: Vec<SkillCheck>,
+}
+
+struct SkillCheck {
+    name: &'static str,
+    installed: bool,
+    files: Vec<FileReport>,
+}
+
+/// A skill's presentation state, derived once so column widths can be
+/// measured before anything is printed.
+struct Row {
+    name: &'static str,
+    installed: bool,
+    state: &'static str,
+    tone: Tone,
+    detail: String,
+    files: Vec<FileRow>,
+    needs_install: bool,
+}
+
+struct FileRow {
+    path: String,
+    state: &'static str,
+    tone: Tone,
+}
+
+impl Row {
+    fn new(skill: &SkillCheck) -> Self {
+        if !skill.installed {
+            return Row {
+                name: skill.name,
+                installed: false,
+                state: "not installed",
+                tone: Tone::Absent,
+                detail: String::new(),
+                files: Vec::new(),
+                needs_install: true,
+            };
+        }
+
+        let files: Vec<FileRow> = skill
+            .files
+            .iter()
+            .filter(|file| file.state != FileState::UpToDate)
+            .map(|file| FileRow {
+                path: file.path.clone(),
+                state: render_state(file),
+                tone: tone_for(&file.state),
+            })
+            .collect();
+
+        if files.is_empty() {
+            let version = skill
+                .files
+                .iter()
+                .find_map(|file| file.installed_by.clone())
+                .unwrap_or_default();
+            return Row {
+                name: skill.name,
+                installed: true,
+                state: "up to date",
+                tone: Tone::Ok,
+                detail: version,
+                files,
+                needs_install: false,
+            };
+        }
+
+        let (detail, needs_install) = summarize(&skill.files);
+        Row {
+            name: skill.name,
+            installed: true,
+            state: "needs update",
+            tone: Tone::Action,
+            detail,
+            files,
+            needs_install,
+        }
+    }
+}
+
+fn summarize(files: &[FileReport]) -> (String, bool) {
+    let mut missing = 0;
+    let mut stale = 0;
+    let mut modified = 0;
+    let mut newer = 0;
+    let mut unknown = 0;
+    for file in files {
+        match file.state {
+            FileState::Missing => missing += 1,
+            FileState::Stale => stale += 1,
+            FileState::LocallyModified => modified += 1,
+            FileState::NewerThanCurrent => newer += 1,
+            FileState::UnknownOrigin => unknown += 1,
+            FileState::UpToDate => {}
+        }
+    }
+
+    let mut parts = Vec::new();
+    for (count, label) in [
+        (missing, "missing"),
+        (stale, "stale"),
+        (modified, "modified"),
+        (newer, "newer"),
+        (unknown, "unknown"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {label}"));
+        }
+    }
+    (parts.join(", "), missing + stale + modified + unknown > 0)
+}
+
+fn render_state(f: &FileReport) -> &'static str {
+    match f.state {
+        FileState::UpToDate => "up to date",
+        FileState::Stale => "stale",
+        FileState::LocallyModified => "modified",
+        FileState::NewerThanCurrent => "newer than current",
+        FileState::UnknownOrigin => "no version stamp",
+        FileState::Missing => "missing",
+    }
+}
+
+fn tone_for(state: &FileState) -> Tone {
+    match state {
+        FileState::UpToDate => Tone::Ok,
+        FileState::Missing | FileState::Stale => Tone::Action,
+        FileState::LocallyModified
+        | FileState::NewerThanCurrent
+        | FileState::UnknownOrigin => Tone::Wrong,
+    }
+}
+
+fn install_command(label: &str) -> &'static str {
+    match label {
+        "Global" => "specdev skill install",
+        _ => "specdev skill install --local",
+    }
+}
+
+fn render_check(scopes: &[ScopeCheck], palette: &Palette) -> String {
+    let rows: Vec<Vec<Row>> = scopes
+        .iter()
+        .map(|scope| scope.skills.iter().map(Row::new).collect())
+        .collect();
+
+    let name_width = rows
+        .iter()
+        .flatten()
+        .map(|row| row.name.len())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let state_width = rows
+        .iter()
+        .flatten()
+        .map(|row| row.state.len())
+        .max()
+        .unwrap_or(0)
+        + 5;
+    let label_width = scopes
+        .iter()
+        .map(|scope| scope.label.len())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let path_width = (2 + name_width + state_width).saturating_sub(label_width);
+    let detail_width = rows
+        .iter()
+        .flatten()
+        .map(|row| row.detail.len())
+        .max()
+        .unwrap_or(0)
+        + 4;
+    let file_width = rows
+        .iter()
+        .flatten()
+        .flat_map(|row| &row.files)
+        .map(|file| file.path.len())
+        .max()
+        .unwrap_or(0)
+        + 3;
+
+    let mut out = String::new();
+    for (scope, scope_rows) in scopes.iter().zip(&rows) {
+        let label = palette.bold(&format!("{:<label_width$}", scope.label));
+        if !scope_rows.iter().any(|row| row.installed) {
+            out.push_str(&label);
+            out.push_str(&palette.bold(&format!("{:<path_width$}", scope.display)));
+            out.push_str(&palette.dim("not installed"));
+            out.push('\n');
+            continue;
+        }
+
+        out.push_str(&label);
+        out.push_str(&palette.bold(&scope.display));
+        out.push('\n');
+
+        // One install hint per scope, on its first skill that needs action.
+        let hint_at = scope_rows.iter().position(|row| row.needs_install);
+        for (index, row) in scope_rows.iter().enumerate() {
+            let hint_here = hint_at == Some(index);
+            out.push_str(&format!("  {:<name_width$}", row.name));
+            let state = if row.detail.is_empty() && !hint_here {
+                row.tone.paint(palette, row.state)
+            } else {
+                row.tone
+                    .paint(palette, &format!("{:<state_width$}", row.state))
+            };
+            out.push_str(&state);
+
+            if !row.detail.is_empty() {
+                if hint_here {
+                    out.push_str(&format!("{:<detail_width$}", row.detail));
+                } else {
+                    out.push_str(&row.detail);
+                }
+            } else if hint_here {
+                out.push_str(&" ".repeat(detail_width));
+            }
+            if hint_here {
+                out.push_str(
+                    &palette.dim(&format!("run: {}", install_command(scope.label))),
+                );
+            }
+            out.push('\n');
+
+            for file in &row.files {
+                out.push_str(&format!("      {:<file_width$}", file.path));
+                out.push_str(&file.tone.paint(palette, file.state));
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn home_dir() -> PathBuf {
@@ -392,6 +700,14 @@ mod tests {
                 assert_eq!(&content, bundled, "{}:{rel}", skill.name);
             }
             assert!(target.join(META_FILENAME).exists(), "{} meta", skill.name);
+        }
+    }
+
+    #[test]
+    fn crew_skills_ship_only_with_the_herdr_feature() {
+        let names: Vec<_> = SKILLS.iter().map(|s| s.name).collect();
+        for crew in ["orchestrator", "crew", "workspace"] {
+            assert_eq!(names.contains(&crew), cfg!(feature = "herdr"), "{crew}");
         }
     }
 
@@ -589,6 +905,88 @@ mod tests {
         for f in &report.files {
             assert_eq!(f.state, FileState::Missing, "{}: {:?}", f.path, f.state);
         }
+    }
+
+    #[test]
+    fn skill_check_plain_rendering() {
+        fn file(path: &str, state: FileState) -> FileReport {
+            FileReport {
+                path: path.to_string(),
+                state,
+                installed_by: Some("0.5.1".to_string()),
+            }
+        }
+        fn skill(
+            name: &'static str,
+            installed: bool,
+            files: Vec<FileReport>,
+        ) -> SkillCheck {
+            SkillCheck {
+                name,
+                installed,
+                files,
+            }
+        }
+
+        let names = [
+            "specdev",
+            "decide",
+            "code-health",
+            "orchestrator",
+            "crew",
+            "workspace",
+        ];
+        let global = ScopeCheck {
+            label: "Global",
+            display: "~/.agents/skills".to_string(),
+            skills: names
+                .iter()
+                .map(|name| skill(name, false, Vec::new()))
+                .collect(),
+        };
+        let local = ScopeCheck {
+            label: "Local",
+            display: ".agents/skills".to_string(),
+            skills: vec![
+                skill(
+                    "specdev",
+                    true,
+                    vec![
+                        file("SKILL.md", FileState::UpToDate),
+                        file("references/examples.md", FileState::Missing),
+                        file("references/config.md", FileState::Missing),
+                        file("references/cli.md", FileState::Missing),
+                    ],
+                ),
+                skill("decide", true, vec![file("SKILL.md", FileState::UpToDate)]),
+                skill(
+                    "code-health",
+                    true,
+                    vec![file("SKILL.md", FileState::UpToDate)],
+                ),
+                skill("orchestrator", false, Vec::new()),
+                skill("crew", false, Vec::new()),
+                skill("workspace", false, Vec::new()),
+            ],
+        };
+
+        let expected = concat!(
+            "Global  ~/.agents/skills         not installed\n",
+            "Local   .agents/skills\n",
+            "  specdev      needs update      3 missing    run: specdev skill install --local\n",
+            "      references/examples.md   missing\n",
+            "      references/config.md     missing\n",
+            "      references/cli.md        missing\n",
+            "  decide       up to date        0.5.1\n",
+            "  code-health  up to date        0.5.1\n",
+            "  orchestrator not installed\n",
+            "  crew         not installed\n",
+            "  workspace    not installed\n",
+        );
+        assert_eq!(
+            render_check(&[global, local], &Palette { color: false }),
+            expected
+        );
     }
 
     #[test]
