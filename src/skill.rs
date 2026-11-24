@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use crate::Error;
 use crate::diag::Diagnostic;
 
-// `crates/cli/skills` and `crates/cli/references` are symlinks to the
-// repository's root folders, so the published crate carries the files.
-const SKILL_MD: &str = include_str!("../skills/SKILL.md");
-const EXAMPLES_MD: &str = include_str!("../references/examples.md");
-const CONFIG_MD: &str = include_str!("../references/config.md");
-const CLI_MD: &str = include_str!("../references/cli.md");
+// The sources under `skills/` have the layout they install to: one folder
+// per skill, `specdev/` with its `references/`.
+const SKILL_MD: &str = include_str!("../skills/specdev/SKILL.md");
+const EXAMPLES_MD: &str = include_str!("../skills/specdev/references/examples.md");
+const CONFIG_MD: &str = include_str!("../skills/specdev/references/config.md");
+const CLI_MD: &str = include_str!("../skills/specdev/references/cli.md");
 const DECIDE_MD: &str = include_str!("../skills/decide/SKILL.md");
 const CODE_HEALTH_MD: &str = include_str!("../skills/code-health/SKILL.md");
 // The crew skills assume a herdr workspace, so they ship with that feature.

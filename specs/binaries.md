@@ -4,7 +4,7 @@ Agreed 2026-11-10 (operator, research 0039), cut down 2026-11-11 for release 0.5
 
 ## Ownership and layout
 
-- Cargo workspace: `crates/cli` (package and binary `specdev`), `crates/server` (package and binary `specdev-server`), and `crates/api` (package `specdev-api`, serde only: the v1 types, socket and header constants, trust file and root resolution, path validation). CLI and server are versioned and released independently.
+- Cargo workspace: the root package (package and binary `specdev`, the CLI; 2026-11-24, before that `crates/cli`), `crates/server` (package and binary `specdev-server`), and `crates/api` (package `specdev-api`, serde only: the v1 types, socket and header constants, trust file and root resolution, path validation). CLI and server are versioned and released independently.
 - **CLI:** scaffold, skill installation, inspection, checks, formatting, and structured task and track operations; useful without the server. The `service` feature (default on) adds `service start|stop|status`, `stats`, and `decide` through a std-only HTTP client. Without the feature the CLI has none of these commands. Candle, syn, tokio, and axum stay out of the CLI tree.
 - **Server:** the syn code engine with per-file cached stats (refreshed by file mtime + size at request time), in plain in-memory maps, and the hosted Jev decider (OpenRouter; key from `.env` in the server's working directory, loaded at startup). No local model or weights since 0056. No project command execution, agent launching, git mutation, writes inside projects, or generative model.
 - Share contracts through `specdev-api`, not process-global current directories or current-project state.

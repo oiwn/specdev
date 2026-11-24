@@ -16,7 +16,7 @@ When the directory is a git root that `specdev-server` doesn't trust yet, `init`
 
 Omit `--local` to install skills globally. `skill install` installs the bundled skills (the main skill plus `decide`, `code-health`, `orchestrator`, `crew`, and `workspace`) and reports each as installed, updated, or unchanged, with its version. After upgrading the CLI, reinstall the skills. `skill check` reports each installed skill as up to date, needs update (missing, stale, or modified files), or not installed, and prints the install command to fix it. The main skill follows the Agent Skills format and includes examples and a configuration reference.
 
-To install the CLI from a checkout, run `cargo install --path crates/cli`. Default workspace builds select the CLI; it needs neither the server nor an API key. The default `service` feature adds the commands that call a running `specdev-server`; build with `--no-default-features` to leave them out.
+To install the CLI from a checkout, run `cargo install --path .`. Default workspace builds select the CLI; it needs neither the server nor an API key. The default `service` feature adds the commands that call a running `specdev-server`; build with `--no-default-features` to leave them out.
 
 ## Server commands
 
@@ -25,7 +25,7 @@ These talk to `specdev-server` over its user-only Unix socket (see [server setup
 ```sh
 specdev service start                   # run specdev-server in the background
 specdev service status                  # server version, decider, queue, this project, cache
-specdev stats crates/cli/src            # per-function Rust complexity, nesting, and length
+specdev stats src                       # per-function Rust complexity, nesting, and length
 specdev decide --format toon < q.json   # advisory hosted-Jev answers for a JSON request
 specdev service stop                    # shut the server down
 ```
@@ -155,4 +155,4 @@ Every `specdev` call and every `specdev-server` request is appended as one JSON 
 
 Start from `specs/overview.md` and `specs/ctx.md`. Use context for the current focus, shared constraints, task links, and the next action; keep detailed task plans in their task files. Ideas are possibilities; roadmap entries are work you've decided to pursue.
 
-Human remarks in specs use the marker described in the [agent skill](../skills/SKILL.md#marker-protocol); agent answers stay beside them until the human requests compression. The skill supplies the full editing and acceptance rules.
+Human remarks in specs use the marker described in the [agent skill](../skills/specdev/SKILL.md#marker-protocol); agent answers stay beside them until the human requests compression. The skill supplies the full editing and acceptance rules.

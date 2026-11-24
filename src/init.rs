@@ -54,7 +54,7 @@ Completed tasks, newest entry at the top, dated. `specdev task done` adds an ent
 
 /// The specdev section injected into a project's `AGENTS.md`. Deliberately a
 /// minimal pointer — the full workflow lives in the agent skill
-/// (`skills/SKILL.md`). Wrapped in markers so `init` can append idempotently.
+/// (`skills/specdev/SKILL.md`). Wrapped in markers so `init` can append idempotently.
 const AGENTS_MARKER: &str = "<!-- BEGIN specdev -->";
 const AGENTS_SECTION: &str = "\
 <!-- BEGIN specdev -->

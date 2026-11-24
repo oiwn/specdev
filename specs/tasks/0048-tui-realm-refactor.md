@@ -1,7 +1,7 @@
 ---
 id: 0048-tui-realm-refactor
 status: draft
-scope: [crates/cli/src/tui, crates/cli/src/tui.rs, crates/cli/Cargo.toml, Cargo.lock, specs/overview.md]
+scope: [Cargo.lock, specs/overview.md, src/tui, src/tui.rs, Cargo.toml]
 created: 2026-11-20
 source: operator 2026-11-20: use tui-realm for the TUI, refactor in a separate task
 depends: [0043-tui-viewer]
@@ -75,3 +75,9 @@ The TUI runs on tui-realm components with the same behaviour, `mod.rs` is gone, 
 - 2026-11-20 scope add specs/overview.md — the TUI moves onto tui-realm components
 - 2026-11-20 set source operator 2026-11-20: use tui-realm for the TUI, refactor in a separate task
 - 2026-11-20 set depends 0043-tui-viewer
+- 2026-11-24 scope add src/tui — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope add src/tui.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope add Cargo.toml — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/src/tui — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/src/tui.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/Cargo.toml — root package is the CLI (2026-11-24): crates/cli moved to the root

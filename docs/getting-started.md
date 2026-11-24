@@ -10,7 +10,7 @@ Install with a recent stable Rust toolchain:
 cargo install specdev
 ```
 
-From a repository checkout, use `cargo install --path crates/cli`. The spec workflow works without the server or a key.
+From a repository checkout, use `cargo install --path .`. The spec workflow works without the server or a key.
 
 ## Set up your project
 

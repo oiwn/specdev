@@ -38,7 +38,7 @@ Plan:     0/1 steps done
     </div>
     <div class="cards">
       <article class="card"><div class="card-head"><h3>CLI</h3><span class="tag">core</span></div><p>Manages task status, scope, and history while preserving task prose. It checks for drift; your agent runs the project's tests and builds.</p><a class="more" href="{{ get_url(path='@/docs/commands.md') }}">Commands and workflow →</a></article>
-      <article class="card"><div class="card-head"><h3>Agent skill</h3><span class="tag">bundled</span></div><p>Teaches any coding agent how to read the specs, plan a task, and continue the current work. Installed per project or globally.</p><a class="more" href="{{ config.extra.repository }}/blob/main/skills/SKILL.md">Read the skill →</a></article>
+      <article class="card"><div class="card-head"><h3>Agent skill</h3><span class="tag">bundled</span></div><p>Teaches any coding agent how to read the specs, plan a task, and continue the current work. Installed per project or globally.</p><a class="more" href="{{ config.extra.repository }}/blob/main/skills/specdev/SKILL.md">Read the skill →</a></article>
       <article class="card"><div class="card-head"><h3><code>specdev-server</code></h3><span class="tag tag-optional">optional</span></div><p>A separate local server that computes per-function Rust code stats and sends decisions to hosted Jev on OpenRouter, reached by the CLI over a user-only Unix socket. The server holds the key from <code>.env</code>; nothing downloads. Decisions are experimental and advisory only: they never approve or change a task, and we are still finding where they fit into the workflow.</p><a class="more" href="{{ get_url(path='@/docs/server.md') }}">Server setup →</a></article>
     </div>
   </section>

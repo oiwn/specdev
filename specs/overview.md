@@ -4,33 +4,33 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 ## Architecture
 
-- `crates/cli/src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `tui`, `skill`, `task`, `track`, with the `service` feature `service`, `stats`, `decide`, and with the `herdr` feature `ws`; global `--format text|json|toon`; crate-level `Error`.
-- `crates/cli/src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
-- `crates/cli/src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
-- `crates/cli/src/output.rs` — `Format` and the `Report` trait; renders commands as text, JSON, or TOON.
-- `crates/cli/src/config.rs` — `specdev.toml` (task contract, pipeline, acceptance, scope, quality) with built-in defaults.
-- `crates/cli/src/task.rs` — `Task`, `Status`, `Stage`; parse and `render()` (frontmatter + `## Log` regenerated, body byte-for-byte).
-  - `crates/cli/src/task/id.rs` — `TaskId` (`0007-slug`).
-  - `crates/cli/src/task/frontmatter.rs` — hand-written flat-YAML subset parser.
-  - `crates/cli/src/task/log.rs` — `## Log` line format.
-  - `crates/cli/src/task/store.rs` — `TaskStore`: loads `specs/tasks/` and `done/`, lookup, queue order, `_index.md`.
-  - `crates/cli/src/task/transition.rs` — the legal status/stage moves (`is_legal`, `targets`, `next`) and `## Log` replay.
-  - `crates/cli/src/task/cmd.rs` — `task new|list|show|index`.
-  - `crates/cli/src/task/state.rs` — `task advance|block|set|scope`: frontmatter + `## Log` only, stage gates, and a before/after `check` safety net.
-  - `crates/cli/src/task/done.rs` — `task done`: approval → done, archive to `done/`, CHANGELOG entry from `## Summary`, index.
-  - `crates/cli/src/task/drop.rs` — `task drop`: any open status → dropped, archive to `done/`, no CHANGELOG.
-- `crates/cli/src/check.rs` — `specdev check [--staged]`: task contract, log consistency, one active task, index freshness, scope vs changed files, quality gate, `unformatted`, plus the spec warnings from `status`. Errors exit 1.
-- `crates/cli/src/track.rs` — tracks (`specs/tracks/*.md`, plain Markdown, no frontmatter): parse through `md`, `with_checkpoint` (the only write, `## Checkpoints` only), `track-section` diagnostics.
-  - `crates/cli/src/track/cmd.rs` — `track new|list|show|checkpoint`; a day's checkpoints of one track share one CHANGELOG entry while it is the newest.
-- `crates/cli/src/service.rs` — the server client commands: `service start|stop|status`, `decide`, and `presence` for `status`; `service/client.rs` is the std-only HTTP client.
-- `crates/cli/src/ws.rs` — `specdev ws` (default `herdr` feature): the herdr workspace from `.ws.ron`. `ws/config.rs` (model, validation, pane labels and env per leaf), `ws/status.rs` (`.ws.ron` next to one `session.snapshot`), `ws/up.rs` (fresh build: layout per tab, typed commands, agents launched then settled, attach by `exec`), `ws/down.rs` (one `workspace.close`). herdr quirks (argv commands close their pane, `layout.apply` takes a tab or a workspace, socket `agent.start` returns while pending): `specs/herdr.md` Gotchas.
-- `crates/cli/src/stats.rs` — `specdev stats [paths...]`: asks the server for raw per-fn metrics and flags hotspots against `[stats.rust]`; signal only.
-- `crates/cli/src/vcs.rs` — changed files from the `git` CLI (read-only).
-- `crates/cli/src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
-- `crates/cli/src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
-- `crates/cli/src/init.rs` — scaffolds `specs/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md append-aware, idempotent).
-- `crates/cli/src/scan.rs` — parses `^^^`/`&&&` markers.
-- `crates/cli/src/tui.rs` + `tui/` — `specdev tui`: the interactive viewer, on tui-realm components.
+- `src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `tui`, `skill`, `task`, `track`, with the `service` feature `service`, `stats`, `decide`, and with the `herdr` feature `ws`; global `--format text|json|toon`; crate-level `Error`.
+- `src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, `fmt_facts`.
+- `src/diag.rs` — `Diagnostic` (file, line, severity, code, message).
+- `src/output.rs` — `Format` and the `Report` trait; renders commands as text, JSON, or TOON.
+- `src/config.rs` — `specdev.toml` (task contract, pipeline, acceptance, scope, quality) with built-in defaults.
+- `src/task.rs` — `Task`, `Status`, `Stage`; parse and `render()` (frontmatter + `## Log` regenerated, body byte-for-byte).
+  - `src/task/id.rs` — `TaskId` (`0007-slug`).
+  - `src/task/frontmatter.rs` — hand-written flat-YAML subset parser.
+  - `src/task/log.rs` — `## Log` line format.
+  - `src/task/store.rs` — `TaskStore`: loads `specs/tasks/` and `done/`, lookup, queue order, `_index.md`.
+  - `src/task/transition.rs` — the legal status/stage moves (`is_legal`, `targets`, `next`) and `## Log` replay.
+  - `src/task/cmd.rs` — `task new|list|show|index`.
+  - `src/task/state.rs` — `task advance|block|set|scope`: frontmatter + `## Log` only, stage gates, and a before/after `check` safety net.
+  - `src/task/done.rs` — `task done`: approval → done, archive to `done/`, CHANGELOG entry from `## Summary`, index.
+  - `src/task/drop.rs` — `task drop`: any open status → dropped, archive to `done/`, no CHANGELOG.
+- `src/check.rs` — `specdev check [--staged]`: task contract, log consistency, one active task, index freshness, scope vs changed files, quality gate, `unformatted`, plus the spec warnings from `status`. Errors exit 1.
+- `src/track.rs` — tracks (`specs/tracks/*.md`, plain Markdown, no frontmatter): parse through `md`, `with_checkpoint` (the only write, `## Checkpoints` only), `track-section` diagnostics.
+  - `src/track/cmd.rs` — `track new|list|show|checkpoint`; a day's checkpoints of one track share one CHANGELOG entry while it is the newest.
+- `src/service.rs` — the server client commands: `service start|stop|status`, `decide`, and `presence` for `status`; `service/client.rs` is the std-only HTTP client.
+- `src/ws.rs` — `specdev ws` (default `herdr` feature): the herdr workspace from `.ws.ron`. `ws/config.rs` (model, validation, pane labels and env per leaf), `ws/status.rs` (`.ws.ron` next to one `session.snapshot`), `ws/up.rs` (fresh build: layout per tab, typed commands, agents launched then settled, attach by `exec`), `ws/down.rs` (one `workspace.close`). herdr quirks (argv commands close their pane, `layout.apply` takes a tab or a workspace, socket `agent.start` returns while pending): `specs/herdr.md` Gotchas.
+- `src/stats.rs` — `specdev stats [paths...]`: asks the server for raw per-fn metrics and flags hotspots against `[stats.rust]`; signal only.
+- `src/vcs.rs` — changed files from the `git` CLI (read-only).
+- `src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
+- `src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
+- `src/init.rs` — scaffolds `specs/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md append-aware, idempotent).
+- `src/scan.rs` — parses `^^^`/`&&&` markers.
+- `src/tui.rs` + `tui/` — `specdev tui`: the interactive viewer, on tui-realm components.
   - `app.rs`: `Model`, which mounts the components, applies every `Msg`, and holds the only disk write.
   - Components:
     - `files.rs`: the files pane;
@@ -43,14 +43,14 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
     - `input.rs`: the one-line editor.
   - Behavior tests (`tests_behavior.rs`) drive `Model` headless through a `Harness`.
   - Reloads on an mtime+size poll and takes the project lock only per write.
-- `crates/cli/src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
-- `crates/cli/src/list.rs` — `list` and `list --stats`.
-- `crates/cli/src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
-- `skills/SKILL.md` — the shipped skill; `references/examples.md` — bundled examples.
+- `src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
+- `src/list.rs` — `list` and `list --stats`.
+- `src/skill.rs` — installs the bundled skills from `skills/<name>/`.
+- `skills/specdev/SKILL.md` — the shipped skill; `skills/specdev/references/` — bundled examples, config, and CLI reference; `skills/<name>/SKILL.md` — the sub-skills. The layout matches the install.
 - `crates/herdr` (`specdev-herdr`) — blocking client for herdr's Unix-socket API, protocol 22 (`specs/herdr.md`): socket resolution (`socket.rs`), one connection per request (`client.rs`), typed params and results (`types.rs`), `Error` keeping herdr's error code (`error.rs`), detached `herdr --session <name> server` start (`server.rs`). Live test: `cargo test -p specdev-herdr -- --ignored`.
 - `crates/api` (`specdev-api`) — the CLI/server contract: v1 bodies and route paths (`v1.rs`), `~/.specdev` and socket paths plus root-relative path checks (`paths.rs`), trusted roots and project resolution (`trust.rs`).
 - `crates/server` (`specdev-server`) — independently versioned service on a user-only Unix socket: `server.rs` (commands, env, socket bind/stale cleanup/shutdown), `http.rs` (axum `/v1` routes, error bodies), `worker.rs` (bounded queue, one decision thread), `store.rs` (the cache: plain in-memory maps per project), `code.rs` (syn stats engine, file walk, per-file cache by mtime + size), `decide.rs` (the `Decider` trait and its hosted Jev implementation on OpenRouter).
-- `crates/cli/tests/cli.rs` — end-to-end binary tests.
+- `tests/cli.rs` — end-to-end binary tests.
 
 ## Build & test
 
@@ -95,7 +95,7 @@ Keep the tree small; justify any addition in the change that adds it.
 
 ## Gotchas / Knowledge
 
-- `skills/SKILL.md` and `references/examples.md` are embedded via `include_str!` (`crates/cli/src/skill.rs`); editing them changes the installed skill on reinstall. `skill check` compares versions, so without a version bump an updated bundle shows as "LOCALLY MODIFIED".
+- The files under `skills/` are embedded via `include_str!` (`src/skill.rs`); the root package is the CLI, so they ship with it without symlinks; editing them changes the installed skill on reinstall. `skill check` compares versions, so without a version bump an updated bundle shows as "LOCALLY MODIFIED".
 - `AGENTS.md` injection is the only append-aware path in `init`; all other files are write-if-missing.
 - `init` and `skill` are still text-only; `--format json|toon` on them errors (`output::require_text`).
 - `check::task_diagnostics` decides "archived" from the file's location, so the safety net checks `task done`'s moved file as archived.

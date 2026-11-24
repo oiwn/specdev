@@ -1,7 +1,7 @@
 ---
 id: 0045-tui-milestone-2
 status: draft
-scope: [crates/cli/src/tui, crates/cli/tests/cli.rs, references/config.md]
+scope: [src/tui, tests/cli.rs, skills/specdev/references/config.md]
 created: 2026-11-17
 source: specs/ideas.md TUI simple interface; operator 2026-11-17; follow-ups recorded in 0043
 depends: [0043-tui-viewer, 0048-tui-realm-refactor]
@@ -52,3 +52,9 @@ Already shipped as direct fixes, outside this task: PageUp/PageDown page the fil
 - 2026-11-17 scope add crates/cli/tests/cli.rs — TUI panes, search, dashboard; key docs
 - 2026-11-17 scope add references/config.md — TUI panes, search, dashboard; key docs
 - 2026-11-20 set depends 0043-tui-viewer, 0048-tui-realm-refactor
+- 2026-11-24 scope add src/tui — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope add tests/cli.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope add skills/specdev/references/config.md — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/src/tui — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/tests/cli.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm references/config.md — root package is the CLI (2026-11-24): crates/cli moved to the root

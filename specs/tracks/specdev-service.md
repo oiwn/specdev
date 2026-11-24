@@ -6,7 +6,7 @@ Agents call the `specdev` CLI; the CLI calls a local `specdev-server` for heavy 
 
 ## State
 
-- Workspace: `crates/cli` (`specdev`), `crates/server` (`specdev-server`), `crates/api` (`specdev-api`, shared v1 types and path rules). Contract: `specs/binaries.md`.
+- Workspace: the root package (`specdev`, the CLI; `crates/cli` until 2026-11-24), `crates/server` (`specdev-server`), `crates/api` (`specdev-api`, shared v1 types and path rules). Contract: `specs/binaries.md`.
 - Server: HTTP + JSON over a user-only Unix socket (axum); routes `GET /v1/status`, `GET /v1/project`, `POST /v1/decide`, `POST /v1/code/stats`, `POST /v1/project/reset`, `POST /v1/shutdown`.
 - Lifecycle: `specdev service start` spawns `specdev-server serve` detached (binary from `SPECDEV_SERVER_BIN`, next to `specdev`, or `PATH`; output to `~/.specdev/logs/server.log`); `service stop` uses the shutdown route; `specdev status` shows a `Server:` line.
 - Device: Metal is a target-specific dependency feature on Apple Silicon and the default there; the `decide-metal` cargo feature is gone.

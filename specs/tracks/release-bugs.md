@@ -11,6 +11,7 @@ Collect the bugs that must be fixed before the next release in one place, then f
 - 2026-11-24: 0048 refactor done; recorded "tui blinks twice on first load", for 2026-11-25.
 - 2026-11-24: recorded notes on the skill source layout (symlinks in `crates/cli`, flat `skills/` + `references/` at the root); not scheduled.
 - 2026-11-24: "tui blinks twice": cause found by pty capture (chunked, unsynchronized frames, idle writes, clear on resize); fix in, checks pass, the operator confirmed live: no blink. Done.
+- 2026-11-24: skill sources: the root package is now the CLI, the skills are folded into `skills/<name>/`, the symlinks are gone; checks pass. Done.
 - 2026-11-24: two agent friction logs folded into `## Agent friction` (seven entries, logged only).
 
 ## Decisions
@@ -114,7 +115,7 @@ Collect the bugs that must be fixed before the next release in one place, then f
 
 **Goal:** the bundled skill sources live in one clear place, with no symlinks inside the `specdev` crate.
 
-- **When:** not now; notes only (operator, 2026-11-24).
+- **When:** recorded as notes, then done the same day (operator, 2026-11-24).
 - **Evidence:**
   - `crates/cli/skills -> ../../skills` and `crates/cli/references -> ../../references` are symlinks, kept so `include_str!("../skills/SKILL.md")` and `include_str!("../references/*.md")` in `crates/cli/src/skill.rs` resolve from the crate.
   - At the repo root, `skills/` mixes the main specdev skill (`skills/SKILL.md`) with sub-skills in folders (`code-health`, `crew`, `decide`, `orchestrator`, `workspace`), and `references/` (`cli.md`, `config.md`, `examples.md`) sits beside it, though it belongs to the specdev skill only.
@@ -123,7 +124,28 @@ Collect the bugs that must be fixed before the next release in one place, then f
   - why symlinks: does `cargo publish` package them correctly (it copies the target files), and is there a simpler way, such as keeping the sources inside `crates/cli` directly?
   - fold the sources into the same layout as `.agents/skills/`: `skills/specdev/SKILL.md` plus `skills/specdev/references/`, one folder per skill.
   - what else points at the current paths: `include_str!` in `skill.rs`, AGENTS.md (Gotchas), `specs/overview.md`, docs, and `specdev skill check`.
-- **Direction:** none yet; decide the layout first.
+- **Decision (operator, 2026-11-24):** the root package is the CLI. Rejected: sources in `.agents/` (still needs a symlink from the crate, and symposium and `skill install` write into that folder), and merging CLI and server (the split keeps the std-only CLI slim if a database such as SurrealDB, 46 MB, comes back to the server).
+
+#### Findings
+
+- The symlinks came with the workspace split (`9ee21d4`, 2026-11-13): the CLI moved to `crates/cli` while the sources stayed at the root, and `cargo publish` only packages files inside the package directory. They did package correctly (cargo copies the targets); the cost was readability.
+- The flat layout came from the single-crate repo (`skills/SKILL.md` since 2026-04-30). Symposium copied the crate's whole `skills/` folder as one skill, so `.agents/skills/specdev/` held the sub-skills nested and no `references/`: the three `skill-stale` warnings in `specdev check`.
+- **Done:**
+  - `crates/cli/{src,tests}` moved to the root (`git mv`). The root `Cargo.toml` is the `specdev` package plus the workspace (`members` api, herdr, server; `default-members = ["."]`), with an anchored `include` (`/src/**`, `/tests/**`, `/skills/**`, `/README.md`, `/CHANGELOG.md`). A bare `README.md` pattern also matched `website/README.md`.
+  - The skills are folded into the install layout: `skills/specdev/SKILL.md`, `skills/specdev/references/*.md`, and `skills/<name>/SKILL.md`. The symlinks and the root `references/` are gone, and the `include_str!` paths in `src/skill.rs` changed to match.
+  - The publish workflow reads the CLI version from the root `Cargo.toml` (`specdev:.`) and triggers on it too.
+  - Paths updated in README, `docs/commands.md`, `docs/configuration.md`, `docs/getting-started.md`, the website templates, the justfile, AGENTS.md, `specs/overview.md`, `specs/binaries.md`, `specs/ctx.md`, and `specs/tracks/specdev-service.md`. Done tasks, logs, and past findings keep the old paths as history.
+  - The open task scopes (0015, 0016, 0045, 0048) were moved through `specdev task scope`.
+
+#### Test report
+
+- **PASS:** `cargo fmt --check`, `cargo build`, `cargo build --no-default-features`, `cargo test` and `cargo test --workspace --all-features` (all suites green), and `cargo clippy` both ways with `-D warnings`.
+- **PASS:** `cargo package -p specdev --list` ships `src/`, `tests/`, the nine skill files, `README.md`, and `CHANGELOG.md`, and nothing from `specs/`, `docs/`, or `website/`. `cargo publish --dry-run` stops at `specdev-api` not on crates.io, which is expected before the dependency is published.
+- **PASS:** no symlinks left in tracked paths.
+- **PASS:** `skill install --local` then `skill check`: all six skills up to date. `specdev check` has 0 errors and no `skill-stale` warnings.
+- **PASS:** symposium's resync gives `.agents/skills/specdev/` with `SKILL.md` and `references/` and no nested sub-skills.
+- **Noted:** `.claude/skills/specdev/skills/` (symposium's plugin) holds two hashed copies of each sub-skill. That's symposium's own output, not ours.
+- **Noted:** 0048 is now 1089 words, over the 1000 limit, after the scope log lines.
 
 ## Agent friction
 
@@ -179,5 +201,6 @@ Friction with agents at work: this repo's crew (orch, coder, tester) and other p
 
 ## Checkpoints
 
+- 2026-11-24 — root package is the CLI; skill sources folded into skills/<name>/ as installed; no symlinks in the crate
 - 2026-11-24 — tui draws each frame once, buffered and as a synchronized update, and only when something changed; no blink on first load (confirmed live)
 - 2026-11-22 — ws up retries agent.start while herdr reports agent_pane_busy (fish passes 3/3); an error during ws up starts on a fresh line

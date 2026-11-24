@@ -50,7 +50,7 @@ task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
 
 ## Gotchas
 
-- `skills/SKILL.md` and `references/examples.md` are embedded via `include_str!` (`src/skill.rs`). Changes reach users only after `cargo install --path .` and `specdev skill install`; until then `specdev skill check` reports the installed skill as stale.
+- The bundled skills live in `skills/<name>/` in the layout they install to (`skills/specdev/SKILL.md` plus `skills/specdev/references/`) and are embedded via `include_str!` (`src/skill.rs`). The root package is the CLI, so they are inside it; no symlinks. Changes reach users only after `cargo install --path .` and `specdev skill install`; until then `specdev skill check` reports the installed skill as stale.
 - The `<!-- BEGIN/END specdev -->` block above is managed by `specdev init`; don't edit it by hand.
 - All Markdown analysis goes through `src/md.rs` (comrak, code-block aware). Don't add line-based heading or checkbox scanning elsewhere.
 - Task files are rewritten only through `Task::render()`: frontmatter and `## Log` are regenerated, the body between them is kept byte-for-byte.
@@ -70,4 +70,4 @@ The pre-commit hooks in `prek.toml` run the same plus `typos` and `gitleaks`.
 - **CI publishes, not agents.** `.github/workflows/publish.yml` (Release) runs on a push to `main` that changes `Cargo.toml`, or by manual dispatch. It tests, runs `cargo publish`, then tags `vX.Y.Z` and creates a GitHub release; each step is skipped when already done, so re-runs are safe. The token is the `CRATES_IO_TOKEN` secret.
 - **An agent's release prep** is: bump the versions, write `CHANGELOG.md`, run `cargo publish --dry-run` locally, and hand over. Never run `cargo publish`, push tags, or create releases yourself; the operator merges to `main`.
 - **Crates publish in dependency order:** `specdev-api`, `specdev-herdr`, then `specdev-server` and `specdev`. A local dry-run of a dependent crate fails until its dependency's new version is on crates.io; that's expected.
-- **Gotcha (since the workspace split):** the workflow reads `version` from the root `Cargo.toml`, which now only declares the workspace, and it triggers only on that file. Until it's updated for `crates/*/Cargo.toml`, it won't detect a release.
+- **Layout:** the root `Cargo.toml` is the `specdev` CLI package and the workspace; `crates/api`, `crates/herdr`, and `crates/server` are the other members. The workflow reads the CLI version from the root `Cargo.toml` and triggers on it and on `crates/*/Cargo.toml`.

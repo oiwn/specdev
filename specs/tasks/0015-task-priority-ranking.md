@@ -1,7 +1,7 @@
 ---
 id: 0015-task-priority-ranking
 status: draft
-scope: [specdev.toml, crates/cli/src/main.rs, crates/server/src/decide.rs, crates/cli/src/config.rs, crates/cli/tests/cli.rs, crates/cli/src/task/cmd.rs]
+scope: [specdev.toml, crates/server/src/decide.rs, src/main.rs, src/config.rs, tests/cli.rs, src/task/cmd.rs]
 created: 2026-10-31
 source: https://github.com/oiwn/specdev/issues/24
 depends: [0013-local-decision-model-spike, 0024-mcp-server-bootstrap]
@@ -57,3 +57,11 @@ Issue #24, first of the two chokepoints (priority + complexity, both decided). F
 - 2026-11-10 scope add crates/cli/tests/cli.rs — workspace split (0023): old src/ paths moved under crates/; still gated on 0026, plan rewritten before approval
 - 2026-11-10 scope add crates/cli/src/task/cmd.rs — workspace split (0023): old src/ paths moved under crates/; still gated on 0026, plan rewritten before approval
 - 2026-11-10 set depends 0013-local-decision-model-spike, 0024-mcp-server-bootstrap
+- 2026-11-24 scope add src/main.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope add src/config.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope add tests/cli.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope add src/task/cmd.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/src/main.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/src/config.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/tests/cli.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 scope rm crates/cli/src/task/cmd.rs — root package is the CLI (2026-11-24): crates/cli moved to the root

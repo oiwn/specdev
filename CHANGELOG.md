@@ -14,6 +14,7 @@ task. This coexists with any conventional release notes already here.
 ## 2026-11-24 — release bugs
 
 - tui draws each frame once, buffered and as a synchronized update, and only when something changed; no blink on first load (confirmed live)
+- root package is the CLI; skill sources folded into skills/<name>/ as installed; no symlinks in the crate
 - Track `release-bugs`
 
 ## 2026-11-22 — cloud jev

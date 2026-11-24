@@ -24,7 +24,7 @@ New track: `specs/tracks/insights.md` — skill/CLI friction fixes from the `~/.
 - Symposium's plugin sync rewrites `.agents/skills/specdev` without `references/`, so `check` reports the local skill stale; `specdev skill install --local` restores it until the next sync.
 - Remove the stale `specdev` MCP server entry from the operator's Claude Code config (it fails to connect).
 - Run `cargo agents sync` to review agent plugins after the dependency changes.
-- Review the track e2e test appended to `crates/cli/tests/cli.rs` (added with a shell heredoc, not the edit tool).
+- Review the track e2e test appended to `tests/cli.rs` (added with a shell heredoc, not the edit tool).
 - `specs/overview.md` is at 2282 words against its 1500 limit; trim or move detail out.
 - 0043 palette check was waived: `[tui.palette]` overrides from `specdev.toml` are unit-tested but never tried in a live terminal.
 - Task 0012 has a scope entry for a path that doesn't exist (`packaging/homebrew/specdev.rb`).

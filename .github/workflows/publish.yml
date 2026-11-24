@@ -9,6 +9,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "Cargo.toml"
       - "crates/*/Cargo.toml"
   workflow_dispatch:
 
@@ -33,7 +34,7 @@ jobs:
       - name: Read CLI version
         id: cli
         run: |
-          VERSION=$(grep -m1 '^version = "' crates/cli/Cargo.toml | cut -d '"' -f 2)
+          VERSION=$(grep -m1 '^version = "' Cargo.toml | cut -d '"' -f 2)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Any version missing on crates.io?
@@ -44,7 +45,7 @@ jobs:
             "specdev-api:crates/api" \
             "specdev-herdr:crates/herdr" \
             "specdev-server:crates/server" \
-            "specdev:crates/cli"; do
+            "specdev:."; do
             CRATE=${entry%%:*}
             MANIFEST=${entry##*:}/Cargo.toml
             VERSION=$(grep -m1 '^version = "' "$MANIFEST" | cut -d '"' -f 2)
@@ -141,7 +142,7 @@ jobs:
             "specdev-api:crates/api" \
             "specdev-herdr:crates/herdr" \
             "specdev-server:crates/server" \
-            "specdev:crates/cli"; do
+            "specdev:."; do
             CRATE=${entry%%:*}
             MANIFEST=${entry##*:}/Cargo.toml
             VERSION=$(grep -m1 '^version = "' "$MANIFEST" | cut -d '"' -f 2)

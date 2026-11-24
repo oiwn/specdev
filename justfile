@@ -70,7 +70,7 @@ jev-issue n:
         | jq -Rs '{state: ., questions: {kind: {type: "choice", instructions: "What kind of issue is this?", criteria: {bug: "something behaves wrongly", feature: "a new capability", chore: "cleanup, tooling, or hygiene", question: "asks or explores without demanding change"}}, heat: {type: "score", instructions: "How much friction is behind this issue?", criteria: ["none", "mild", "annoying", "painful"]}}}' \
         | specdev decide --format toon
 
-# What to do with a file's worst hotspot: just jev-hotspot crates/cli/src/task/transition.rs
+# What to do with a file's worst hotspot: just jev-hotspot src/task/transition.rs
 jev-hotspot f:
     #!/bin/sh
     set -e

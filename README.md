@@ -84,7 +84,7 @@ See [server setup](docs/server.md) for installation, startup, and the API.
 - [CLI commands and task workflow](docs/commands.md)
 - [Configuration](docs/configuration.md)
 - [Local server](docs/server.md)
-- [Agent skill](skills/SKILL.md) and [workflow examples](references/examples.md)
+- [Agent skill](skills/specdev/SKILL.md) and [workflow examples](skills/specdev/references/examples.md)
 
 ## License
 

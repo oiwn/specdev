@@ -122,4 +122,4 @@ border = "gray"               # pane borders
 - Every palette key takes a color name (`yellow`, `light red`, `dark gray`, ...) or `#rrggbb`. The file above lists all eleven; copy only the keys you change, and unknown keys or colors fail at startup with the key named.
 - The defaults are saturated truecolor values, not the terminal theme's `light *` ANSI names, because those often render washed out.
 
-See [commands](commands.md#tui) for the viewer's keys. See the [agent configuration reference](../references/config.md) for further explanation and configuration recipes. Server runtime settings are separate environment variables, documented in [server setup](server.md#settings).
+See [commands](commands.md#tui) for the viewer's keys. See the [agent configuration reference](../skills/specdev/references/config.md) for further explanation and configuration recipes. Server runtime settings are separate environment variables, documented in [server setup](server.md#settings).
