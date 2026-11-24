@@ -97,4 +97,29 @@ calls = true
 
 Every `specdev` call is recorded in `~/.specdev/logs/calls-YYYY-MM.jsonl` (see [call log](commands.md#call-log)). `calls = false` stops recording calls made in this project; `SPECDEV_CALL_LOG=0` stops it everywhere.
 
-See the [agent configuration reference](../references/config.md) for further explanation and configuration recipes. Server runtime settings are separate environment variables, documented in [server setup](server.md#settings).
+## TUI viewer
+
+```toml
+[tui]
+confirm_delete = true   # ask y/n before `d` deletes a ^^^ remark
+confirm_quit = true     # ask y/n before `q` or Esc quits
+
+[tui.palette]
+heading = "light yellow"
+muted = "dark gray"           # chrome, status bar, group headers
+frontmatter = "dark gray"
+code = "light cyan"
+checkbox_done = "light green"
+checkbox_open = "light yellow"
+remark = "light yellow"       # ^^^ blocks (border and text)
+answer = "light cyan"         # &&& blocks (border and text)
+selection = "light blue"      # border around the selected element
+dialog = "light green"        # the comment modal
+border = "gray"               # pane borders
+```
+
+- `confirm_delete` and `confirm_quit` default to `true`. With them off, `d` deletes a remark and `q` or Esc quits without asking; `Ctrl-C` always quits at once.
+- Every palette key takes a color name (`yellow`, `light red`, `dark gray`, ...) or `#rrggbb`. The file above lists all eleven; copy only the keys you change, and unknown keys or colors fail at startup with the key named.
+- The defaults are saturated truecolor values, not the terminal theme's `light *` ANSI names, because those often render washed out.
+
+See [commands](commands.md#tui) for the viewer's keys. See the [agent configuration reference](../references/config.md) for further explanation and configuration recipes. Server runtime settings are separate environment variables, documented in [server setup](server.md#settings).

@@ -80,26 +80,51 @@ fn core_skill() -> &'static BundledSkill {
 }
 
 pub fn install(local: bool) -> Result<(), Error> {
-    let base = if local {
-        PathBuf::from(".agents/skills")
+    let (label, base) = if local {
+        ("Local", PathBuf::from(".agents/skills"))
     } else {
-        home_dir().join(".agents/skills")
+        ("Global", home_dir().join(".agents/skills"))
     };
+    let display = display_path(label, &base);
+
+    let mut skills = Vec::new();
     for skill in SKILLS {
-        install_skill_to(&base.join(skill.name), skill)?;
+        skills.push(install_skill_to(&base.join(skill.name), skill)?);
     }
+
+    let scope = ScopeInstall {
+        label,
+        display,
+        skills,
+    };
+    print!("{}", render_install(&scope, &Palette::detect()));
     Ok(())
 }
 
 /// The core specdev skill at an exact directory (tests).
 #[cfg(test)]
-pub fn install_to(target: &Path) -> Result<(), Error> {
+fn install_to(target: &Path) -> Result<InstallReport, Error> {
     install_skill_to(target, core_skill())
 }
 
-fn install_skill_to(target: &Path, skill: &BundledSkill) -> Result<(), Error> {
+/// Install one skill, writing only files whose content differs, and report
+/// what changed so the caller can summarize it.
+fn install_skill_to(
+    target: &Path,
+    skill: &BundledSkill,
+) -> Result<InstallReport, Error> {
+    let was_installed = target.join("SKILL.md").exists();
+    let previous = read_manifest_version(target);
+    let mut added = 0;
+    let mut changed = 0;
+
     for (rel, content) in skill.files {
         let path = target.join(rel);
+        match fs::read_to_string(&path) {
+            Ok(installed) if installed == *content => continue,
+            Ok(_) => changed += 1,
+            Err(_) => added += 1,
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -107,8 +132,46 @@ fn install_skill_to(target: &Path, skill: &BundledSkill) -> Result<(), Error> {
     }
     write_manifest(target)?;
 
-    println!("Installed {} skill to {}", skill.name, target.display());
-    Ok(())
+    let state = if !was_installed {
+        InstallState::Installed
+    } else if added + changed > 0 {
+        InstallState::Updated
+    } else {
+        InstallState::Unchanged
+    };
+    // A fresh install has no previous state to compare against, so it only
+    // reports the version.
+    let counts = if was_installed {
+        change_counts(added, changed)
+    } else {
+        String::new()
+    };
+    Ok(InstallReport {
+        name: skill.name,
+        state,
+        detail: version_detail(&previous),
+        counts,
+    })
+}
+
+fn version_detail(previous: &Option<String>) -> String {
+    match previous {
+        Some(previous) if previous != CURRENT_VERSION => {
+            format!("{previous} → {CURRENT_VERSION}")
+        }
+        _ => CURRENT_VERSION.to_string(),
+    }
+}
+
+fn change_counts(added: usize, changed: usize) -> String {
+    let mut parts = Vec::new();
+    if added > 0 {
+        parts.push(format!("{added} added"));
+    }
+    if changed > 0 {
+        parts.push(format!("{changed} changed"));
+    }
+    parts.join(", ")
 }
 
 pub fn check() -> Result<(), Error> {
@@ -212,7 +275,12 @@ fn check_skill_at(
 
 fn write_manifest(target: &Path) -> Result<(), Error> {
     let content = format!("specdev_version={CURRENT_VERSION}\n");
-    fs::write(target.join(META_FILENAME), content)?;
+    let path = target.join(META_FILENAME);
+    // Reinstalling an unchanged skill must not touch any file, mtime included.
+    if fs::read_to_string(&path).ok().as_deref() == Some(content.as_str()) {
+        return Ok(());
+    }
+    fs::write(path, content)?;
     Ok(())
 }
 
@@ -259,8 +327,8 @@ fn display_path(label: &str, base: &Path) -> String {
     }
 }
 
-/// ANSI palette for `skill check`: raw escapes, only when stdout is a
-/// terminal and `NO_COLOR` is unset.
+/// ANSI palette for `skill check` and `skill install`: raw escapes, only when
+/// stdout is a terminal and `NO_COLOR` is unset.
 struct Palette {
     color: bool,
 }
@@ -331,6 +399,46 @@ struct SkillCheck {
     name: &'static str,
     installed: bool,
     files: Vec<FileReport>,
+}
+
+struct ScopeInstall {
+    label: &'static str,
+    display: String,
+    skills: Vec<InstallReport>,
+}
+
+/// The outcome of installing one skill, with the version and change counts
+/// already rendered so the layout can measure its columns first.
+#[derive(Debug)]
+struct InstallReport {
+    name: &'static str,
+    state: InstallState,
+    detail: String,
+    counts: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum InstallState {
+    Installed,
+    Updated,
+    Unchanged,
+}
+
+impl InstallState {
+    fn label(self) -> &'static str {
+        match self {
+            InstallState::Installed => "installed",
+            InstallState::Updated => "updated",
+            InstallState::Unchanged => "unchanged",
+        }
+    }
+
+    fn tone(self) -> Tone {
+        match self {
+            InstallState::Installed | InstallState::Updated => Tone::Ok,
+            InstallState::Unchanged => Tone::Absent,
+        }
+    }
 }
 
 /// A skill's presentation state, derived once so column widths can be
@@ -559,6 +667,56 @@ fn render_check(scopes: &[ScopeCheck], palette: &Palette) -> String {
                 out.push('\n');
             }
         }
+    }
+    out
+}
+
+fn render_install(scope: &ScopeInstall, palette: &Palette) -> String {
+    let name_width = scope
+        .skills
+        .iter()
+        .map(|skill| skill.name.len())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    // The state column matches `skill check`, which sizes for "not installed",
+    // so versions line up with check's detail column.
+    let state_width = scope
+        .skills
+        .iter()
+        .map(|skill| skill.state.label().len())
+        .max()
+        .unwrap_or(0)
+        .max("not installed".len())
+        + 5;
+    let detail_width = scope
+        .skills
+        .iter()
+        .map(|skill| skill.detail.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 3;
+    let label_width = "Global".len().max("Local".len()) + 2;
+
+    let mut out = String::new();
+    out.push_str(&palette.bold(&format!("{:<label_width$}", scope.label)));
+    out.push_str(&palette.bold(&scope.display));
+    out.push('\n');
+    for skill in &scope.skills {
+        out.push_str(&format!("  {:<name_width$}", skill.name));
+        out.push_str(
+            &skill
+                .state
+                .tone()
+                .paint(palette, &format!("{:<state_width$}", skill.state.label())),
+        );
+        if skill.counts.is_empty() {
+            out.push_str(&skill.detail);
+        } else {
+            out.push_str(&format!("{:<detail_width$}", skill.detail));
+            out.push_str(&skill.counts);
+        }
+        out.push('\n');
     }
     out
 }
@@ -825,6 +983,97 @@ mod tests {
         let reinstalled = std::fs::read_to_string(&skill).unwrap();
         assert_eq!(original, reinstalled);
         assert_ne!(reinstalled, "tampered");
+    }
+
+    #[test]
+    fn install_reports_installed_updated_unchanged() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("skills/specdev");
+
+        let report = install_to(&target).unwrap();
+        assert_eq!(report.state, InstallState::Installed);
+        assert_eq!(report.detail, CURRENT_VERSION);
+        assert!(report.counts.is_empty());
+
+        let report = install_to(&target).unwrap();
+        assert_eq!(report.state, InstallState::Unchanged);
+        assert!(report.counts.is_empty());
+
+        // Older stamp, one file gone, one hand-edited: updated from 0.0.1.
+        std::fs::write(target.join(META_FILENAME), "specdev_version=0.0.1\n")
+            .unwrap();
+        std::fs::remove_file(target.join("references/config.md")).unwrap();
+        let skill = target.join("SKILL.md");
+        let mut content = std::fs::read_to_string(&skill).unwrap();
+        content.push_str("\nlocal edit\n");
+        std::fs::write(&skill, content).unwrap();
+
+        let report = install_to(&target).unwrap();
+        assert_eq!(report.state, InstallState::Updated);
+        assert_eq!(report.counts, "1 added, 1 changed");
+        assert_eq!(report.detail, format!("0.0.1 → {CURRENT_VERSION}"));
+    }
+
+    #[test]
+    fn reinstall_leaves_unchanged_files_alone() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("skills/specdev");
+        install_to(&target).unwrap();
+
+        // A rewrite would fail; an untouched file keeps its mtime and mode.
+        let skill = target.join("SKILL.md");
+        let mut permissions = std::fs::metadata(&skill).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&skill, permissions).unwrap();
+
+        let report = install_to(&target).unwrap();
+        assert_eq!(report.state, InstallState::Unchanged);
+    }
+
+    #[test]
+    fn skill_install_plain_rendering() {
+        fn report(
+            name: &'static str,
+            state: InstallState,
+            detail: &str,
+            counts: &str,
+        ) -> InstallReport {
+            InstallReport {
+                name,
+                state,
+                detail: detail.to_string(),
+                counts: counts.to_string(),
+            }
+        }
+
+        let scope = ScopeInstall {
+            label: "Local",
+            display: ".agents/skills".to_string(),
+            skills: vec![
+                report(
+                    "specdev",
+                    InstallState::Updated,
+                    "0.5.1 → 0.5.2",
+                    "3 added, 1 changed",
+                ),
+                report("decide", InstallState::Unchanged, "0.5.2", ""),
+                report("code-health", InstallState::Unchanged, "0.5.2", ""),
+                report("orchestrator", InstallState::Installed, "0.5.2", ""),
+                report("crew", InstallState::Installed, "0.5.2", ""),
+                report("workspace", InstallState::Installed, "0.5.2", ""),
+            ],
+        };
+
+        let expected = concat!(
+            "Local   .agents/skills\n",
+            "  specdev      updated           0.5.1 → 0.5.2   3 added, 1 changed\n",
+            "  decide       unchanged         0.5.2\n",
+            "  code-health  unchanged         0.5.2\n",
+            "  orchestrator installed         0.5.2\n",
+            "  crew         installed         0.5.2\n",
+            "  workspace    installed         0.5.2\n",
+        );
+        assert_eq!(render_install(&scope, &Palette { color: false }), expected);
     }
 
     #[test]

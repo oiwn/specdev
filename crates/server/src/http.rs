@@ -18,8 +18,9 @@ use specdev_api::v1::{self, DecideRequest, ErrorBody, ErrorDetail, code};
 use tokio::sync::Notify;
 
 use crate::code::CodeError;
+use crate::decide::DecideError;
 use crate::store::Store;
-use crate::worker::{DecideError, Inference};
+use crate::worker::Inference;
 
 /// Request bodies above this are refused before parsing.
 const BODY_LIMIT: usize = 65_536;
@@ -121,11 +122,14 @@ impl From<DecideError> for ApiError {
             DecideError::Deadline => {
                 Self::new(StatusCode::GATEWAY_TIMEOUT, code::DEADLINE, message)
             }
-            DecideError::Model(_) => Self::new(
+            DecideError::Unconfigured(_) => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                code::MODEL_UNAVAILABLE,
+                code::DECIDER_UNCONFIGURED,
                 message,
             ),
+            DecideError::Upstream(_) => {
+                Self::new(StatusCode::BAD_GATEWAY, code::UPSTREAM, message)
+            }
             DecideError::Internal(_) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 code::INTERNAL,
@@ -202,6 +206,7 @@ async fn status(State(app): State<App>, headers: HeaderMap) -> Json<v1::Status> 
         version: env!("CARGO_PKG_VERSION").into(),
         api: v1::API.into(),
         model: app.inference.model(),
+        decider: Some(app.inference.decider()),
         queue: app.inference.queue(),
         project,
         project_error,

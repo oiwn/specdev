@@ -33,7 +33,7 @@ You are the orchestrator. You talk to the operator, plan, split work, hand it to
 
 ## Hand a worker a task
 
-1. **New task for that worker → fresh context first:** `herdr agent prompt <name> "/new"`, then `herdr agent wait <name> --until idle --timeout 15000` (no model turn runs, so it never shows `working`).
+1. **New task for that worker → fresh context first:** `herdr agent prompt <name> "/new"`, then `herdr agent wait <name> --until idle --until done --timeout 15000`. No model turn runs, so it never shows `working`, and an agent whose last turn ended in `done` stays `done`.
 2. **Prompt with a pointer, not a plan:** a few hundred characters naming:
    - the role and the task file;
    - what it may edit;

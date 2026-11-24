@@ -47,6 +47,7 @@
 - **0051-ws-up-down** — done — ws up down (operator 2026-11-21: herdr build step 2, part 2 (specs/herdr.md))
 - **0052-ws-up-progress** — done — ws up progress (specs/roadmap.md: ws up progress display (operator 2026-11-22))
 - **0053-agent-context-and-tui-quit** — done — agent context and tui quit (operator 2026-11-22: agent context handling (specs/swarm.md, Context lifetime) + roadmap TUI quit confirmation)
+- **0056-cloud-jev** — done — cloud jev
 
 ## Dropped
 

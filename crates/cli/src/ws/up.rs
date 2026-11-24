@@ -26,6 +26,10 @@ const AGENT_READY_MS: u64 = 60_000;
 const SERVER_START: Duration = Duration::from_secs(15);
 /// How long one settle slice waits before the wait line is redrawn.
 const SETTLE_SLICE: Duration = Duration::from_secs(1);
+/// How long an `agent.start` may be retried while its pane's shell starts.
+const PANE_BUSY_READY: Duration = Duration::from_secs(10);
+/// How often `agent.start` is retried while herdr answers `agent_pane_busy`.
+const PANE_BUSY_POLL: Duration = Duration::from_millis(200);
 
 /// One tab to build: its layout and what runs in its panes.
 #[derive(Debug, PartialEq)]
@@ -175,6 +179,46 @@ pub fn run(
     let live = format == Format::Text && std::io::stdout().is_terminal();
     let mut progress = Progress::new(live, std::io::stdout());
 
+    let result = setup(file, root, client, &mut progress);
+    if result.is_err() {
+        // End a half-drawn wait line, or the error starts at its end.
+        progress.end_line();
+    }
+    result?;
+
+    if live {
+        // Every step was already printed as it happened; the report would
+        // only repeat them, so all that is left is the attach line.
+        println!("attach: herdr session attach {}", file.session);
+    } else {
+        let (steps, _) = progress.into_inner();
+        let report = UpReport {
+            session: file.session.clone(),
+            workspace: label,
+            steps,
+            attach: format!("herdr session attach {}", file.session),
+        };
+        output::emit(&report, format)?;
+    }
+
+    if !no_attach && live {
+        // Replaces this process; returns only when exec fails.
+        let err = Command::new(specdev_herdr::herdr_binary())
+            .args(["session", "attach", &file.session])
+            .exec();
+        return Err(Error::Herdr(format!("attaching to herdr: {err}")));
+    }
+    Ok(())
+}
+
+/// Get the session and the workspace to the state `.ws.ron` describes.
+fn setup<W: Write>(
+    file: &WsFile,
+    root: &Path,
+    client: &Client,
+    progress: &mut Progress<W>,
+) -> Result<(), Error> {
+    let label = file.workspace_label();
     match client.connect() {
         Ok(_) => {}
         Err(specdev_herdr::Error::ServerNotRunning { .. }) => {
@@ -198,30 +242,7 @@ pub fn run(
                 missing.join(", ")
             )));
         }
-        Existing::Absent => build(file, root, client, &mut progress)?,
-    }
-
-    if live {
-        // Every step was already printed as it happened; the report would
-        // only repeat them, so all that is left is the attach line.
-        println!("attach: herdr session attach {}", file.session);
-    } else {
-        let (steps, _) = progress.into_inner();
-        let report = UpReport {
-            session: file.session.clone(),
-            workspace: label,
-            steps,
-            attach: format!("herdr session attach {}", file.session),
-        };
-        output::emit(&report, format)?;
-    }
-
-    if !no_attach && live {
-        // Replaces this process; returns only when exec fails.
-        let err = Command::new(specdev_herdr::herdr_binary())
-            .args(["session", "attach", &file.session])
-            .exec();
-        return Err(Error::Herdr(format!("attaching to herdr: {err}")));
+        Existing::Absent => build(file, root, client, progress)?,
     }
     Ok(())
 }
@@ -302,17 +323,38 @@ fn build<W: Write>(
     // The socket's `agent.start` returns while the launch is still pending
     // (unlike the `herdr agent start` CLI), so launch every agent first,
     // then wait for each to settle and report the state it settled in.
+    // A fresh pane's shell may still be starting (fish is slow to draw its
+    // prompt), and `agent.start` refuses a pane that is not yet an available
+    // shell (`agent_pane_busy`): retry on exactly that answer. herdr's own
+    // check is the only reliable one; matching the shell and foreground pids
+    // (`pane.process_info`) was already true while herdr still refused.
     for tab in &tabs {
         for agent in &tab.agents {
-            client
-                .agent_start(&AgentStart {
-                    name: agent.name.clone(),
-                    kind: agent.kind.clone(),
-                    pane_id: pane(&tab.label, &agent.name)?,
-                    args: agent.args.clone(),
-                    timeout_ms: Some(AGENT_READY_MS),
-                })
-                .map_err(|err| at(&tab.label, Some(&agent.name), err))?;
+            let pane_id = pane(&tab.label, &agent.name)?;
+            start_when_ready(
+                || {
+                    client
+                        .agent_start(&AgentStart {
+                            name: agent.name.clone(),
+                            kind: agent.kind.clone(),
+                            pane_id: pane_id.clone(),
+                            args: agent.args.clone(),
+                            timeout_ms: Some(AGENT_READY_MS),
+                        })
+                        .map(|_| ())
+                },
+                std::thread::sleep,
+                PANE_BUSY_READY,
+            )
+            .map_err(|err| match err {
+                PaneBusy::Herdr(err) => at(&tab.label, Some(&agent.name), err),
+                PaneBusy::Slow => Error::Herdr(format!(
+                    "{}/{}: pane {pane_id} is not at a shell prompt after {} s",
+                    tab.label,
+                    agent.name,
+                    PANE_BUSY_READY.as_secs()
+                )),
+            })?;
         }
     }
     for tab in &tabs {
@@ -329,6 +371,42 @@ fn build<W: Write>(
     }
     client.workspace_focus(&workspace_id)?;
     Ok(())
+}
+
+/// Why the retried `agent.start` stopped short.
+#[derive(Debug)]
+enum PaneBusy {
+    /// `agent_start` failed with an error other than `agent_pane_busy`.
+    Herdr(specdev_herdr::Error),
+    /// herdr still answered `agent_pane_busy` after the cap.
+    Slow,
+}
+
+/// Retry `agent.start` while herdr answers `agent_pane_busy`: a fresh pane's
+/// shell has not reached a state herdr accepts as an available shell yet.
+/// Any other answer (success or error) ends the loop at once. `pause` is
+/// `thread::sleep` in production, a recorder in tests; it is only called
+/// while the pane is busy and the cap is not spent.
+fn start_when_ready(
+    mut start: impl FnMut() -> Result<(), specdev_herdr::Error>,
+    mut pause: impl FnMut(Duration),
+    limit: Duration,
+) -> Result<(), PaneBusy> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match start() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.is(specdev_herdr::code::AGENT_PANE_BUSY) => {
+                if waited >= limit {
+                    return Err(PaneBusy::Slow);
+                }
+                let step = PANE_BUSY_POLL.min(limit - waited);
+                pause(step);
+                waited += step;
+            }
+            Err(err) => return Err(PaneBusy::Herdr(err)),
+        }
+    }
 }
 
 /// Wait until a launched agent is idle, blocked, or done, and describe it.
@@ -478,5 +556,93 @@ mod tests {
             existing(&file, &restored),
             Existing::Stale(vec!["orch".into(), "coder".into()])
         );
+    }
+
+    /// herdr's "this pane is not an available shell yet" answer.
+    fn pane_busy() -> specdev_herdr::Error {
+        specdev_herdr::Error::Herdr {
+            code: specdev_herdr::code::AGENT_PANE_BUSY.into(),
+            message: "agent target pane w1:p2 is not an available shell".into(),
+        }
+    }
+
+    #[test]
+    fn an_agent_starts_at_once_when_the_pane_is_ready() {
+        let mut calls = 0;
+        let result = start_when_ready(
+            || {
+                calls += 1;
+                Ok(())
+            },
+            |_| panic!("no pause once the start is accepted"),
+            PANE_BUSY_READY,
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn an_agent_start_retries_while_herdr_says_the_pane_is_busy() {
+        // The fish-shell race: refused for two answers, then accepted.
+        let mut calls = 0;
+        let mut pauses = Vec::new();
+        let result = start_when_ready(
+            || {
+                calls += 1;
+                if calls < 3 { Err(pane_busy()) } else { Ok(()) }
+            },
+            |step| pauses.push(step),
+            PANE_BUSY_READY,
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(pauses, [PANE_BUSY_POLL, PANE_BUSY_POLL]);
+    }
+
+    #[test]
+    fn an_agent_start_that_stays_busy_times_out() {
+        let mut calls = 0;
+        let mut pauses = Vec::new();
+        let result = start_when_ready(
+            || {
+                calls += 1;
+                Err(pane_busy())
+            },
+            |step| pauses.push(step),
+            Duration::from_millis(500),
+        );
+        assert!(matches!(result, Err(PaneBusy::Slow)));
+        // Retried until the cap, never sleeping past it.
+        assert_eq!(calls, 4);
+        assert_eq!(
+            pauses,
+            [
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                Duration::from_millis(100),
+            ]
+        );
+    }
+
+    #[test]
+    fn another_start_error_ends_the_retries() {
+        let mut calls = 0;
+        let result = start_when_ready(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(pane_busy())
+                } else {
+                    Err(specdev_herdr::Error::Herdr {
+                        code: specdev_herdr::code::AGENT_NAME_TAKEN.into(),
+                        message: "an agent named orch already exists".into(),
+                    })
+                }
+            },
+            |_| {},
+            PANE_BUSY_READY,
+        );
+        assert!(matches!(result, Err(PaneBusy::Herdr(_))));
+        assert_eq!(calls, 2);
     }
 }

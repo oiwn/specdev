@@ -52,6 +52,16 @@ impl<W: Write> Progress<W> {
         }
     }
 
+    /// End the line a wait left open, so a message that follows (an error,
+    /// say) starts on its own line instead of after the half-drawn one.
+    pub fn end_line(&mut self) {
+        if self.open {
+            let _ = write!(self.out, "\r\x1b[2K\n");
+            let _ = self.out.flush();
+            self.open = false;
+        }
+    }
+
     /// End a redrawn line: cursor home, then the ANSI clear-line.
     fn clear_open(&mut self) {
         if self.open {
@@ -120,5 +130,38 @@ mod tests {
         let (_, tail) = out.rsplit_once("\r\x1b[2K").unwrap();
         assert_eq!(tail, "  coder: opencode agent ready (idle)\n");
         assert_eq!(out.matches("waiting for").count(), 2);
+    }
+
+    #[test]
+    fn end_line_clears_the_wait_and_ends_the_line() {
+        let mut p = Progress::new(true, Vec::new());
+        p.push("tab crew (tab-2)".into());
+        p.waiting("  coder: waiting for opencode… 6 s");
+        p.end_line();
+        // The half-drawn wait is erased and the line closed, so an error
+        // printed next starts at column 0 of a fresh line.
+        assert_eq!(
+            written(&p),
+            "tab crew (tab-2)\n  coder: waiting for opencode… 6 s\r\x1b[2K\n"
+        );
+        // Nothing is left open: the next step is written as is.
+        p.push("  coder: opencode agent ready (idle)".into());
+        assert_eq!(
+            written(&p),
+            "tab crew (tab-2)\n  coder: waiting for opencode… 6 s\r\x1b[2K\n  coder: opencode agent ready (idle)\n"
+        );
+    }
+
+    #[test]
+    fn end_line_does_nothing_without_an_open_line() {
+        let mut p = Progress::new(true, Vec::new());
+        p.push("tab crew (tab-2)".into());
+        p.end_line();
+        assert_eq!(written(&p), "tab crew (tab-2)\n");
+
+        let mut quiet = Progress::new(false, Vec::new());
+        quiet.waiting("  coder: waiting for opencode… 6 s");
+        quiet.end_line();
+        assert!(quiet.out.is_empty());
     }
 }

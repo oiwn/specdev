@@ -30,14 +30,26 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 - `crates/cli/src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
 - `crates/cli/src/init.rs` — scaffolds `specs/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md append-aware, idempotent).
 - `crates/cli/src/scan.rs` — parses `^^^`/`&&&` markers.
-- `crates/cli/src/tui/` — `specdev tui`: the interactive viewer. `doc.rs` (file → commentable blocks, remark insertion; task files through `Task::render`), `browser.rs` (grouped file list), `render.rs` (panes, headless-testable), `theme.rs` (`[tui.palette]` → styles), `input.rs` (one-line composer). Reloads on mtime+size poll; takes the project lock only per write.
+- `crates/cli/src/tui.rs` + `tui/` — `specdev tui`: the interactive viewer, on tui-realm components.
+  - `app.rs`: `Model`, which mounts the components, applies every `Msg`, and holds the only disk write.
+  - Components:
+    - `files.rs`: the files pane;
+    - `view.rs`: the document view, with block and item modes;
+    - `composer.rs`, `help.rs`, `confirm.rs`: the popups.
+  - Plain Rust, no tui-realm:
+    - `doc.rs`: file → commentable blocks, remark insertion; task files go through `Task::render`;
+    - `browser.rs`: the grouped file list;
+    - `theme.rs`: `[tui.palette]` → styles;
+    - `input.rs`: the one-line editor.
+  - Behavior tests (`tests_behavior.rs`) drive `Model` headless through a `Harness`.
+  - Reloads on an mtime+size poll and takes the project lock only per write.
 - `crates/cli/src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
 - `crates/cli/src/list.rs` — `list` and `list --stats`.
 - `crates/cli/src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
 - `skills/SKILL.md` — the shipped skill; `references/examples.md` — bundled examples.
 - `crates/herdr` (`specdev-herdr`) — blocking client for herdr's Unix-socket API, protocol 22 (`specs/herdr.md`): socket resolution (`socket.rs`), one connection per request (`client.rs`), typed params and results (`types.rs`), `Error` keeping herdr's error code (`error.rs`), detached `herdr --session <name> server` start (`server.rs`). Live test: `cargo test -p specdev-herdr -- --ignored`.
 - `crates/api` (`specdev-api`) — the CLI/server contract: v1 bodies and route paths (`v1.rs`), `~/.specdev` and socket paths plus root-relative path checks (`paths.rs`), trusted roots and project resolution (`trust.rs`).
-- `crates/server` (`specdev-server`) — independently versioned service on a user-only Unix socket: `server.rs` (commands, env, socket bind/stale cleanup/shutdown), `http.rs` (axum `/v1` routes, error bodies), `worker.rs` (bounded queue, one inference thread), `store.rs` (the cache: plain in-memory maps per project), `code.rs` (syn stats engine, file walk, per-file cache by mtime + size), `decide.rs` (TinyJev/Candle). Metal is compiled in and the default on Apple Silicon; CPU elsewhere.
+- `crates/server` (`specdev-server`) — independently versioned service on a user-only Unix socket: `server.rs` (commands, env, socket bind/stale cleanup/shutdown), `http.rs` (axum `/v1` routes, error bodies), `worker.rs` (bounded queue, one decision thread), `store.rs` (the cache: plain in-memory maps per project), `code.rs` (syn stats engine, file walk, per-file cache by mtime + size), `decide.rs` (the `Decider` trait and its hosted Jev implementation on OpenRouter).
 - `crates/cli/tests/cli.rs` — end-to-end binary tests.
 
 ## Build & test
@@ -72,13 +84,14 @@ Keep the tree small; justify any addition in the change that adds it.
 - `comrak` (defaults off) — Markdown AST with source positions; never used to re-render.
 - `ron` 0.12 (`herdr` feature) — parses `.ws.ron`; with `specdev-herdr` measured +256 KB on the release binary (2.72 → 2.98 MB). Rejected: TOML/YAML (the file already exists in RON).
 - `ratatui` 0.30 (+ its crossterm backend) — `specdev tui` only; measured +289 KB on the release binary (2.28 → 2.57 MB). Rejected: `cursive` (bigger tree, backend abstraction we don't need), hand-rolled crossterm rendering (the viewer's panes want widgets and layout), `notify`/`tui-textarea` (mtime polling and a one-line editor are smaller than any crate).
+- `tuirealm` 4.1 (defaults off, `crossterm` only) — `specdev tui`'s components, messages, and focus. It's the base for 0045 (search, Dashboard, forms). Measured +70 KB on the release binary (3.15 → 3.23 MB, task 0048). No derive, no async, no `tui-realm-stdlib`.
 - `serde` + `toml` (config), `serde_json` (JSON), `toon-format` (TOON, defaults off — its `cli` feature pulls clap, ratatui, syntect).
 - `chrono` (`clock`, `std`) — local dates.
 - `glob` 0.3 (zero deps) — scope matching with `require_literal_separator`; `globset` rejected (regex + aho-corasick).
 - `clap`, `thiserror`. Frontmatter is a hand-written flat-YAML parser; no YAML crate.
 - `syn` + `proc-macro2` (span-locations) (0014) — Rust AST parsing for code stats; server-only since 0.5; pure-Rust. Rejected: tree-sitter (C toolchain), rustc crates (unstable), hand lexer (fragile). syn's `printing` is on for `Spanned` (span lines).
 - Git: the `git` CLI, read-only; no `git2`/`gix` (C build, large tree, can diverge from the user's git). Revisit only for bulk history access or no-git environments; then prefer `gix`.
-- `candle-core`/`candle-nn`/`candle-transformers`, `tokenizers`, `hf-hub` — server-only in-process TinyJev inference and explicit preparation. `axum` (`http1`, `json`, `tokio`) and `tokio` serve HTTP + JSON on a Unix socket and bound the work; `rmcp` was dropped with MCP (0040). `tracing-subscriber` (`fmt`, `ansi`; no regex `env-filter`) prints server logs. `surrealdb` was removed on 2026-11-11 (it held only project rows and cost 46 MB of binary and minutes of build time); the cache is `std` maps until a feature needs a database. The CLI has none of these; it shares only `specdev-api` (serde, serde_json, toml, thiserror, all already in its tree).
+- HTTP client and `dotenvy` (0056): server-only, to call hosted Jev and load its key from `.env`; `candle-*`, `tokenizers` and `hf-hub` were removed with local inference. `axum` (`http1`, `json`, `tokio`) and `tokio` serve HTTP + JSON on a Unix socket and bound the work; `rmcp` was dropped with MCP (0040). `tracing-subscriber` (`fmt`, `ansi`; no regex `env-filter`) prints server logs. `surrealdb` was removed on 2026-11-11 (it held only project rows and cost 46 MB of binary and minutes of build time); the cache is `std` maps until a feature needs a database. The CLI has none of these; it shares only `specdev-api` (serde, serde_json, toml, thiserror, all already in its tree).
 
 ## Gotchas / Knowledge
 
@@ -89,7 +102,7 @@ Keep the tree small; justify any addition in the change that adds it.
 - The git environment passes through unchanged so `--staged` inside a hook reads the hook's `GIT_INDEX_FILE`. E2e tests run every spawned command through `isolated()` (hook variables stripped, `GIT_CEILING_DIRECTORIES` set) and point `HOME` at a tempdir for skill tests.
 - Test fixtures needing trailing spaces (Markdown hard breaks) use `concat!` with escapes — editors strip them from multi-line literals.
 - comrak counts `1. [x]` as a task item (GFM); `md` counts only bullet-list task items.
-- Workspace tests remain model-free. Inference rebuilds Qwen3 model state per call from shared weights because its cache reset is private. Metal requires both candle-core/metal and candle-nn/metal; they are target-specific dependency features for `aarch64` macOS, not a cargo feature, and socket tests force `SPECDEV_SERVER_DEVICE=cpu`. Numerical parity was established; golden fixtures, parity runners and Python reference tooling were removed at the operator's request.
+- Workspace tests stay network-free: the decider is tested against a fake. Live Jev calls are manual checks only.
 - Server logs ignore `RUST_LOG` so a shell-wide setting doesn't flood them; use `SPECDEV_SERVER_LOG`.
 - macOS limits a socket path to 103 bytes; the server refuses longer paths with a hint to set `SPECDEV_SERVER_SOCKET`. The server's worker thread exits only after the router (the last `Inference` handle) drops, which `axum::serve` does on graceful shutdown.
 - Code stats paths are relative to the `specdev-root` header's directory (the caller's cwd), not the project root; the cache key is the path relative to the canonical root. The server never reads `specdev.toml`: thresholds are applied in the CLI.
@@ -99,5 +112,6 @@ Keep the tree small; justify any addition in the change that adds it.
 - Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
 - `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.
 - This repo dogfoods its own `specs/` and `specdev.toml` (`forbid_tables = true`).
-- ratatui 0.30 is split into `ratatui-core`/`ratatui-widgets`/`ratatui-crossterm` and moved `Borders`/stateful-list APIs versus the 0.2x docs most examples show; trust the crate's own docs. Render tests run headlessly on `TestBackend` (`tui/render.rs`), so no test needs a terminal.
+- ratatui 0.30 is split into `ratatui-core`/`ratatui-widgets`/`ratatui-crossterm` and moved `Borders`/stateful-list APIs versus the 0.2x docs most examples show; trust the crate's own docs. Render tests run headlessly on `TestBackend` (the component tests and `tui/tests_behavior.rs`), so no test needs a terminal.
+- tui-realm: the app starts no listener thread (`EventListenerCfg::default()`). Keys go through `Model::handle` on the main thread, which the behavior tests share. tui-realm's own spelling `umount` fails the `typos` hook in prose, so write "unmount" there.
 - The TUI never holds the project lock while running (agents must keep making state commands); it acquires it only around a remark write. Its live reload polls mtime+size every 250 ms — enough for spec-sized files, no watcher crate.

@@ -138,7 +138,7 @@ enum Commands {
         #[command(subcommand)]
         command: ServiceCommands,
     },
-    /// Advisory TinyJev decision via specdev-server: a JSON request on stdin
+    /// Advisory decision from hosted Jev via specdev-server: a JSON request on stdin
     /// ({"state": "...", "questions": {...}}), probabilities on stdout
     #[cfg(feature = "service")]
     Decide,
@@ -157,7 +157,7 @@ enum ServiceCommands {
     Start,
     /// Stop the running specdev-server
     Stop,
-    /// Server version, model state, queue, and this directory's project
+    /// Server version, decider state, queue, and this directory's project
     Status,
 }
 

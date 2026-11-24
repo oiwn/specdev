@@ -1,12 +1,12 @@
 # CLI and service binaries
 
-Agreed 2026-11-10 (operator, research 0039), cut down 2026-11-11 for release 0.5: agents call the `specdev` CLI. The CLI is the only client of `specdev-server`, a local service that does the heavy work: Rust code stats and TinyJev inference, with a plain in-memory cache. They talk HTTP/1.1 + JSON over a user-only Unix socket, as Docker and Tailscale do. MCP is removed (0040); SurrealDB is removed (2026-11-11) until a purpose is clear. This replaces the 2026-11-04 to 2026-11-10 MCP contract (`specdev-mcp`, rmcp, the `X-Specdev-Root` client header, "no thin client"). Evidence for that era stays in `tasks/done/0022-mcp-memory-research.md`, `0024`, and `0035`.
+Agreed 2026-11-10 (operator, research 0039), cut down 2026-11-11 for release 0.5: agents call the `specdev` CLI. The CLI is the only client of `specdev-server`, a local service that does the heavy work: Rust code stats and decisions from hosted Jev (local TinyJev until 0056), with a plain in-memory cache. They talk HTTP/1.1 + JSON over a user-only Unix socket, as Docker and Tailscale do. MCP is removed (0040); SurrealDB is removed (2026-11-11) until a purpose is clear. This replaces the 2026-11-04 to 2026-11-10 MCP contract (`specdev-mcp`, rmcp, the `X-Specdev-Root` client header, "no thin client"). Evidence for that era stays in `tasks/done/0022-mcp-memory-research.md`, `0024`, and `0035`.
 
 ## Ownership and layout
 
 - Cargo workspace: `crates/cli` (package and binary `specdev`), `crates/server` (package and binary `specdev-server`), and `crates/api` (package `specdev-api`, serde only: the v1 types, socket and header constants, trust file and root resolution, path validation). CLI and server are versioned and released independently.
 - **CLI:** scaffold, skill installation, inspection, checks, formatting, and structured task and track operations; useful without the server. The `service` feature (default on) adds `service start|stop|status`, `stats`, and `decide` through a std-only HTTP client. Without the feature the CLI has none of these commands. Candle, syn, tokio, and axum stay out of the CLI tree.
-- **Server:** persistent TinyJev/Candle and the syn code engine with per-file cached stats (refreshed by file mtime + size at request time), in plain in-memory maps. Size: 8.4 MB CPU release binary after SurrealDB's removal; about 2 GB total with TinyJev weights. No project command execution, agent launching, git mutation, writes inside projects, or generative model.
+- **Server:** the syn code engine with per-file cached stats (refreshed by file mtime + size at request time), in plain in-memory maps, and the hosted Jev decider (OpenRouter; key from `.env` in the server's working directory, loaded at startup). No local model or weights since 0056. No project command execution, agent launching, git mutation, writes inside projects, or generative model.
 - Share contracts through `specdev-api`, not process-global current directories or current-project state.
 
 ## Protocol (v1)
@@ -17,7 +17,7 @@ Agreed 2026-11-10 (operator, research 0039), cut down 2026-11-11 for release 0.5
 - **Errors:** `{error: {code, message}}` with 400 (bad request or path), 403 (untrusted root), 422 (validation), 503 (busy with `Retry-After`, or model absent), 504 (deadline).
 - **Call log (0042):** both binaries append one JSON line per CLI call (`source: cli`) or server request (`source: server`) to `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` through `specdev_api::calllog`; full arguments and request bodies, user-only files, never changes a result. The CLI sends its session in the `specdev-session` header (`SPECDEV_SESSION`, else the project root). Off with `SPECDEV_CALL_LOG=0`; the CLI also honors `[log] calls = false`. Request content stays out of the server's tracing log.
 - **Versioning:** breaking changes move to `/v2`; an unknown route tells the CLI the server is too old or too new.
-- **Concurrency:** each CLI call is one connection, served concurrently. Code refresh holds one server-wide lock and parses on a blocking thread, so a changed file is parsed once. TinyJev runs on one worker thread with a bounded queue (default 8, 30 s deadline); overflow is retryable, expired or abandoned work is skipped, running kernels finish. The CLI retries `busy` up to 10 times, 1 s apart; other 503s are not retried.
+- **Concurrency:** each CLI call is one connection, served concurrently. Code refresh holds one server-wide lock and parses on a blocking thread, so a changed file is parsed once. Decisions run on one worker thread with a bounded queue (default 8, 30 s deadline), which also rate-limits calls to the hosted model; overflow is retryable, expired or abandoned work is skipped, a running call finishes. The CLI retries `busy` up to 10 times, 1 s apart; other 503s are not retried.
 - **Single instance:** `serve` holds an exclusive `flock` on `<socket>.lock` (default `~/.specdev/specdev-server.lock`) from before the stale-socket check until after the socket is removed, so servers started together leave exactly one. The kernel frees the lock if the server dies.
 - **Several CLIs in one checkout:** commands that write task or track files (`task` subcommands except `list`, `show`, `done --dry-run`; `track new` and `track checkpoint`; `fmt` without `--check`) hold an exclusive `flock` on the `specs/tasks/` directory for their whole read-modify-write: no duplicate task numbers, no lost log entries. All CLI rewrites of specs files go through temp file + rename, so readers never see half a file. Separate worktrees are not coordinated; their task numbers can still collide at merge.
 
@@ -37,7 +37,7 @@ Release 0.5 is published by the operator by hand (`cargo publish` for api, serve
 
 - Done: 0023 slim CLI and workspace, 0024 server bootstrap with persistent inference, 0035 project identity.
 - Service chain (approved 2026-11-10): 0039 protocol research → 0040 server on the socket, MCP removed → 0041 CLI client → 0028 in-memory SurrealDB (removed again 2026-11-11).
-- Everything after that runs on the track `specs/tracks/specdev-service.md`: release 0.5 first, then decisions from real use. Drafts 0015 ranking and 0016 complexity wait for the TinyJev experiment.
+- Everything after that runs on the track `specs/tracks/specdev-service.md`: release 0.5 first, then decisions from real use. Drafts 0015 ranking and 0016 complexity wait for a Jev eval.
 
 ## Defaults for later work
 

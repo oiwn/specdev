@@ -9,9 +9,10 @@
 use std::error::Error;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::decide::DecideDevice;
+use crate::decide::{Decider, MODEL, OpenRouter};
 use crate::store::Store;
 use crate::worker::{Config, Inference};
 
@@ -22,24 +23,21 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_SOCKET_PATH: usize = 103;
 
 const HELP: &str = "\
-specdev-server [serve|prepare|--version]
+specdev-server [serve|--version]
 
 serve (default): serve the v1 API over the user-only Unix socket
-prepare: download the TinyJev model into the Hugging Face cache
 
 Clients: the specdev CLI (`specdev service start|stop|status`, `specdev stats`,
 `specdev decide`).
 
 Environment:
+  OPENROUTER_API_KEY             hosted Jev key; .env in the working directory is loaded first
   SPECDEV_HOME                   moves ~/.specdev (socket and trust file)
   SPECDEV_SERVER_SOCKET          socket path (default $SPECDEV_HOME/specdev-server.sock)
-  SPECDEV_SERVER_DEVICE          cpu or metal (default: metal on Apple Silicon, else cpu)
-  SPECDEV_SERVER_PRELOAD         1 (default) loads the model at startup; 0 on first decide
   SPECDEV_SERVER_QUEUE_CAPACITY  waiting decide requests, default 8 (1..1024)
   SPECDEV_SERVER_TIMEOUT_SECONDS decide deadline, default 30 (1..3600)
   SPECDEV_SERVER_LOG             stderr log filter, default info
-  SPECDEV_CALL_LOG               0 turns off the call log ($SPECDEV_HOME/logs/calls-YYYY-MM.jsonl)
-  HF_HOME                        Hugging Face cache";
+  SPECDEV_CALL_LOG               0 turns off the call log ($SPECDEV_HOME/logs/calls-YYYY-MM.jsonl)";
 
 pub async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,10 +49,6 @@ pub async fn run() -> Result<()> {
         Some("--version" | "-V") => {
             println!("specdev-server {}", env!("CARGO_PKG_VERSION"));
         }
-        Some("prepare") => {
-            init_logging()?;
-            prepare()?;
-        }
         None | Some("serve") => {
             init_logging()?;
             serve().await?;
@@ -62,24 +56,6 @@ pub async fn run() -> Result<()> {
         Some(_) => return Err("unknown command; use --help".into()),
     }
     Ok(())
-}
-
-/// Metal is compiled in on Apple Silicon (a target-specific dependency
-/// feature) and is the default there; everything else defaults to the CPU.
-const DEFAULT_DEVICE: DecideDevice =
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        DecideDevice::Metal
-    } else {
-        DecideDevice::Cpu
-    };
-
-fn device() -> Result<DecideDevice> {
-    match std::env::var("SPECDEV_SERVER_DEVICE").as_deref() {
-        Ok("metal") => Ok(DecideDevice::Metal),
-        Ok("cpu") => Ok(DecideDevice::Cpu),
-        Err(_) => Ok(DEFAULT_DEVICE),
-        _ => Err("SPECDEV_SERVER_DEVICE must be cpu or metal".into()),
-    }
 }
 
 fn env_number(
@@ -101,22 +77,15 @@ fn env_number(
     Ok(value)
 }
 
-fn prepare() -> Result<()> {
-    let repo = hf_hub::api::sync::ApiBuilder::from_env()
-        .build()?
-        .model("AnkitAI/TinyJev-0.6B".into());
-    for name in [
-        "tinyjev.json",
-        "tokenizer.json",
-        "config.json",
-        "model.safetensors",
-        "head.safetensors",
-    ] {
-        tracing::info!(file = name, "fetching (cached files are reused)");
-        let path = repo.get(name)?;
-        tracing::info!(path = %path.display(), "ready");
+/// Load `.env` from the server's working directory, the directory
+/// `specdev service start` ran in. An absent file is fine; variables
+/// already in the environment win.
+fn load_dotenv() {
+    match dotenvy::from_path(".env") {
+        Ok(()) => tracing::info!("loaded .env"),
+        Err(error) if error.not_found() => {}
+        Err(error) => tracing::warn!(%error, "could not read .env"),
     }
-    Ok(())
 }
 
 /// Logs go to stderr. `SPECDEV_SERVER_LOG` takes a level or a
@@ -142,27 +111,32 @@ fn init_logging() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    let device = device()?;
     let capacity =
         env_number("SPECDEV_SERVER_QUEUE_CAPACITY", 8, 1..=1024)? as usize;
     let timeout = env_number("SPECDEV_SERVER_TIMEOUT_SECONDS", 30, 1..=3600)?;
-    let preload = match std::env::var("SPECDEV_SERVER_PRELOAD").as_deref() {
-        Ok("1") | Err(_) => true,
-        Ok("0") => false,
-        _ => return Err("SPECDEV_SERVER_PRELOAD must be 0 or 1".into()),
-    };
+    let deadline = Duration::from_secs(timeout);
     let path = specdev_api::paths::socket_path();
     let bound = bind(&path)?;
+    load_dotenv();
+    let decider: Option<Arc<dyn Decider>> = OpenRouter::from_env(deadline)
+        .map(|decider| Arc::new(decider) as Arc<dyn Decider>);
+    let configured = decider.is_some();
+    if configured {
+        tracing::info!(model = MODEL, "decider configured");
+    } else {
+        tracing::warn!(
+            "decider unconfigured: set OPENROUTER_API_KEY in .env or the environment; decide returns decider_unconfigured"
+        );
+    }
     let (inference, worker) = Inference::spawn(Config {
-        device,
         capacity,
-        deadline: Duration::from_secs(timeout),
-        preload,
+        deadline,
+        decider,
     });
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        device = crate::worker::device_name(device),
-        preload,
+        decider = configured,
+        model = MODEL,
         queue = capacity,
         timeout_s = timeout,
         socket = %path.display(),
@@ -189,7 +163,7 @@ async fn serve() -> Result<()> {
     // races the old one's cleanup.
     drop(lock);
     served?;
-    worker.join().map_err(|_| "inference worker panicked")?;
+    worker.join().map_err(|_| "decision worker panicked")?;
     Ok(())
 }
 

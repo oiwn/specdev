@@ -10,22 +10,22 @@ depends: [0043-tui-viewer]
 
 ## Plan
 
-- [ ] Spike: one pane (the files browser) as a tui-realm component, to confirm tuirealm 4.1 on ratatui 0.30, the default features we need (crossterm backend only, no async, no derive unless it saves real code), and the release binary growth
-- [ ] Module layout: `crates/cli/src/tui.rs` replaces `tui/mod.rs` (AGENTS.md: no `mod.rs`); one child module per component (files, view, composer, help, confirm) plus the application wiring
-- [ ] Components: files pane, document view (block and item modes), comment composer, help popup, delete confirmation; each owns its state and keys, and focus moves through tui-realm's focus handling instead of the `focus`/`item_sel`/`confirm` fields on `App`
-- [ ] Messages: key handling returns messages (open file, page, compose, edit, delete, confirm), and one update function applies them; disk writes stay in one place under the project lock
-- [ ] Layout data: replace the render-writes-`Cell` pattern (page sizes, block tops) with state the components own, so key handlers stop reading values the last frame left behind
-- [ ] Keep `doc.rs`, `browser.rs`, and `theme.rs` free of tui-realm: the document model, remark rules, and palette stay plain Rust with their unit tests
-- [ ] Behaviour unchanged: every key, hint, notice, and the help text from 0043 and the direct fixes since; the existing render and key tests move over and pass
-- [ ] `specs/overview.md`: Dependencies entry for `tuirealm` with the measured size, and the TUI module description
+- [x] Spike: one pane (the files browser) as a tui-realm component, to confirm tuirealm 4.1 on ratatui 0.30, the default features we need (crossterm backend only, no async, no derive unless it saves real code), and the release binary growth
+- [x] Module layout: `crates/cli/src/tui.rs` replaces `tui/mod.rs` (AGENTS.md: no `mod.rs`); one child module per component (files, view, composer, help, confirm) plus the application wiring
+- [x] Components: files pane, document view (block and item modes), comment composer, help popup, delete confirmation; each owns its state and keys, and focus moves through tui-realm's focus handling instead of the `focus`/`item_sel`/`confirm` fields on `App`
+- [x] Messages: key handling returns messages (open file, page, compose, edit, delete, confirm), and one update function applies them; disk writes stay in one place under the project lock
+- [x] Layout data: replace the render-writes-`Cell` pattern (page sizes, block tops) with state the components own, so key handlers stop reading values the last frame left behind
+- [x] Keep `doc.rs`, `browser.rs`, and `theme.rs` free of tui-realm: the document model, remark rules, and palette stay plain Rust with their unit tests
+- [x] Behaviour unchanged: every key, hint, notice, and the help text from 0043 and the direct fixes since; the existing render and key tests move over and pass
+- [x] `specs/overview.md`: Dependencies entry for `tuirealm` with the measured size, and the TUI module description
 
 ## Acceptance
 
-- [ ] cargo fmt --check
-- [ ] cargo build
-- [ ] cargo test
-- [ ] cargo clippy --all-targets -- -D warnings
-- [ ] specdev check
+- [x] cargo fmt --check
+- [x] cargo build
+- [x] cargo test
+- [x] cargo clippy --all-targets -- -D warnings
+- [x] specdev check
 
 ## Manual checks
 
@@ -42,6 +42,28 @@ The TUI is about 3,500 lines on plain ratatui: `mod.rs` (1,183) holds state and 
 ## Summary
 
 The TUI runs on tui-realm components with the same behaviour, `mod.rs` is gone, and 0045's new screens have a component model to land in.
+
+## Findings
+
+- **Shape:** `tui.rs` is the header plus `run`, `Pending`, `stamp`, `short`. `tui/app.rs` holds `Model`: it mounts the components, applies every `Msg` in `update`, and holds the only disk write (`write_doc`, under the project lock). The components are `files.rs`, `view.rs`, `composer.rs`, `help.rs`, `confirm.rs`. `render.rs` and the old `App` are gone. `doc.rs`, `browser.rs`, `input.rs` and `theme.rs` have no tui-realm.
+- **Layout data:** `FilesPane` and `DocView` own their scroll, visible rows, and block tops, written by `view` and read by the page keys. The `Cell` write-back is gone.
+- **Keys on the main thread:** `Application::init(EventListenerCfg::default())` starts no listener. The event loop and the tests share `Model::handle`; `to_event` keeps the key repeats that tui-realm's own conversion drops. Popups are mounted when opened and unmounted when closed, and get their content through attributes.
+- **Binary:** +70 KB release (3,154,640 → 3,226,208 bytes, HEAD plus the other tasks' changes vs. the working tree). No derive, no async, no stdlib.
+- **One change in behavior:** a kept draft reopens with the cursor at the end (accepted).
+- **Kept as before, for a later task:**
+  - Ctrl-C does nothing in the composer, and only closes the help;
+  - the draft holds only one comment at a time;
+  - a remark of 24+ characters is clipped in the confirm box;
+  - a reload that cancels a comment ends on the reload notice;
+  - targets are matched by source span only.
+- `typos` rejects tui-realm's "umount" in prose; write "unmount".
+
+## Test report
+
+- **Behavior suite:** `tui/tests_behavior.rs`, 27 tests that use only `Harness`. 27/27 passed on the old `App`, and 27/27 pass on `Model` after the cut-over; only the `Harness` struct was rewired. 17 mutations of the old code each turned 1–7 tests red.
+- **Components:** 25 new tests (composer 11, confirm 10, help 4) plus the coder's (`app` 15, `files` 10, `view` 20). After the cut-over: 354 unit + 65 `tests/cli.rs` pass; 28 tests of the old `App` and `render.rs` were removed, each with a counterpart.
+- **Stand (pane `w3:p9`, new debug binary, scratch copy of `specs/`): 13/13 pass.** Covered: browse, groups, done fold, page (files and view), item mode, compose, Esc draft, edit, delete with confirm, help, quit confirm, Ctrl-C, and external edits (reload, new and removed files). `diff -ru` against the pre-walk copy was exact after every remark action.
+- **Not covered:** held-key repeat, colors. `herdr pane send-keys` has no PageUp/PageDown names, so the walk sent xterm sequences through `send-text` instead.
 
 ## Log
 

@@ -1,8 +1,8 @@
-//! TinyJev inference behind a bounded queue. One OS thread owns the model,
-//! so inference runs one job at a time and the model needs no lock. Callers
-//! wait on a oneshot reply with a deadline; a full queue is an immediate,
+//! Decisions behind a bounded queue. One OS thread runs the decider, so
+//! calls never overlap; the queue also rate-limits hosted Jev. Callers wait
+//! on a oneshot reply with a deadline; a full queue is an immediate,
 //! retryable `Busy`. Work whose caller left or whose deadline passed is
-//! skipped; a running kernel always finishes.
+//! skipped; a running upstream call always finishes.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,39 +11,16 @@ use serde_json::{Map, Value};
 use specdev_api::v1::{self, DecideRequest, DecideResponse};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::decide::{Decide, DecideDevice, answer_json};
+use crate::decide::{DecideError, Decider, MODEL};
+
+/// The message for a server started without `OPENROUTER_API_KEY`.
+pub const UNCONFIGURED: &str = "no decider: set OPENROUTER_API_KEY in .env or the environment and restart specdev-server";
 
 pub struct Config {
-    pub device: DecideDevice,
     pub capacity: usize,
     pub deadline: Duration,
-    pub preload: bool,
-}
-
-#[derive(Debug, PartialEq)]
-pub enum DecideError {
-    /// The request breaks a size or shape rule (422).
-    Invalid(String),
-    /// The queue is full; retry later (503).
-    Busy,
-    /// Waited past the deadline (504).
-    Deadline,
-    /// The model is absent or failed to load (503).
-    Model(String),
-    /// Inference failed on a loaded model, or the worker is gone (500).
-    Internal(String),
-}
-
-impl std::fmt::Display for DecideError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(message)
-            | Self::Model(message)
-            | Self::Internal(message) => f.write_str(message),
-            Self::Busy => f.write_str("busy; retry later"),
-            Self::Deadline => f.write_str("deadline exceeded"),
-        }
-    }
+    /// `None` when the server found no API key.
+    pub decider: Option<Arc<dyn Decider>>,
 }
 
 /// Checks size and shape before a request reaches the queue.
@@ -97,21 +74,14 @@ struct Job {
 }
 
 struct State {
-    model: &'static str,
-    device: DecideDevice,
+    configured: bool,
     active: bool,
-    loads: usize,
-    load_ms: f64,
+    calls: u64,
     queue_wait_ms: f64,
-    inference_ms: f64,
+    last_ms: f64,
+    last_cost_usd: f64,
+    total_cost_usd: f64,
     error: Option<String>,
-}
-
-pub fn device_name(device: DecideDevice) -> &'static str {
-    match device {
-        DecideDevice::Metal => "metal",
-        DecideDevice::Cpu => "cpu",
-    }
 }
 
 /// A cheap, cloneable handle to the worker. The worker thread exits once
@@ -121,17 +91,17 @@ pub struct Inference {
     jobs: mpsc::Sender<Job>,
     state: Arc<Mutex<State>>,
     deadline: Duration,
+    decider: Option<Arc<dyn Decider>>,
 }
 
 impl Inference {
-    /// Start the worker thread; with `preload` it loads the model first.
+    /// Start the worker thread.
     pub fn spawn(config: Config) -> (Self, std::thread::JoinHandle<()>) {
         let (inference, receiver) = Self::new(&config);
         let state = inference.state.clone();
-        let device = config.device;
-        let preload = config.preload;
+        let decider = config.decider;
         let worker = std::thread::spawn(move || {
-            run_worker(device, preload, &state, receiver);
+            run_worker(decider, &state, receiver);
         });
         (inference, worker)
     }
@@ -139,25 +109,29 @@ impl Inference {
     fn new(config: &Config) -> (Self, mpsc::Receiver<Job>) {
         let (jobs, receiver) = mpsc::channel(config.capacity);
         let state = State {
-            model: "absent",
-            device: config.device,
+            configured: config.decider.is_some(),
             active: false,
-            loads: 0,
-            load_ms: 0.0,
+            calls: 0,
             queue_wait_ms: 0.0,
-            inference_ms: 0.0,
+            last_ms: 0.0,
+            last_cost_usd: 0.0,
+            total_cost_usd: 0.0,
             error: None,
         };
         let inference = Self {
             jobs,
             state: Arc::new(Mutex::new(state)),
             deadline: config.deadline,
+            decider: config.decider.clone(),
         };
         (inference, receiver)
     }
 
     pub async fn decide(&self, request: DecideRequest) -> Reply {
         validate(&request).map_err(DecideError::Invalid)?;
+        if self.decider.is_none() {
+            return Err(DecideError::Unconfigured(UNCONFIGURED.into()));
+        }
         let (reply, response) = oneshot::channel();
         self.jobs
             .try_send(Job {
@@ -170,19 +144,35 @@ impl Inference {
         tokio::time::timeout(self.deadline, response)
             .await
             .map_err(|_| DecideError::Deadline)?
-            .map_err(|_| DecideError::Internal("inference worker stopped".into()))?
+            .map_err(|_| DecideError::Internal("decision worker stopped".into()))?
     }
 
+    /// The pre-0.3 status shape, kept for older CLIs. The state is `ready`
+    /// when a decider is configured, `absent` otherwise.
     pub fn model(&self) -> v1::Model {
         let state = self.state.lock().unwrap();
         v1::Model {
-            state: state.model.into(),
-            device: device_name(state.device).into(),
+            state: if state.configured { "ready" } else { "absent" }.into(),
+            device: "openrouter".into(),
             active: state.active,
-            loads: state.loads,
-            load_ms: state.load_ms,
+            loads: 0,
+            load_ms: 0.0,
             queue_wait_ms: state.queue_wait_ms,
-            inference_ms: state.inference_ms,
+            inference_ms: state.last_ms,
+            error: state.error.clone(),
+        }
+    }
+
+    pub fn decider(&self) -> v1::Decider {
+        let state = self.state.lock().unwrap();
+        v1::Decider {
+            model: MODEL.into(),
+            configured: state.configured,
+            active: state.active,
+            calls: state.calls,
+            last_ms: state.last_ms,
+            last_cost_usd: state.last_cost_usd,
+            total_cost_usd: state.total_cost_usd,
             error: state.error.clone(),
         }
     }
@@ -196,50 +186,17 @@ impl Inference {
     }
 }
 
-fn load_model(
-    device: DecideDevice,
-    state: &Mutex<State>,
-) -> Result<Decide, String> {
-    state.lock().unwrap().model = "loading";
-    tracing::info!(device = device_name(device), "model load started");
-    let start = Instant::now();
-    let result = Decide::load(device).map_err(|error| error.to_string());
-    let mut state = state.lock().unwrap();
-    state.load_ms = start.elapsed().as_secs_f64() * 1000.0;
-    match &result {
-        Ok(_) => {
-            tracing::info!(load_ms = state.load_ms as u64, "model ready");
-            state.model = "ready";
-            state.loads += 1;
-            state.error = None;
-        }
-        Err(error) => {
-            tracing::error!(%error, "model load failed");
-            state.model = "failed";
-            state.error = Some(error.clone());
-        }
-    }
-    result
-}
-
 fn skip(job: &Job) -> bool {
     job.reply.is_closed() || Instant::now() >= job.deadline
 }
 
 fn run_worker(
-    device: DecideDevice,
-    preload: bool,
+    decider: Option<Arc<dyn Decider>>,
     state: &Mutex<State>,
     mut receiver: mpsc::Receiver<Job>,
 ) {
-    let mut model = if preload {
-        load_model(device, state).ok()
-    } else {
-        None
-    };
     while let Some(job) = receiver.blocking_recv() {
         let wait = job.queued.elapsed();
-        state.lock().unwrap().queue_wait_ms = wait.as_secs_f64() * 1000.0;
         if skip(&job) {
             tracing::debug!(
                 route = "decide",
@@ -247,60 +204,95 @@ fn run_worker(
             );
             continue;
         }
-        let loaded = match model.take() {
-            Some(loaded) => loaded,
-            None => match load_model(device, state) {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    let _ = job.reply.send(Err(DecideError::Model(error)));
-                    continue;
-                }
-            },
-        };
-        let loaded = model.insert(loaded);
-        if skip(&job) {
+        let Some(decider) = &decider else {
+            let _ = job
+                .reply
+                .send(Err(DecideError::Unconfigured(UNCONFIGURED.into())));
             continue;
-        }
+        };
+        state.lock().unwrap().queue_wait_ms = wait.as_secs_f64() * 1000.0;
         let started = Instant::now();
         state.lock().unwrap().active = true;
-        let result = loaded
-            .predict(&job.request.state, &job.request.questions)
-            .map(|answers| DecideResponse {
-                answers: answers
-                    .into_iter()
-                    .map(|(id, probabilities)| (id, answer_json(&probabilities)))
-                    .collect::<Map<String, Value>>(),
-            })
-            .map_err(|error| DecideError::Internal(error.to_string()));
-        let inference = started.elapsed();
+        let result = decider.decide(&job.request);
+        let elapsed = started.elapsed();
         {
             let mut state = state.lock().unwrap();
             state.active = false;
-            state.inference_ms = inference.as_secs_f64() * 1000.0;
+            state.last_ms = elapsed.as_secs_f64() * 1000.0;
+            match &result {
+                Ok(decision) => {
+                    state.calls += 1;
+                    state.last_cost_usd = decision.usage.cost_usd;
+                    state.total_cost_usd += decision.usage.cost_usd;
+                    state.error = None;
+                }
+                Err(error) => state.error = Some(error.to_string()),
+            }
         }
         // Request content stays out of logs: state and questions can hold
-        // project text. Only counts, timings, and errors are logged.
+        // project text. Only counts, timings, usage, and errors are logged.
         let questions = job.request.questions.as_object().map_or(0, Map::len);
         match &result {
-            Ok(_) => tracing::info!(
+            Ok(decision) => tracing::info!(
                 route = "decide",
                 questions,
                 wait_ms = wait.as_millis() as u64,
-                inference_ms = inference.as_millis() as u64,
+                inference_ms = elapsed.as_millis() as u64,
+                cost_usd = decision.usage.cost_usd,
+                input_tokens = decision.usage.input_tokens,
+                output_tokens = decision.usage.output_tokens,
                 "ok"
             ),
             Err(error) => {
                 tracing::warn!(route = "decide", questions, %error, "failed");
             }
         }
-        let _ = job.reply.send(result);
+        let _ = job.reply.send(result.map(|decision| DecideResponse {
+            answers: decision.answers,
+        }));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decide::{Decision, Usage};
     use serde_json::json;
+
+    /// No network: a fixed answer plus usage.
+    struct Fake;
+
+    impl Decider for Fake {
+        fn decide(
+            &self,
+            _request: &DecideRequest,
+        ) -> Result<Decision, DecideError> {
+            let answers = json!({
+                "q": {
+                    "type": "noul",
+                    "probabilities": {"true": 0.8, "false": 0.2},
+                    "top": "true",
+                    "confidence": 0.6
+                }
+            });
+            Ok(Decision {
+                answers: answers.as_object().unwrap().clone(),
+                usage: Usage {
+                    input_tokens: 12,
+                    output_tokens: 1,
+                    cost_usd: 0.001,
+                },
+            })
+        }
+    }
+
+    fn config(deadline: Duration, decider: Option<Arc<dyn Decider>>) -> Config {
+        Config {
+            capacity: 1,
+            deadline,
+            decider,
+        }
+    }
 
     fn request(questions: Value) -> DecideRequest {
         DecideRequest {
@@ -315,12 +307,39 @@ mod tests {
 
     /// A handle whose queue nobody drains, so jobs stay waiting.
     fn waiting(deadline: Duration) -> (Inference, mpsc::Receiver<Job>) {
-        Inference::new(&Config {
-            device: DecideDevice::Cpu,
-            capacity: 1,
-            deadline,
-            preload: false,
-        })
+        Inference::new(&config(deadline, Some(Arc::new(Fake))))
+    }
+
+    #[tokio::test]
+    async fn without_a_decider_decide_says_so() {
+        let (inference, _receiver) =
+            Inference::new(&config(Duration::from_secs(30), None));
+        match inference.decide(valid()).await {
+            Err(DecideError::Unconfigured(message)) => {
+                assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
+            }
+            other => panic!("expected unconfigured, got {other:?}"),
+        }
+        assert!(!inference.decider().configured);
+        assert_eq!(inference.model().state, "absent");
+    }
+
+    #[tokio::test]
+    async fn a_decision_runs_on_the_worker_and_records_usage() {
+        let (inference, worker) =
+            Inference::spawn(config(Duration::from_secs(30), Some(Arc::new(Fake))));
+        let response = inference.decide(valid()).await.unwrap();
+        assert_eq!(response.answers["q"]["top"], "true");
+        let report = inference.decider();
+        assert!(report.configured);
+        assert_eq!(report.model, MODEL);
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.last_cost_usd, 0.001);
+        assert_eq!(report.total_cost_usd, 0.001);
+        assert!(!report.active);
+        assert!(report.error.is_none());
+        drop(inference);
+        worker.join().unwrap();
     }
 
     #[tokio::test]
@@ -340,7 +359,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_closes_queued_reply_without_loading_model() {
+    async fn cancellation_closes_queued_reply() {
         let (inference, mut receiver) = waiting(Duration::from_secs(30));
         let pending = tokio::spawn(async move { inference.decide(valid()).await });
         let job = receiver.recv().await.unwrap();
@@ -393,7 +412,7 @@ mod tests {
                 reply,
             })
             .unwrap_or_else(|_| panic!("queue had room"));
-        assert_eq!(inference.model().state, "absent");
+        assert_eq!(inference.model().state, "ready");
         let queue = inference.queue();
         assert_eq!((queue.waiting, queue.capacity, queue.timeout_s), (1, 1, 30));
         drop(job);

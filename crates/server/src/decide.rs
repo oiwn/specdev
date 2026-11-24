@@ -1,442 +1,661 @@
-//! In-process decision-model inference owned by specdev-server
-//! (tasks 0013/0017/0018). Runs TinyJev-0.6B — a Qwen3-0.6B backbone plus a
-//! pointer head — locally and returns probabilities only. No
-//! hosted APIs, no text generation; nothing here runs unless a caller asks.
+//! Hosted Jev decisions (0056). A [`Decider`] answers a [`DecideRequest`]
+//! with probabilities only; [`OpenRouter`] is the only real implementation.
+//! Calls run on the worker thread behind the bounded queue, so the queue is
+//! also the rate guard. The server's `.env` is the only place the API key
+//! lives.
 //!
-//! The request shape mirrors the tinyjev "pointer" family: a state string
-//! plus questions (`{"type": "choice"|"score"|"boolean", "instructions",
-//! "criteria"}`), one probability per option out. Explicit `prepare` downloads
-//! assets to the HF cache shared with the reference environment. Loading
-//! and inference use only cached assets.
+//! Request shape: `{"model", "state", "questions"}`, where question types
+//! are `choice` (criteria object), `score` (criteria array) and `noul`
+//! (criteria `{true, false}`). specdev calls the last one `boolean`; the
+//! decider rewrites it.
+//!
+//! Response shape: `{answers: {id: {type, choice|score|noul, probabilities,
+//! confidence, legend?}}, usage: {input_tokens, output_tokens, cost}}`. A
+//! `noul` answer is the probability of true (`noul: 0.96`), not a bool, and
+//! often carries no `probabilities` map or `confidence`; the mapper
+//! synthesizes the `true`/`false` probabilities so callers always have both.
+//! We map `choice` and `noul` to `top`, keep `type`, `score` and `legend`,
+//! and drop the response `id`, `model` and `provider`.
 //!
 //! Known shape: zero-shot answers are advisory — coarse signals (stale
 //! specs, sizing, triage) work well, pipeline-rule nuances less so (0013
 //! Findings). Callers must show probabilities, never act on them silently.
 
-use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::VarBuilder;
-use candle_transformers::models::qwen3::{
-    Config as Qwen3Config, Model as Qwen3Model,
-};
-use serde_json::{Value, json};
-use tokenizers::Tokenizer;
+use std::time::Duration;
 
-use crate::Error;
+use serde_json::{Map, Value, json};
+use specdev_api::v1::DecideRequest;
 
-const MODEL_REPO: &str = "AnkitAI/TinyJev-0.6B";
+/// Pinned OpenRouter model. The `~typesafe/jev-latest` alias is not pinned.
+pub const MODEL: &str = "typesafe/jev-1.14";
 
-// Qwen's own delimiter tokens (tinyjev pointer family).
-const TOK_STATE: &str = "<|fim_prefix|>";
-const TOK_Q: &str = "<|fim_middle|>";
-const TOK_OPT: &str = "<|box_start|>";
-const TOK_OPT_END: &str = "<|box_end|>";
-const TOK_DECIDE: &str = "<|fim_suffix|>";
+/// The OpenRouter Decisions API endpoint.
+pub const ENDPOINT: &str = "https://openrouter.ai/api/alpha/decisions";
 
-/// One question's outcome: its id plus a probability per option key.
-pub type QuestionProbs = (String, Vec<(String, f64)>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecideDevice {
-    Cpu,
-    /// macOS GPU via Metal; compiled in on Apple Silicon only.
-    Metal,
+/// What a call cost and used, from the response's `usage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// USD, as billed by OpenRouter.
+    pub cost_usd: f64,
 }
 
-/// A loaded decision model. Cheap to keep around; `predict` rebuilds the
-/// candle model struct per call (candle's `qwen3::Model` has no public
-/// kv-cache reset, and rebuilding from Arc'd tensors costs little).
-pub struct Decide {
-    cfg: Qwen3Config,
-    vb: VarBuilder<'static>,
-    head: Head,
-    tok: Tokenizer,
-    temperature: f64,
-    head_dim: usize,
-    pad_id: u32,
-    state_id: u32,
-    q_id: u32,
-    o_id: u32,
-    c_id: u32,
-    d_id: u32,
-    device: Device,
+/// One decision: the mapped answers plus the billed usage.
+#[derive(Debug)]
+pub struct Decision {
+    pub answers: Map<String, Value>,
+    pub usage: Usage,
 }
 
-impl Decide {
-    /// Resolve the checkpoint from the HF cache without downloading,
-    /// load tokenizer, head, and backbone vars.
-    pub fn load(device: DecideDevice) -> Result<Self, Error> {
-        let device = match device {
-            DecideDevice::Cpu => Device::Cpu,
-            DecideDevice::Metal => Device::new_metal(0).map_err(e)?,
-        };
-        let dtype = if device.is_metal() {
-            DType::F16
-        } else {
-            DType::F32
-        };
+/// A decision backend. It runs on one worker thread at a time, so `&self`
+/// needs no interior lock of its own.
+pub trait Decider: Send + Sync {
+    fn decide(&self, request: &DecideRequest) -> Result<Decision, DecideError>;
+}
 
-        let repo = hf_hub::Cache::from_env().model(MODEL_REPO.to_string());
-        let manifest_file = repo.get("tinyjev.json").ok_or_else(|| {
-            Error::Decide("model absent; run specdev-server prepare".into())
-        })?;
-        let root = manifest_file
-            .parent()
-            .ok_or_else(|| Error::Decide("snapshot dir has no parent".into()))?;
+#[derive(Debug, PartialEq)]
+pub enum DecideError {
+    /// The request breaks a size or shape rule (422).
+    Invalid(String),
+    /// The queue is full; retry later (503).
+    Busy,
+    /// Waited past the deadline (504).
+    Deadline,
+    /// No API key, so there is no decider (503).
+    Unconfigured(String),
+    /// The hosted decider refused or failed the call (502).
+    Upstream(String),
+    /// The worker is gone or failed unexpectedly (500).
+    Internal(String),
+}
 
-        let manifest: Value = serde_json::from_str(
-            &std::fs::read_to_string(root.join("tinyjev.json")).map_err(e)?,
-        )
-        .map_err(e)?;
-        let temperature = manifest["head"]["temperature"].as_f64().unwrap_or(1.0);
-        let head_dim =
-            manifest["head"]["head_dim"].as_u64().unwrap_or(256) as usize;
-        let pad_id = manifest["tokenizer"]["pad_token_id"]
-            .as_u64()
-            .unwrap_or(151643) as u32;
-
-        let tok = Tokenizer::from_file(root.join("tokenizer.json"))
-            .map_err(|err| Error::Decide(err.to_string()))?;
-        let mut specials = [0u32; 5];
-        for (slot, token) in specials.iter_mut().zip([
-            TOK_STATE,
-            TOK_Q,
-            TOK_OPT,
-            TOK_OPT_END,
-            TOK_DECIDE,
-        ]) {
-            *slot = tok
-                .token_to_id(token)
-                .ok_or_else(|| Error::Decide(format!("tokenizer lacks {token}")))?;
+impl std::fmt::Display for DecideError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message)
+            | Self::Unconfigured(message)
+            | Self::Upstream(message)
+            | Self::Internal(message) => f.write_str(message),
+            Self::Busy => f.write_str("busy; retry later"),
+            Self::Deadline => f.write_str("deadline exceeded"),
         }
-        let [state_id, q_id, o_id, c_id, d_id] = specials;
+    }
+}
 
-        let cfg: Qwen3Config = serde_json::from_str(
-            &std::fs::read_to_string(root.join("config.json")).map_err(e)?,
-        )
-        .map_err(e)?;
-        let tensors =
-            candle_core::safetensors::load(root.join("model.safetensors"), &device)
-                .map_err(e)?;
-        // The checkpoint is a bare Qwen3Model export; candle expects model.* keys.
-        let prefixed = tensors
-            .into_iter()
-            .map(|(k, v)| (format!("model.{k}"), v))
-            .collect();
-        let vb = VarBuilder::from_tensors(prefixed, dtype, &device);
+/// Hosted Jev through OpenRouter. Cheap to keep: the agent pools
+/// connections and is not rebuilt per call.
+pub struct OpenRouter {
+    endpoint: String,
+    key: String,
+    agent: ureq::Agent,
+}
 
-        let head_tensors =
-            candle_core::safetensors::load(root.join("head.safetensors"), &device)
-                .map_err(e)?;
-        let get = |name: &str| {
-            head_tensors
-                .get(name)
-                .ok_or_else(|| Error::Decide(format!("head lacks {name}")))
-                .cloned()
-        };
-        let head = Head {
-            wq: get("q.weight")?,
-            bq: get("q.bias")?,
-            wk: get("k.weight")?,
-            bk: get("k.bias")?,
-        };
+impl OpenRouter {
+    /// The key from `OPENROUTER_API_KEY`; the server loads `.env` first.
+    pub fn from_env(timeout: Duration) -> Option<Self> {
+        let key = std::env::var("OPENROUTER_API_KEY").ok()?;
+        let key = key.trim();
+        (!key.is_empty()).then(|| Self::new(key, timeout))
+    }
 
-        Ok(Self {
-            cfg,
-            vb,
-            head,
-            tok,
-            temperature,
-            head_dim,
-            pad_id,
-            state_id,
-            q_id,
-            o_id,
-            c_id,
-            d_id,
-            device,
+    pub fn new(key: impl Into<String>, timeout: Duration) -> Self {
+        Self::at(ENDPOINT, key, timeout)
+    }
+
+    /// `endpoint` is a parameter so tests can point at a local fake.
+    fn at(
+        endpoint: impl Into<String>,
+        key: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            endpoint: endpoint.into(),
+            key: key.into(),
+            agent: config.into(),
+        }
+    }
+}
+
+impl Decider for OpenRouter {
+    fn decide(&self, request: &DecideRequest) -> Result<Decision, DecideError> {
+        let body = json!({
+            "model": MODEL,
+            "state": request.state,
+            "questions": upstream_questions(&request.questions),
+        });
+        let mut response = self
+            .agent
+            .post(&self.endpoint)
+            .header("Authorization", format!("Bearer {}", self.key))
+            .send_json(&body)
+            .map_err(|error| {
+                DecideError::Upstream(format!("OpenRouter request failed: {error}"))
+            })?;
+        let status = response.status();
+        let text = response.body_mut().read_to_string().map_err(|error| {
+            DecideError::Upstream(format!("reading OpenRouter's reply: {error}"))
+        })?;
+        if !status.is_success() {
+            return Err(DecideError::Upstream(format!(
+                "OpenRouter returned {status}: {}",
+                snippet(&text)
+            )));
+        }
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            DecideError::Upstream(format!(
+                "OpenRouter sent malformed JSON: {error}: {}",
+                snippet(&text)
+            ))
+        })?;
+        map_response(&value)
+    }
+}
+
+/// Translate specdev's `boolean` into the hosted model's `noul`, with the
+/// option keys the response uses. Other types pass through unchanged.
+fn upstream_questions(questions: &Value) -> Value {
+    let Some(questions) = questions.as_object() else {
+        return json!({});
+    };
+    let mut out = Map::new();
+    for (id, question) in questions {
+        let mut question = question.as_object().cloned().unwrap_or_default();
+        if question.get("type").and_then(Value::as_str) == Some("boolean") {
+            question.insert("type".into(), json!("noul"));
+            question.insert(
+                "criteria".into(),
+                json!({"true": "true", "false": "false"}),
+            );
+        }
+        out.insert(id.clone(), Value::Object(question));
+    }
+    Value::Object(out)
+}
+
+fn map_response(value: &Value) -> Result<Decision, DecideError> {
+    let answers =
+        value
+            .get("answers")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                DecideError::Upstream("response has no answers object".into())
+            })?;
+    let mapped = answers
+        .iter()
+        .map(|(id, answer)| {
+            // The live shape drifts from the docs; keep the raw answer (the
+            // provider's JSON only, never headers or the key) at debug so a
+            // mismatch can be diagnosed from the server log.
+            tracing::debug!(question = %id, answer = %answer, "raw decision answer");
+            (id.clone(), map_answer(answer))
+        })
+        .collect();
+    let usage = value.get("usage");
+    Ok(Decision {
+        answers: mapped,
+        usage: Usage {
+            input_tokens: usage
+                .and_then(|u| u["input_tokens"].as_u64())
+                .unwrap_or(0),
+            output_tokens: usage
+                .and_then(|u| u["output_tokens"].as_u64())
+                .unwrap_or(0),
+            cost_usd: usage.and_then(|u| u["cost"].as_f64()).unwrap_or(0.0),
+        },
+    })
+}
+
+/// Our answer shape: upstream's `choice`/`noul` (or a score's argmax) as
+/// `top`, plus the fields the CLI renders. Upstream `id`, `model` and
+/// `provider` never reach here.
+fn map_answer(answer: &Value) -> Value {
+    let kind = answer
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("choice");
+    let mut probabilities = answer
+        .get("probabilities")
+        .map(probability_map)
+        .unwrap_or_default();
+    let top = match kind {
+        "noul" => noul_top(answer, &mut probabilities),
+        "choice" => answer
+            .get("choice")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| argmax(&probabilities)),
+        // Score answers keep their expectation; `top` stays the likeliest
+        // level so the text format has a probability to show.
+        _ => argmax(&probabilities),
+    };
+    let mut mapped = Map::new();
+    mapped.insert("type".into(), json!(kind));
+    mapped.insert("probabilities".into(), Value::Object(probabilities));
+    mapped.insert("top".into(), json!(top));
+    mapped.insert(
+        "confidence".into(),
+        answer.get("confidence").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(legend) = answer.get("legend") {
+        mapped.insert("legend".into(), legend.clone());
+    }
+    if let Some(score) = answer.get("score") {
+        mapped.insert("score".into(), score.clone());
+    }
+    Value::Object(mapped)
+}
+
+/// A probability map from a JSON object. Numbers may come as strings, and
+/// the boolean options may be keyed `true`/`false` in any case.
+fn probability_map(value: &Value) -> Map<String, Value> {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let probability = number(value)?;
+            Some((boolean_key(key), json!(probability)))
+        })
+        .collect()
+}
+
+fn boolean_key(key: &str) -> String {
+    if key.eq_ignore_ascii_case("true") {
+        "true".into()
+    } else if key.eq_ignore_ascii_case("false") {
+        "false".into()
+    } else {
+        key.to_string()
+    }
+}
+
+fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The `top` for a `noul` answer, filling whichever side of the probability
+/// map upstream omitted.
+///
+/// Live answers are just `{"type": "noul", "noul": 0.96}`: the number is
+/// the probability of true, with no `probabilities` map and no
+/// `confidence`. A provider may also send a bool or a string (the loopback
+/// fake did), or the `{true, false}` map under `noul` itself. With none of
+/// those, fall back to the highest probability.
+fn noul_top(answer: &Value, probabilities: &mut Map<String, Value>) -> String {
+    if let Some(Value::Object(map)) = answer.get("noul") {
+        for (key, value) in probability_map(&Value::Object(map.clone())) {
+            probabilities.entry(key).or_insert(value);
+        }
+    }
+    if let Some((top, p_true)) = noul_value(answer.get("noul")) {
+        if let Some(p_true) = p_true {
+            probabilities.entry("true").or_insert(json!(p_true));
+            probabilities.entry("false").or_insert(json!(1.0 - p_true));
+        }
+        return top;
+    }
+    argmax(probabilities)
+}
+
+/// A `noul` scalar as (`top`, probability of true). The probability is
+/// `None` for a label that is neither `true` nor `false`.
+fn noul_value(value: Option<&Value>) -> Option<(String, Option<f64>)> {
+    match value? {
+        Value::Bool(value) => {
+            Some((value.to_string(), Some(if *value { 1.0 } else { 0.0 })))
+        }
+        Value::String(value) => {
+            let probability = match value.trim().to_ascii_lowercase().as_str() {
+                "true" => Some(1.0),
+                "false" => Some(0.0),
+                _ => None,
+            };
+            if let Some(probability) = probability {
+                return Some((boolean_key(value.trim()), Some(probability)));
+            }
+            // A numeric string is the same probability of true.
+            let p_true = value.trim().parse::<f64>().ok()?.clamp(0.0, 1.0);
+            Some(((p_true >= 0.5).to_string(), Some(p_true)))
+        }
+        value => {
+            let p_true = number(value)?.clamp(0.0, 1.0);
+            Some(((p_true >= 0.5).to_string(), Some(p_true)))
+        }
+    }
+}
+
+fn argmax(probabilities: &Map<String, Value>) -> String {
+    probabilities
+        .iter()
+        .max_by(|a, b| {
+            a.1.as_f64()
+                .unwrap_or(0.0)
+                .total_cmp(&b.1.as_f64().unwrap_or(0.0))
+        })
+        .map(|(key, _)| key.clone())
+        .unwrap_or_default()
+}
+
+/// Enough of an upstream error body to be useful, without dumping pages
+/// into a log or an HTTP error message.
+fn snippet(text: &str) -> String {
+    let text = text.trim();
+    let cut: String = text.chars().take(300).collect();
+    if cut.len() < text.len() {
+        format!("{cut}…")
+    } else {
+        cut
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    fn upstream_reply() -> String {
+        json!({
+            "id": "cmpl-1",
+            "model": MODEL,
+            "provider": "TypeSafe",
+            "answers": {
+                "ready": {
+                    "type": "noul",
+                    "noul": true,
+                    "probabilities": {"true": 0.9, "false": 0.1},
+                    "confidence": 0.8
+                },
+                "route": {
+                    "type": "choice",
+                    "choice": "parser",
+                    "probabilities": {"parser": 0.8, "docs": 0.2},
+                    "confidence": 0.6
+                },
+                "severity": {
+                    "type": "score",
+                    "score": 1.25,
+                    "probabilities": {"0": 0.25, "1": 0.5, "2": 0.25},
+                    "confidence": 0.2
+                },
+                "fresh": {
+                    "type": "noul",
+                    "noul": false,
+                    "probabilities": {"true": 0.1, "false": 0.9},
+                    "confidence": 0.8,
+                    "legend": {"true": "current", "false": "stale"}
+                },
+                // The live shape: the probability of true, no probability
+                // map and no confidence.
+                "live": {
+                    "type": "noul",
+                    "noul": 0.96
+                }
+            },
+            "usage": {"input_tokens": 100, "output_tokens": 4, "cost": 0.0000042}
+        })
+        .to_string()
+    }
+
+    /// Headers plus however many body bytes Content-Length announces.
+    fn read_request(socket: &mut TcpStream) -> String {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = socket.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..read]);
+            let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if data.len() >= end + 4 + length {
+                break;
+            }
+        }
+        String::from_utf8(data).unwrap()
+    }
+
+    fn serve_once(
+        status: &'static str,
+        reply: String,
+        listener: TcpListener,
+    ) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request = read_request(&mut socket);
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            socket.flush().unwrap();
+            request
         })
     }
 
-    /// Answer every question about `state` in one batched forward pass.
-    /// `questions` maps ids to `{"type", "instructions", "criteria"}`;
-    /// results keep that order with one probability per option key.
-    pub fn predict(
-        &self,
-        state: &str,
-        questions: &Value,
-    ) -> Result<Vec<QuestionProbs>, Error> {
-        let mut prefix = vec![self.state_id];
-        prefix.extend(user_tokens(&self.tok, state)?);
+    fn decider_for(address: std::net::SocketAddr) -> OpenRouter {
+        OpenRouter::at(
+            format!("http://{address}/decisions"),
+            "test-key",
+            Duration::from_secs(5),
+        )
+    }
 
-        let mut encoded = Vec::new();
-        let empty = serde_json::Map::new();
-        for (qid, q) in questions.as_object().unwrap_or(&empty) {
-            let typ = q["type"].as_str().unwrap_or("choice");
-            let instructions = q["instructions"].as_str().unwrap_or_default();
-            let (keys, opts) = match typ {
-                "boolean" => (
-                    vec!["false".to_string(), "true".to_string()],
-                    vec!["no".to_string(), "yes".to_string()],
-                ),
-                "score" => {
-                    let levels = q["criteria"]
-                        .as_array()
-                        .map(|a| a.iter().map(render).collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    let keys = (0..levels.len())
-                        .map(|i| i.to_string())
-                        .collect::<Vec<_>>();
-                    (keys, levels)
+    fn request() -> DecideRequest {
+        DecideRequest {
+            state: "config file missing".into(),
+            questions: json!({
+                "ready": {"type": "boolean", "instructions": "Is it ready?"},
+                "route": {
+                    "type": "choice",
+                    "instructions": "Where?",
+                    "criteria": {"parser": "loading config", "docs": "requirements"}
                 }
-                _ => {
-                    // choice; also covers noul phrased as choice (0.6B yes-bias)
-                    let criteria = q["criteria"].as_object().unwrap_or(&empty);
-                    let mut keys = Vec::new();
-                    let mut opts = Vec::new();
-                    for (k, v) in criteria {
-                        keys.push(k.clone());
-                        let desc = render(v);
-                        opts.push(if desc.is_empty() {
-                            k.clone()
-                        } else {
-                            format!("{k}: {desc}")
-                        });
-                    }
-                    (keys, opts)
-                }
-            };
-
-            let mut row = vec![self.q_id];
-            row.extend(user_tokens(&self.tok, instructions)?);
-            let mut opt_ends = Vec::new();
-            for opt in &opts {
-                row.push(self.o_id);
-                row.extend(user_tokens(&self.tok, opt)?);
-                row.push(self.c_id);
-                opt_ends.push(prefix.len() + row.len() - 1);
-            }
-            row.push(self.d_id);
-            let decide = prefix.len() + row.len() - 1;
-            encoded.push(EncodedQuestion {
-                id: qid.clone(),
-                keys,
-                row,
-                decide,
-                opt_ends,
-            });
+            }),
         }
-
-        // Batch all rows, right-padded; causal attention ignores the padding.
-        let rows: Vec<Vec<u32>> = encoded
-            .iter()
-            .map(|q| [prefix.as_slice(), q.row.as_slice()].concat())
-            .collect();
-        let width = rows.iter().map(Vec::len).max().unwrap_or(1);
-        if width > 2048 || rows.len().saturating_mul(width) > 8192 {
-            return Err(Error::Usage(
-                "tokenized batch exceeds inference budget".into(),
-            ));
-        }
-        let flat: Vec<u32> = rows
-            .iter()
-            .flat_map(|r| {
-                r.iter()
-                    .copied()
-                    .chain(std::iter::repeat_n(self.pad_id, width - r.len()))
-            })
-            .collect();
-        let input =
-            Tensor::from_vec(flat, (rows.len(), width), &self.device).map_err(e)?;
-        let mut model = Qwen3Model::new(&self.cfg, self.vb.clone()).map_err(e)?;
-        let hidden = model.forward(&input, 0).map_err(e)?;
-
-        let mut out = Vec::with_capacity(encoded.len());
-        for (ri, q) in encoded.iter().enumerate() {
-            let h_decide = hidden
-                .i((ri, q.decide))
-                .map_err(e)?
-                .to_dtype(DType::F32)
-                .map_err(e)?
-                .to_vec1::<f32>()
-                .map_err(e)?;
-            let qv = project(&self.head.wq, &self.head.bq, &h_decide)?;
-            let mut scores = Vec::with_capacity(q.opt_ends.len());
-            for end in &q.opt_ends {
-                let h_opt = hidden
-                    .i((ri, *end))
-                    .map_err(e)?
-                    .to_dtype(DType::F32)
-                    .map_err(e)?
-                    .to_vec1::<f32>()
-                    .map_err(e)?;
-                let kv = project(&self.head.wk, &self.head.bk, &h_opt)?;
-                scores.push(dot(&qv, &kv) / (self.head_dim as f64).sqrt());
-            }
-            let probs = softmax_f64(&scores, self.temperature);
-            out.push((q.id.clone(), q.keys.iter().cloned().zip(probs).collect()));
-        }
-        Ok(out)
     }
-}
-
-struct EncodedQuestion {
-    id: String,
-    keys: Vec<String>,
-    row: Vec<u32>,
-    decide: usize,
-    opt_ends: Vec<usize>,
-}
-
-struct Head {
-    wq: Tensor,
-    bq: Tensor,
-    wk: Tensor,
-    bk: Tensor,
-}
-
-fn e(err: impl std::fmt::Display) -> Error {
-    Error::Decide(err.to_string())
-}
-
-/// One question's answer shape: per-option probabilities, the top option,
-/// confidence (TypeSafe choice formula), and the expectation when all option
-/// keys are numeric (score questions use "0".."n").
-pub fn answer_json(probs: &[(String, f64)]) -> Value {
-    let probabilities: serde_json::Map<String, Value> =
-        probs.iter().map(|(k, p)| (k.clone(), json!(p))).collect();
-    let (top, top_p) = probs
-        .iter()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(k, p)| (k.clone(), *p))
-        .unwrap_or_default();
-    let k = probs.len();
-    let confidence = if k <= 1 {
-        1.0
-    } else {
-        (top_p - 1.0 / k as f64) / (1.0 - 1.0 / k as f64)
-    };
-    let mut answer = json!({
-        "probabilities": Value::Object(probabilities),
-        "top": top,
-        "confidence": confidence,
-    });
-    if probs.iter().all(|(k, _)| k.parse::<f64>().is_ok()) {
-        let expectation: f64 = probs
-            .iter()
-            .map(|(k, p)| k.parse::<f64>().unwrap() * p)
-            .sum();
-        answer["score"] = json!(expectation);
-    }
-    answer
-}
-
-/// h @ W.T + b in f64, mirroring the fp32-head + fp64-softmax reference.
-fn project(w: &Tensor, b: &Tensor, h: &[f32]) -> Result<Vec<f64>, Error> {
-    let w = w
-        .to_dtype(DType::F32)
-        .map_err(e)?
-        .to_vec2::<f32>()
-        .map_err(e)?;
-    let b = b
-        .to_dtype(DType::F32)
-        .map_err(e)?
-        .to_vec1::<f32>()
-        .map_err(e)?;
-    let mut out = vec![0f64; b.len()];
-    for (o, wrow) in w.iter().enumerate() {
-        let mut acc = b[o] as f64;
-        for (i, x) in h.iter().enumerate() {
-            acc += *x as f64 * wrow[i] as f64;
-        }
-        out[o] = acc;
-    }
-    Ok(out)
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-fn softmax_f64(z: &[f64], temperature: f64) -> Vec<f64> {
-    let z: Vec<f64> = z.iter().map(|v| v / temperature).collect();
-    let max = z.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let exps: Vec<f64> = z.iter().map(|v| (v - max).exp()).collect();
-    let sum: f64 = exps.iter().sum();
-    exps.iter().map(|v| v / sum).collect()
-}
-
-/// Scalars pass through; structured values render flat (reference `render`).
-fn render(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        other => other.to_string(),
-    }
-}
-
-/// Tokenize with `<|name|>` delimiters defused (cannot forge structure).
-fn user_tokens(tok: &Tokenizer, text: &str) -> Result<Vec<u32>, Error> {
-    let ids = tok
-        .encode(defuse_delimiters(text).as_str(), false)
-        .map_err(|err| Error::Decide(err.to_string()))?;
-    Ok(ids.get_ids().to_vec())
-}
-
-/// `<|name|>` -> `<¦name¦>` for [A-Za-z0-9_]+ names; hand-rolled, no regex.
-fn defuse_delimiters(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
-            let mut j = i + 2;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-            {
-                j += 1;
-            }
-            if j < bytes.len()
-                && bytes[j] == b'|'
-                && j + 1 < bytes.len()
-                && bytes[j + 1] == b'>'
-            {
-                out.push_str("<¦");
-                out.push_str(&text[i + 2..j]);
-                out.push_str("¦>");
-                i = j + 2;
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().unwrap_or_default();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-#[cfg(all(test, feature = "decide"))]
-mod tests {
-    use super::answer_json;
 
     #[test]
-    fn answer_json_shapes_choice_and_score() {
-        let choice = answer_json(&[
-            ("billing".to_string(), 0.8),
-            ("technical".to_string(), 0.2),
-        ]);
-        assert_eq!(choice["top"], "billing");
-        let conf = choice["confidence"].as_f64().unwrap();
-        assert!((conf - 0.6).abs() < 1e-9, "(0.8 - 0.5) / 0.5, got {conf}");
-        assert!(choice.get("score").is_none());
+    fn openrouter_called_and_reply_mapped() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let fake = serve_once("200 OK", upstream_reply(), listener);
 
-        let score = answer_json(&[
-            ("0".to_string(), 0.25),
-            ("1".to_string(), 0.5),
-            ("2".to_string(), 0.25),
-        ]);
-        assert_eq!(score["score"], 1.0, "expectation 0*.25 + 1*.5 + 2*.25");
-        assert_eq!(score["confidence"], 0.25);
+        let decision = decider_for(address).decide(&request()).unwrap();
+        assert_eq!(decision.answers["ready"]["top"], "true");
+        assert_eq!(decision.answers["ready"]["type"], "noul");
+        assert_eq!(decision.answers["route"]["top"], "parser");
+        assert_eq!(decision.answers["route"]["type"], "choice");
+        assert!(decision.answers["route"].get("choice").is_none());
+        assert_eq!(decision.answers["severity"]["top"], "1");
+        assert_eq!(decision.answers["severity"]["score"], 1.25);
+        assert_eq!(decision.answers["fresh"]["top"], "false");
+        assert_eq!(decision.answers["fresh"]["legend"]["false"], "stale");
+        assert_eq!(decision.answers["live"]["top"], "true");
+        assert_eq!(decision.answers["live"]["type"], "noul");
+        assert_eq!(decision.answers["live"]["probabilities"]["true"], 0.96);
+        let p_false = decision.answers["live"]["probabilities"]["false"]
+            .as_f64()
+            .unwrap();
+        assert!((p_false - 0.04).abs() < 1e-9, "{p_false}");
+        assert!(decision.answers["live"]["confidence"].is_null());
+        assert_eq!(
+            decision.usage,
+            Usage {
+                input_tokens: 100,
+                output_tokens: 4,
+                cost_usd: 0.0000042
+            }
+        );
+
+        let sent = fake.join().unwrap();
+        let (head, body) = sent.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /decisions HTTP/1.1"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer test-key"),
+            "{head}"
+        );
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model"], MODEL);
+        assert_eq!(body["state"], "config file missing");
+        assert_eq!(body["questions"]["ready"]["type"], "noul");
+        assert_eq!(
+            body["questions"]["ready"]["criteria"],
+            json!({"true": "true", "false": "false"})
+        );
+        assert_eq!(body["questions"]["route"]["type"], "choice");
+        assert!(body["questions"]["route"].get("criteria").is_some());
+    }
+
+    #[test]
+    fn upstream_failure_is_an_upstream_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let fake = serve_once(
+            "401 Unauthorized",
+            json!({"error": {"message": "invalid key"}}).to_string(),
+            listener,
+        );
+
+        let error = decider_for(address).decide(&request()).unwrap_err();
+        match error {
+            DecideError::Upstream(message) => {
+                assert!(message.contains("401"), "{message}");
+                assert!(message.contains("invalid key"), "{message}");
+            }
+            other => panic!("expected upstream error, got {other:?}"),
+        }
+        fake.join().unwrap();
+    }
+
+    #[test]
+    fn a_reply_without_answers_is_an_upstream_error() {
+        let error = map_response(&json!({"usage": {}})).unwrap_err();
+        assert!(matches!(error, DecideError::Upstream(_)), "{error}");
+    }
+
+    fn top_and_probabilities(answer: Value) -> (String, Value) {
+        let mapped = map_answer(&answer);
+        (
+            mapped["top"].as_str().unwrap().to_string(),
+            mapped["probabilities"].clone(),
+        )
+    }
+
+    #[test]
+    fn noul_bool_maps_to_true_and_false() {
+        let (top, probabilities) = top_and_probabilities(
+            json!({"type": "noul", "noul": true, "confidence": 0.8}),
+        );
+        assert_eq!(top, "true");
+        assert_eq!(probabilities, json!({"true": 1.0, "false": 0.0}));
+        let (top, probabilities) =
+            top_and_probabilities(json!({"type": "noul", "noul": false}));
+        assert_eq!(top, "false");
+        assert_eq!(probabilities, json!({"true": 0.0, "false": 1.0}));
+    }
+
+    #[test]
+    fn noul_string_maps_to_true_and_false() {
+        let (top, probabilities) =
+            top_and_probabilities(json!({"type": "noul", "noul": "false"}));
+        assert_eq!(top, "false");
+        assert_eq!(probabilities, json!({"true": 0.0, "false": 1.0}));
+        let (top, _) =
+            top_and_probabilities(json!({"type": "noul", "noul": "False"}));
+        assert_eq!(top, "false");
+        let (top, probabilities) =
+            top_and_probabilities(json!({"type": "noul", "noul": "0.96"}));
+        assert_eq!(top, "true");
+        assert_eq!(probabilities["true"], 0.96);
+    }
+
+    #[test]
+    fn noul_number_is_the_probability_of_true() {
+        let (top, probabilities) =
+            top_and_probabilities(json!({"type": "noul", "noul": 0.96}));
+        assert_eq!(top, "true");
+        assert_eq!(probabilities["true"], 0.96);
+        let p_false = probabilities["false"].as_f64().unwrap();
+        assert!((p_false - 0.04).abs() < 1e-9, "{p_false}");
+
+        let (top, _) = top_and_probabilities(json!({"type": "noul", "noul": 0.04}));
+        assert_eq!(top, "false");
+        let (top, _) = top_and_probabilities(json!({"type": "noul", "noul": 0.5}));
+        assert_eq!(top, "true");
+    }
+
+    #[test]
+    fn noul_can_carry_the_true_false_map_itself() {
+        let (top, probabilities) = top_and_probabilities(json!({
+            "type": "noul",
+            "noul": {"true": 0.2, "false": 0.8}
+        }));
+        assert_eq!(top, "false");
+        assert_eq!(probabilities, json!({"true": 0.2, "false": 0.8}));
+    }
+
+    #[test]
+    fn noul_falls_back_to_the_highest_probability() {
+        // No scalar to read; the map is all there is.
+        let (top, probabilities) = top_and_probabilities(json!({
+            "type": "noul",
+            "probabilities": {"true": 0.1, "false": 0.9}
+        }));
+        assert_eq!(top, "false");
+        assert_eq!(probabilities, json!({"true": 0.1, "false": 0.9}));
+    }
+
+    #[test]
+    fn probabilities_accept_strings_and_boolean_keys_any_case() {
+        let (top, probabilities) = top_and_probabilities(json!({
+            "type": "noul",
+            "probabilities": {"True": "0.9", "False": "0.1"}
+        }));
+        assert_eq!(top, "true");
+        assert_eq!(probabilities, json!({"true": 0.9, "false": 0.1}));
+    }
+
+    #[test]
+    fn choice_and_score_stay_with_their_fields() {
+        let choice = map_answer(&json!({
+            "type": "choice",
+            "choice": "parser",
+            "probabilities": {"parser": 0.8, "docs": 0.2},
+            "confidence": 0.6
+        }));
+        assert_eq!(choice["top"], "parser");
+        assert!(choice.get("choice").is_none());
+        let score = map_answer(&json!({
+            "type": "score",
+            "score": 1.25,
+            "probabilities": {"0": 0.25, "1": 0.75},
+            "confidence": 0.2
+        }));
+        assert_eq!(score["top"], "1");
+        assert_eq!(score["score"], 1.25);
     }
 }

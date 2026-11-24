@@ -189,7 +189,7 @@ struct StartReport {
 impl Report for StartReport {
     fn text(&self) -> String {
         format!(
-            "{SERVER_BIN} {} {} on {} (model {} on {})\nlog: {}",
+            "{SERVER_BIN} {} {} on {} (decider {} on {})\nlog: {}",
             self.version,
             self.state,
             self.socket,
@@ -292,6 +292,7 @@ impl Report for StatusReport {
             version,
             api,
             model,
+            decider,
             queue,
             project,
             project_error,
@@ -301,19 +302,52 @@ impl Report for StatusReport {
             "specdev-server {version} (api {api}) on {}",
             self.socket
         )];
-        let mut model_line = format!("model: {} on {}", model.state, model.device);
-        if model.loads > 0 {
-            model_line.push_str(&format!(
-                ", loaded in {:.0} ms, last inference {:.0} ms",
-                model.load_ms, model.inference_ms
-            ));
-        }
-        if model.active {
-            model_line.push_str(", busy");
-        }
+        let model_line = match decider {
+            Some(decider) => {
+                let mut line = if decider.configured {
+                    format!("decider: {} (ready)", decider.model)
+                } else {
+                    format!(
+                        "decider: {} (not configured: no OPENROUTER_API_KEY)",
+                        decider.model
+                    )
+                };
+                if decider.calls > 0 {
+                    line.push_str(&format!(
+                        ", {} calls, last {:.0} ms, {} total",
+                        decider.calls,
+                        decider.last_ms,
+                        usd(decider.total_cost_usd)
+                    ));
+                }
+                if decider.active {
+                    line.push_str(", busy");
+                }
+                line
+            }
+            // Pre-0.3 servers report only the local-model shape.
+            None => {
+                let mut line =
+                    format!("model: {} on {}", model.state, model.device);
+                if model.loads > 0 {
+                    line.push_str(&format!(
+                        ", loaded in {:.0} ms, last inference {:.0} ms",
+                        model.load_ms, model.inference_ms
+                    ));
+                }
+                if model.active {
+                    line.push_str(", busy");
+                }
+                line
+            }
+        };
         lines.push(model_line);
-        if let Some(error) = &model.error {
-            lines.push(format!("model error: {error}"));
+        let error = decider
+            .as_ref()
+            .and_then(|decider| decider.error.as_ref())
+            .or(model.error.as_ref());
+        if let Some(error) = error {
+            lines.push(format!("decider error: {error}"));
         }
         lines.push(format!(
             "queue: {} waiting of {}, deadline {} s",
@@ -347,6 +381,19 @@ fn count(n: u64, word: &str) -> String {
     } else {
         format!("{n} {word}s")
     }
+}
+
+/// A USD total with enough precision for a single decision: cents would
+/// round a real cost (`$0.0000315`) to `$0.0000`. Eight decimals, trailing
+/// zeros trimmed, and at least cents so a whole amount still reads as money.
+fn usd(value: f64) -> String {
+    let text = format!("{value:.8}");
+    let trimmed = text.trim_end_matches('0');
+    let text = match trimmed.strip_suffix('.') {
+        Some(whole) => format!("{whole}.00"),
+        None => trimmed.to_string(),
+    };
+    format!("${text}")
 }
 
 /// `specdev decide`: a JSON request on stdin (`{"state": "...",
@@ -396,12 +443,17 @@ impl Report for DecideReport {
                 .get(top)
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
-            let conf = answer["confidence"].as_f64().unwrap_or(0.0);
+            // A noul answer is the probability itself and the model sends no
+            // separate confidence; omit it rather than print a false 0.00.
+            let conf = answer["confidence"]
+                .as_f64()
+                .map(|conf| format!(", conf {conf:.2}"))
+                .unwrap_or_default();
             lines.push(match answer.get("score").and_then(Value::as_f64) {
-                Some(score) => format!(
-                    "{id}: {score:.2} (top {top} at {top_p:.2}, conf {conf:.2})"
-                ),
-                None => format!("{id}: {top} ({top_p:.2}, conf {conf:.2})"),
+                Some(score) => {
+                    format!("{id}: {score:.2} (top {top} at {top_p:.2}{conf})")
+                }
+                None => format!("{id}: {top} ({top_p:.2}{conf})"),
             });
         }
         lines.join("\n")
@@ -416,7 +468,8 @@ mod tests {
     fn report() -> DecideReport {
         let answers = json!({
             "route": {"probabilities": {"parser": 0.8, "docs": 0.2}, "top": "parser", "confidence": 0.6},
-            "severity": {"probabilities": {"0": 0.25, "1": 0.5, "2": 0.25}, "top": "1", "confidence": 0.25, "score": 1.0}
+            "severity": {"probabilities": {"0": 0.25, "1": 0.5, "2": 0.25}, "top": "1", "confidence": 0.25, "score": 1.0},
+            "is_bug": {"type": "noul", "probabilities": {"true": 0.96, "false": 0.04}, "top": "true", "confidence": null}
         });
         DecideReport(DecideResponse {
             answers: answers.as_object().unwrap().clone(),
@@ -428,7 +481,7 @@ mod tests {
         let text = output::render(&report(), Format::Text).unwrap();
         assert_eq!(
             text,
-            "route: parser (0.80, conf 0.60)\nseverity: 1.00 (top 1 at 0.50, conf 0.25)"
+            "route: parser (0.80, conf 0.60)\nseverity: 1.00 (top 1 at 0.50, conf 0.25)\nis_bug: true (0.96)"
         );
         let json: Value =
             serde_json::from_str(&output::render(&report(), Format::Json).unwrap())
@@ -436,6 +489,15 @@ mod tests {
         assert_eq!(json["answers"]["route"]["top"], "parser");
         let toon = output::render(&report(), Format::Toon).unwrap();
         assert!(toon.contains("route"), "{toon}");
+    }
+
+    #[test]
+    fn usd_keeps_the_precision_of_a_single_decision() {
+        assert_eq!(usd(0.0000315), "$0.0000315");
+        assert_eq!(usd(0.00001575), "$0.00001575");
+        assert_eq!(usd(0.0), "$0.00");
+        assert_eq!(usd(0.001), "$0.001");
+        assert_eq!(usd(1.0), "$1.00");
     }
 
     #[test]

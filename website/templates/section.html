@@ -5,7 +5,7 @@
 <main id="main" class="shell docs-index">
   <p class="eyebrow">specdev docs</p>
   <h1>Documentation</h1>
-  <p class="docs-intro">Guides for the CLI, the task workflow, configuration, and the optional MCP server.</p>
+  <p class="docs-intro">Guides for setup, the CLI and task workflow, configuration including the TUI, and the optional local <code>specdev-server</code>.</p>
   <div class="guide-grid">
     {% for guide in section.pages %}
     <a class="card" href="{{ guide.permalink | safe }}"><h3>{{ guide.title }}</h3><p>{{ guide.description }}</p><span class="more">Read guide →</span></a>

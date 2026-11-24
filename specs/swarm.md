@@ -120,7 +120,7 @@ Long-running agents accumulate context across tasks: after one task each, coder 
 1. **Tester and stand runner,** per-project `~/.specdev` layout, `SPECDEV_SESSION` per role, opencode versus Pi.
 2. **Routing and parallel tasks:** `kind` and `complexity`, several in-progress tasks with disjoint scopes, `task claim|release`.
 3. **Mailbox and audit:** parked until a real need shows up (`specs/mailbox.md`).
-4. **Cloud Jev** as wake filter and task-label proposer, with the eval harness built on stand data; remove Candle and the local model from the server.
+4. **Cloud Jev** as wake filter and task-label proposer, with the eval harness built on stand data. The swap itself (Candle and the local model removed, hosted Jev behind `Decider`) shipped in 0056 for release 0.5.2.
 
 ## Hands-on checks before building
 

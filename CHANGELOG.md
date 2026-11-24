@@ -11,6 +11,31 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-24 — release bugs
+
+- tui draws each frame once, buffered and as a synchronized update, and only when something changed; no blink on first load (confirmed live)
+- Track `release-bugs`
+
+## 2026-11-22 — cloud jev
+
+- specdev-server 0.3.0 asks hosted Jev on OpenRouter (`typesafe/jev-1.14`) instead of running TinyJev locally. The key comes from `.env` in the server's working directory, and without it `decide` returns `decider_unconfigured`. Each call's `usage.cost` is logged and totalled in status.
+- Task `0056-cloud-jev`
+
+## 2026-11-22 — release 0.5.2
+
+- hosted Jev replaces local TinyJev in specdev-server 0.3.0 (no candle, key from .env, decider_unconfigured without it); docs and site updated; Release workflow publishes each crate in dependency order
+- Track `release-0-5-2`
+
+## 2026-11-22 — UI fixes
+
+- skill check groups by scope with one colored line per skill; skill install reports installed, updated, or unchanged and leaves unchanged files alone
+- Track `ui-fixes`
+
+## 2026-11-22 — release bugs
+
+- ws up retries agent.start while herdr reports agent_pane_busy (fish passes 3/3); an error during ws up starts on a fresh line
+- Track `release-bugs`
+
 ## 2026-11-22 — agent context and tui quit
 
 - Agent context reset decided and measured (orchestrator operator-managed; opencode workers fresh per task with `herdr agent prompt <name> "/new"`, `/compact` for long rounds), and `specdev tui` asks y/n before `q` or Esc quits, behind `[tui] confirm_quit`.

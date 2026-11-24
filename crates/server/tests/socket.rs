@@ -1,5 +1,5 @@
-//! Model-free checks of the binary over its Unix socket: no model download
-//! or preparation. Requests are raw HTTP/1.1, the way the CLI sends them.
+//! Checks of the binary over its Unix socket: no network, no key. Requests
+//! are raw HTTP/1.1, the way the CLI sends them.
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -21,9 +21,10 @@ fn command(home: &Path) -> Command {
         .env("SPECDEV_HOME", home)
         .env_remove("SPECDEV_SERVER_SOCKET")
         .env_remove("SPECDEV_CALL_LOG")
-        .env("SPECDEV_SERVER_DEVICE", "cpu")
-        .env("SPECDEV_SERVER_PRELOAD", "0")
-        .env("HF_HOME", home.join("empty-model-cache"));
+        // The server loads `.env` from its working directory; keep it in the
+        // temporary home so a developer's `.env` and key never reach a test.
+        .env_remove("OPENROUTER_API_KEY")
+        .current_dir(home);
     command
 }
 
@@ -131,7 +132,7 @@ fn error_code(body: &Value) -> &str {
 }
 
 #[test]
-fn status_decide_errors_and_clean_shutdown_without_weights() {
+fn status_decide_errors_and_clean_shutdown_without_a_key() {
     let home = tempfile::TempDir::new().unwrap();
     let mut server = Server::start(home.path());
     let mode = std::fs::metadata(&server.socket)
@@ -148,6 +149,9 @@ fn status_decide_errors_and_clean_shutdown_without_weights() {
                 assert_eq!(status, 200);
                 assert_eq!(body["api"], "v1");
                 assert_eq!(body["model"]["state"], "absent");
+                assert_eq!(body["model"]["device"], "openrouter");
+                assert_eq!(body["decider"]["configured"], false);
+                assert_eq!(body["decider"]["model"], "typesafe/jev-1.14");
                 assert_eq!(body["queue"]["capacity"], 8);
                 assert!(body["project"].is_null());
             });
@@ -163,15 +167,16 @@ fn status_decide_errors_and_clean_shutdown_without_weights() {
     let request = json!({"state": "context", "questions": {"q": {"type": "boolean", "instructions": "ready?"}}});
     let (status, _, body) =
         server.call("POST", "/v1/decide", "", &request.to_string());
-    assert_eq!((status, error_code(&body)), (503, "model_unavailable"));
+    assert_eq!((status, error_code(&body)), (503, "decider_unconfigured"));
     assert!(
         body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("model absent")
+            .contains("OPENROUTER_API_KEY")
     );
     let (_, body) = server.get("/v1/status", "");
-    assert_eq!(body["model"]["state"], "failed");
+    assert_eq!(body["decider"]["configured"], false);
+    assert!(body["decider"]["error"].is_null());
 
     let (status, body) = server.get("/v2/status", "");
     assert_eq!((status, error_code(&body)), (404, "not_found"));

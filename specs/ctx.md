@@ -29,6 +29,7 @@ New track: `specs/tracks/insights.md` — skill/CLI friction fixes from the `~/.
 - 0043 palette check was waived: `[tui.palette]` overrides from `specdev.toml` are unit-tested but never tried in a live terminal.
 - Task 0012 has a scope entry for a path that doesn't exist (`packaging/homebrew/specdev.rb`).
 - Pre-release bugs are collected in the track `specs/tracks/release-bugs.md` (recording only; fixing later). The phase 0 trial is recorded in `specs/herdr.md` (Phase 0 trial).
+- `specs/agent-behavior.md` and `specs/agent-workflow.md` are folded into `specs/tracks/release-bugs.md` (`## Agent friction`). Once they are deleted, repoint what still cites `specs/agent-workflow.md`: `specs/specdev_proposals.md` (Log, 2026-11-23 "workers run long or shared jobs unasked") and `specs/tracks/release-0-5-2.md` (unit 10: sources, and the "mark what landed" step).
 
 ## Inbox
 

@@ -14,9 +14,9 @@ specdev skill check
 
 When the directory is a git root that `specdev-server` doesn't trust yet, `init` asks `Trust <root> for specdev-server? [y/N]`; y records it in `~/.specdev/trusted.toml` (created on first use; `SPECDEV_HOME` moves it), n writes nothing. `init -y` trusts without asking. Without a terminal and without `-y`, `init` prints a hint instead of asking, and an already trusted project is not asked again. See [Project identity](server.md#project-identity).
 
-Omit `--local` to install skills globally. After upgrading the CLI, reinstall the skills; `skill check` reports stale or modified installations. The main skill follows the Agent Skills format and includes examples and a configuration reference.
+Omit `--local` to install skills globally. `skill install` installs the bundled skills (the main skill plus `decide`, `code-health`, `orchestrator`, `crew`, and `workspace`) and reports each as installed, updated, or unchanged, with its version. After upgrading the CLI, reinstall the skills. `skill check` reports each installed skill as up to date, needs update (missing, stale, or modified files), or not installed, and prints the install command to fix it. The main skill follows the Agent Skills format and includes examples and a configuration reference.
 
-To install the CLI from a checkout, run `cargo install --path crates/cli`. Default workspace builds select the CLI; it needs neither the server nor model weights. The default `service` feature adds the commands that call a running `specdev-server`; build with `--no-default-features` to leave them out.
+To install the CLI from a checkout, run `cargo install --path crates/cli`. Default workspace builds select the CLI; it needs neither the server nor an API key. The default `service` feature adds the commands that call a running `specdev-server`; build with `--no-default-features` to leave them out.
 
 ## Server commands
 
@@ -24,15 +24,15 @@ These talk to `specdev-server` over its user-only Unix socket (see [server setup
 
 ```sh
 specdev service start                   # run specdev-server in the background
-specdev service status                  # server version, model state, queue, this project, cache
+specdev service status                  # server version, decider, queue, this project, cache
 specdev stats crates/cli/src            # per-function Rust complexity, nesting, and length
-specdev decide --format toon < q.json   # advisory TinyJev answers for a JSON request
+specdev decide --format toon < q.json   # advisory hosted-Jev answers for a JSON request
 specdev service stop                    # shut the server down
 ```
 
 `stats` takes files or directories inside the project, relative to the current directory (default: the current directory). The server parses and caches the metrics per file; the CLI flags hotspots against `[stats.rust]` in `specdev.toml` and prints them as `name:line`. Hotspots are inspection candidates, not automatic refactoring decisions; they and parse errors never fail the command. The project must be trusted (`specdev init`).
 
-`decide` reads `{"state": "...", "questions": {...}}` on stdin (boolean, choice, or score questions) and prints probabilities, the top answer, and confidence per question. A full queue is a "busy; retry later" error. Results are advisory; they never approve or change tasks.
+`decide` reads `{"state": "...", "questions": {...}}` on stdin (boolean, choice, or score questions) and prints probabilities, the top answer, and confidence per question. The server sends them to hosted Jev; its key comes from `.env` in the directory where `specdev service start` ran, so without one the server answers `decider_unconfigured`. A full queue is a "busy; retry later" error. Decisions are experimental and advisory only: they never approve or change tasks, and we are still finding where they fit into the workflow.
 
 ## Tracks
 
@@ -46,6 +46,39 @@ specdev track checkpoint socket-service "socket bound"    # dated line + CHANGEL
 ```
 
 `track checkpoint` is the only command that writes a track, and only its `## Checkpoints` section; it has no gates. `check`, `fmt`, `scan`, and `status` cover open tracks. Use tasks for a single change that needs its own approval; a task can run alongside a track.
+
+## TUI
+
+```sh
+specdev tui
+```
+
+The interactive viewer browses the specs, tasks, and tracks in the project and adds one-line `^^^` remarks on the selected block. It needs a terminal and writes only remarks; task state still goes through commands.
+
+- `Tab` switches the files and view panes; `↑`/`↓` or `j`/`k` move, and `PgUp`/`PgDn` page.
+- `→`/`l` step from files into the view and then into a list of items; `←`/`h` step back out. `[` and `]` change the group of files; `r`, `t`, and `s` jump to tracks, tasks, and specs.
+- `Enter` or `g` focuses the view from the files pane and opens the comment box from the view. `c` comments (reopening an open remark), `e` edits a remark, and `d` folds done items in the files pane or deletes a remark in the view.
+- `Esc` keeps a draft or steps back; `q` quits after `y`/`n`, and `Ctrl-C` quits at once.
+
+`[tui]` in `specdev.toml` sets `confirm_delete` and `confirm_quit` and the `[tui.palette]` colors; see [configuration](configuration.md#tui-viewer).
+
+## Crews and workspaces
+
+`.ws.ron` at the project root describes a herdr workspace: tabs, split layouts, the commands each pane runs, and the agents of a crew. `specdev` starts and closes it, and the `orchestrator`, `crew`, and `workspace` skills teach the agents their parts.
+
+```sh
+specdev ws up       # build the workspace from .ws.ron and attach
+specdev ws status   # compare .ws.ron with what the herdr session holds
+specdev ws down     # close every pane and process in the workspace
+```
+
+`ws up` starts the herdr session if it is stopped and attaches; when it is already up it only attaches. `ws down` closes every pane and its processes, agents included. `ws status` shows the workspace in `.ws.ron` next to what herdr holds.
+
+- The **workspace** skill covers `.ws.ron`: the session, tabs, layouts, commands, and crew.
+- The **orchestrator** skill covers driving workers: short pointer prompts, reading reports from task files, and reviewing and accepting the result.
+- The **crew** skill covers a worker's side: the role in `$SPECDEV_SESSION` (`coder`, `tester`, `researcher`), staying in scope, and reporting in the task file.
+
+It requires the `herdr` cargo feature (on by default) and herdr itself. The core CLI remains agent-agnostic; only `ws` assumes herdr.
 
 ## Task workflow
 
@@ -107,7 +140,7 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 - `specdev list [--stats]` lists spec files; `--stats` adds Markdown metrics.
 - `specdev stats [paths...]` reports Rust code stats from the server; see [server commands](#server-commands).
 
-The global `--format json|toon` flag provides structured output for `check`, `task`, `track`, `fmt`, `scan`, `status`, `list`, `stats`, `service`, and `decide`. `init` and `skill` support text output only.
+The global `--format json|toon` flag provides structured output for `check`, `task`, `track`, `fmt`, `scan`, `status`, `list`, `stats`, `service`, `decide`, and `ws`. `init`, `skill`, and `tui` support text output only.
 
 ## Call log
 

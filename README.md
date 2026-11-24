@@ -7,7 +7,7 @@
 
 Specification-driven development for humans and coding agents.
 
-Keep agentic development grounded in Markdown specs: shared context, explicit plans, and checked progress. A small CLI manages structured state, an agent skill guides the workflow, and an optional local server provides Rust code stats and decision-model inference.
+Keep agentic development grounded in Markdown specs: shared context, explicit plans, and checked progress. A small CLI manages structured state, an agent skill guides the workflow, and an optional local server provides Rust code stats and advisory hosted-Jev decisions.
 
 ## Get started
 
@@ -30,9 +30,11 @@ specdev task new improve-search     # Draft a task
 specdev task list                   # See the work queue
 specdev task show 1                 # Inspect a task and its next step
 specdev track list                  # See open tracks and their current unit
-specdev check                      # Check spec and task consistency
-specdev status                     # See current spec health
-specdev fmt                        # Format the specs
+specdev tui                         # Browse specs, tasks, and tracks; add remarks
+specdev check                       # Check spec and task consistency
+specdev status                      # See current spec health
+specdev fmt                         # Format the specs
+specdev skill check                 # See whether installed skills are current
 ```
 
 The CLI manages task status, scope, and history while preserving task prose. It checks for drift; your agent runs the project's tests and builds.
@@ -52,14 +54,23 @@ Tasks follow `draft -> ready -> implement -> verify -> review -> approval -> don
 
 Tracks are the lighter way to run longer work: the agent works the current unit, runs the shared acceptance commands, records a checkpoint with `specdev track checkpoint`, and stops for your check and commit. No stages, no per-change approval.
 
+## Terminal view and crews
+
+`specdev tui` browses specs, tasks, and tracks in a terminal and adds one-line `^^^` remarks. `[tui]` in `specdev.toml` sets its confirmations and `[tui.palette]` colors; see [configuration](docs/configuration.md#tui-viewer).
+
+`specdev ws up` builds a herdr workspace from `.ws.ron`: tabs, panes, commands, and the agents of a crew. `specdev ws status` compares the file with what herdr holds, and `specdev ws down` closes every pane and process in it. The bundled `workspace`, `orchestrator`, and `crew` skills teach the agents their parts; `specdev skill install` installs them with the main skill.
+
 ## CLI and optional server
 
-**`specdev`** works on local files without a server or model. The bundled skill teaches agents how to work with those specs and tasks.
+**`specdev`** works on local files without a server or a key. The bundled skill teaches agents how to work with those specs and tasks.
 
-**`specdev-server`** runs separately. It computes per-function Rust code stats (complexity, nesting, length), cached per file, and keeps a local decision model loaded across requests. The CLI talks to it over HTTP + JSON on a Unix socket that only your user can open; there is no network port. Decision results include probabilities and confidence and remain advisory. Model downloads are explicit.
+**`specdev-server`** runs separately. It computes per-function Rust code stats (complexity, nesting, length), cached per file, and sends decisions to hosted Jev on OpenRouter. The CLI talks to it over HTTP + JSON on a Unix socket that only your user can open; there is no network port. The server holds the API key from `.env` in the directory where `specdev service start` runs; nothing downloads and there is no `prepare` step. Without a key, code stats still work and `decide` answers `decider_unconfigured`.
+
+Jev decisions are **experimental** and advisory only: results include probabilities and confidence, never approve or change a task, and we are still finding where they fit into the workflow.
 
 ```sh
 cargo install specdev-server
+printf 'OPENROUTER_API_KEY=...\n' > .env
 specdev service start               # run it in the background
 specdev stats src                   # code stats for this project
 specdev service stop

@@ -16,9 +16,10 @@ task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
 
 ## Design principles
 
-- **A tool for agents, not an orchestrator.** specdev never launches agents, never creates branches, commits, or PRs, and never generates text with a model: the opt-in `decide` cargo feature (off by default) runs a local decision model in-process and returns probabilities only. Git is only ever read, by calling the `git` CLI — no `git2`/`gix` bindings.
+- **A tool for agents, not an orchestrator.** specdev never launches agents, never creates branches, commits, or PRs, and never generates text with a model: `specdev decide` asks the hosted Jev decision model through specdev-server, which alone holds the API key, and returns probabilities only. No local inference. Git is only ever read, by calling the `git` CLI — no `git2`/`gix` bindings.
 - **Agent-agnostic.** No code or docs may assume a specific agent, harness, or CI.
 - **Exception: the herdr workspace.** Behind the `herdr` cargo feature (on by default), `specdev ws up` starts the project's herdr session and the agents listed in `.ws.ron`, and `ws down` closes them. That feature is the one place specdev launches agents and assumes a harness (herdr); the core stays agent-agnostic. Design: `specs/herdr.md`, `specs/swarm.md`.
+- **specdev sets up the workspace; it doesn't drive it.** `specdev ws` only builds, checks, and closes the workspace. Never add commands that wrap herdr's agent operations (prompt, wait, read, send keys, reset): agents call `herdr` directly, and the `orchestrator` skill teaches how.
 - **Runs no project commands.** specdev never executes tests, lints, or builds; the agent does and records the result (ticked Acceptance boxes).
 - **Platforms: macOS first, then Linux.** No Windows support; don't add Windows-specific code paths.
 - **Structured state goes through commands; prose stays agent-edited.** Commands rewrite only what they own (frontmatter, `## Log`, generated indexes) and must keep the rest of a file byte-for-byte.
@@ -63,3 +64,10 @@ cargo fmt --check && cargo build && cargo test && cargo clippy --all-targets -- 
 ```
 
 The pre-commit hooks in `prek.toml` run the same plus `typos` and `gitleaks`.
+
+## Releases
+
+- **CI publishes, not agents.** `.github/workflows/publish.yml` (Release) runs on a push to `main` that changes `Cargo.toml`, or by manual dispatch. It tests, runs `cargo publish`, then tags `vX.Y.Z` and creates a GitHub release; each step is skipped when already done, so re-runs are safe. The token is the `CRATES_IO_TOKEN` secret.
+- **An agent's release prep** is: bump the versions, write `CHANGELOG.md`, run `cargo publish --dry-run` locally, and hand over. Never run `cargo publish`, push tags, or create releases yourself; the operator merges to `main`.
+- **Crates publish in dependency order:** `specdev-api`, `specdev-herdr`, then `specdev-server` and `specdev`. A local dry-run of a dependent crate fails until its dependency's new version is on crates.io; that's expected.
+- **Gotcha (since the workspace split):** the workflow reads `version` from the root `Cargo.toml`, which now only declares the workspace, and it triggers only on that file. Until it's updated for `crates/*/Cargo.toml`, it won't detect a release.

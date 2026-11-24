@@ -488,6 +488,58 @@ fn skill_install_local_and_global() {
 }
 
 #[test]
+fn skill_install_reports_changes() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let env = [("HOME", home.path())];
+
+    let (out, err, code) =
+        run_env(project.path(), &["skill", "install", "--local"], &env);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(
+        out.contains("Local   .agents/skills"),
+        "scope header: {out}"
+    );
+    assert!(
+        out.contains("  specdev      installed"),
+        "first install installs: {out}"
+    );
+    assert!(
+        out.contains("  code-health  installed"),
+        "every bundled skill is reported: {out}"
+    );
+    assert!(!out.contains("unchanged"), "nothing was unchanged: {out}");
+
+    let (out, err, code) =
+        run_env(project.path(), &["skill", "install", "--local"], &env);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(
+        out.contains("  specdev      unchanged"),
+        "reinstall leaves files alone: {out}"
+    );
+    assert!(!out.contains("installed"), "nothing was new: {out}");
+
+    let local = project.path().join(".agents/skills/specdev");
+    fs::write(local.join("specdev.meta"), "specdev_version=0.0.1\n").unwrap();
+    fs::remove_file(local.join("references/config.md")).unwrap();
+    let skill = local.join("SKILL.md");
+    let mut content = fs::read_to_string(&skill).unwrap();
+    content.push_str("\nlocal edit\n");
+    fs::write(&skill, content).unwrap();
+
+    let (out, err, code) =
+        run_env(project.path(), &["skill", "install", "--local"], &env);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("  specdev      updated"), "got {out}");
+    assert!(out.contains("1 added, 1 changed"), "counts: {out}");
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        out.contains(&format!("0.0.1 → {version}")),
+        "old version shown: {out}"
+    );
+}
+
+#[test]
 fn skill_check_reports_states() {
     let home = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();

@@ -6,7 +6,7 @@ root = File.expand_path('../public', __dir__)
 base = '/specdev/'
 errors = []
 pages = Dir.glob(File.join(root, '**/*.html'))
-guides = %w[getting-started commands configuration mcp]
+guides = %w[getting-started commands configuration server]
 guides.each do |name|
   source = File.read(File.expand_path("../../docs/#{name}.md", __dir__))
   staged = File.read(File.expand_path("../content/docs/#{name}.md", __dir__))

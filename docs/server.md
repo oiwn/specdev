@@ -1,12 +1,12 @@
 # Local server
 
-`specdev-server` is optional and independent of the CLI's spec workflow. It serves the `specdev` CLI over HTTP + JSON on a Unix socket that only your user can open: Rust code stats, parsed with syn and cached per file, and the TinyJev decision model, kept loaded between requests.
+`specdev-server` is optional and independent of the CLI's spec workflow. It serves the `specdev` CLI over HTTP + JSON on a Unix socket that only your user can open: Rust code stats, parsed with syn and cached per file, and decisions from the hosted Jev model on OpenRouter, with the API key held only by the server.
 
 ## Install and start
 
 ```sh
 cargo install specdev-server      # or, from a checkout: cargo install --path crates/server
-specdev-server prepare            # optional: download the TinyJev model for `specdev decide`
+printf 'OPENROUTER_API_KEY=...\n' > .env   # in the directory you start the server from
 specdev service start
 specdev service status
 specdev service stop
@@ -16,9 +16,15 @@ specdev service stop
 
 To run it in the foreground instead, use `specdev-server serve` and stop it with Ctrl-C; SIGTERM also shuts it down gracefully.
 
-`prepare` explicitly downloads the model assets into the Hugging Face cache. Set `HF_HOME` to choose another cache root. Starting the server and calling it never download weights; code stats work without them.
+There is no local model and nothing to download. Code stats and every other route work without a key; only `decide` needs one.
 
-On Apple Silicon the server is built with Metal and uses it by default; everywhere else it runs on the CPU. `SPECDEV_SERVER_DEVICE=cpu` forces the CPU. Reinstalling the binary does not delete cached model assets.
+## Decider and key
+
+`serve` loads `.env` from its working directory at startup (the directory `specdev service start` ran in), then reads `OPENROUTER_API_KEY`. A variable already in the environment wins over `.env`. The key stays in the server process: the CLI never sees it, and every decision goes through the socket.
+
+With no key, `/v1/status` reports `decider.configured: false` and `decide` returns `decider_unconfigured`; the rest of the server works. Set the key and restart to enable decisions. The model is pinned to `typesafe/jev-1.14`; the `-latest` alias is not used.
+
+Decision support is **experimental**. Results are probabilities and confidence, advisory only: they never approve, block, or change a task, and we are still finding the places where decisions fit into the workflow.
 
 ## Socket
 
@@ -42,18 +48,19 @@ Every error is an HTTP status plus `{"error": {"code": "...", "message": "..."}}
 - 403 `untrusted`: the header names no trusted project.
 - 404 `not_found`: unknown route; the CLI and server versions may not match.
 - 422 `invalid_request`: the body breaks a limit or rule.
-- 500 `internal`: inference or a code refresh failed.
-- 503 `busy` (with `Retry-After`): the decide queue is full. 503 `model_unavailable`: the model is absent or failed to load.
+- 500 `internal`: a code refresh or the decision worker failed.
+- 502 `upstream`: OpenRouter refused or failed the call; the message has its status and body snippet.
+- 503 `busy` (with `Retry-After`): the decide queue is full. 503 `decider_unconfigured`: the server has no `OPENROUTER_API_KEY`.
 - 504 `deadline`: the request waited past the server deadline.
 
 Routes:
 
-- `GET /v1/status`: version, API generation, model state (`absent`, `loading`, `ready`, `failed`), device, load count, timings, the decide queue, and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive during loading and inference.
+- `GET /v1/status`: version, API generation, the decider (pinned model, whether it is configured, calls, last duration, last and total cost in USD, the last error), the pre-0.3 local-model shape for older CLIs, the decide queue, and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive while a call runs.
 - `GET /v1/project`: the resolved project (id, name, root); needs the root header.
 - `POST /v1/project/reset`: drops the project's cache, which rebuilds on the next request; needs the root header and returns the project.
 - `POST /v1/code/stats`: `{"paths": ["src", "build.rs"]}`; needs the root header. Paths are files or directories relative to the header's directory and must stay inside the project (no absolute paths, no `..`, no symlink escapes; a missing path is a 400). Directories are walked for `.rs` files, skipping `target/`, dot-directories, and symlinks. Returns `{"files": [{"path", "functions": [{"name", "line", "complexity", "nesting", "length"}], "parse_error"}]}`: raw metrics, no thresholds. A file that doesn't parse is a finding with `parse_error`, not a failure.
 - `POST /v1/shutdown`: stops the server gracefully; requests in flight finish first.
-- `POST /v1/decide`: a state string plus up to 8 boolean, choice, or score questions; returns probabilities, the top answer, confidence, and a score for numeric options. Results are advisory; they do not authorize actions or change task state. Limits: 64 KiB body, 16 KiB state, 4 KiB instructions per question, 2 to 16 criteria.
+- `POST /v1/decide`: a state string plus up to 8 boolean, choice, or score questions; returns per question `type`, probabilities, `top`, confidence, `legend` when the model supplies one, and a `score` for numeric options. The server maps `boolean` to the model's `noul`; answers stay probabilities, never generated text. Results are advisory; they do not authorize actions or change task state. Limits: 64 KiB body, 16 KiB state, 4 KiB instructions per question, 2 to 16 criteria.
 
 Check it by hand with curl:
 
@@ -73,28 +80,26 @@ Code stats are cached per file and reused while the file's modification time and
 
 Metrics: cyclomatic complexity is 1 per function plus each `if`, `while`, `for`, match arm, `&&`, `||`, and `?`; closures count toward the enclosing function and nested functions get their own entry. Nesting is the deepest chain of if, loop, and match blocks. Length is the function item's line span.
 
-## Model loading and concurrency
+## Decider and concurrency
 
-`serve` loads cached weights at startup by default, in the background: the socket accepts requests right away, status reports `loading` until the load finishes, and decisions wait for it. With `SPECDEV_SERVER_PRELOAD=0` weights load on the first decision instead, and `absent` means unloaded, not that files are missing. A failed load reports its error and is retried on the next decision; run `prepare` if cached assets are missing.
+Each request is its own connection, and the server handles many at once. One worker thread runs decisions, one call at a time, behind a bounded queue; the queue is also the rate guard for OpenRouter. Queue overflow is a retryable 503; expired or abandoned queued work is skipped. A running upstream call finishes normally and can delay shutdown.
 
-Each request is its own connection, and the server handles many at once. One worker thread runs inference, one job at a time, behind a bounded queue. Queue overflow is a retryable 503; expired or abandoned queued work is skipped. Running device operations finish normally and can delay shutdown.
+An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. OpenRouter failures (bad key, rate limit, timeout, malformed reply) are a 502 `upstream` with the upstream status and a short body snippet; they do not stop the server. Every successful call logs `usage.cost` at `info`, and the running total is on `/v1/status`.
 
 ## Settings
 
+- `OPENROUTER_API_KEY`: hosted Jev key. `.env` in the server's working directory is loaded at startup; a variable already in the environment wins.
 - `SPECDEV_SERVER_SOCKET`: socket path, default `$SPECDEV_HOME/specdev-server.sock`.
-- `SPECDEV_SERVER_DEVICE`: `cpu` or `metal`; the default is `metal` on Apple Silicon and `cpu` elsewhere.
 - `SPECDEV_SERVER_BIN` (read by the CLI): the server binary `specdev service start` runs.
-- `SPECDEV_SERVER_PRELOAD`: `1` (default) loads cached weights at startup; `0` defers loading to the first decision.
 - `SPECDEV_SERVER_QUEUE_CAPACITY`: waiting decide requests, default `8` (1 to 1024).
-- `SPECDEV_SERVER_TIMEOUT_SECONDS`: decide deadline, default `30` (1 to 3600).
+- `SPECDEV_SERVER_TIMEOUT_SECONDS`: decide deadline, default `30` (1 to 3600); also the upstream HTTP timeout.
 - `SPECDEV_SERVER_LOG`: stderr log filter, default `info`. Takes a level (`debug`) or a `target=level` list. `RUST_LOG` is ignored.
 - `SPECDEV_CALL_LOG`: `0` turns off the call log.
-- `HF_HOME`: model cache root.
 
-At `info`, the log shows startup settings, model load start, finish, and failure, and one line per request with method, path, status, and time; decide lines add the question count and queue and inference times. Request content (state, questions) and the root header are never in this log.
+At `info`, the log shows startup settings, whether a decider is configured, and one line per request with method, path, status, and time; decide lines add the question count, queue wait, call duration, `cost_usd`, and token counts. At `debug`, each decision answer's raw JSON is logged (the provider's answer only, never the request state or questions, the API key, or headers), so a shape drift from the documented reply can be diagnosed from `~/.specdev/logs/server.log`. Request content (state, questions), the API key, and the root header are never in this log.
 
 The separate call log, `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (user-only), gets one line per request with the full request body, status, duration, session (`specdev-session` header, else the root header), and the error message of failed requests. The CLI writes its own lines to the same files. See [call log](commands.md#call-log).
 
 ## From the CLI
 
-The `specdev` CLI (default `service` feature) is the client: `specdev service start|stop` run and stop the server; `specdev service status` shows the server, model, queue, the current project, and the cache; `specdev stats` reports code stats with hotspots flagged against the project's thresholds; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon. `specdev status` shows in one line whether the server is up. See [commands](commands.md#server-commands).
+The `specdev` CLI (default `service` feature) is the client: `specdev service start|stop` run and stop the server; `specdev service status` shows the server, decider, queue, the current project, and the cache; `specdev stats` reports code stats with hotspots flagged against the project's thresholds; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon. `specdev status` shows in one line whether the server is up. See [commands](commands.md#server-commands).

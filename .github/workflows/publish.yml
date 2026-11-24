@@ -1,14 +1,15 @@
 name: Release
 
-# Releases when the version in Cargo.toml changes on main: test, publish to
-# crates.io, then tag vX.Y.Z and create a GitHub release. Every step is skipped
-# if already done, so re-runs are safe.
+# Releases when a crate manifest changes on main: test, publish every crate
+# whose version is not on crates.io yet (in dependency order), then tag vX.Y.Z
+# and create a GitHub release from the specdev CLI version. Every step skips
+# work that is already done, so re-runs are safe.
 
 on:
   push:
     branches: [main]
     paths:
-      - Cargo.toml
+      - "crates/*/Cargo.toml"
   workflow_dispatch:
 
 concurrency:
@@ -20,37 +21,48 @@ env:
 
 jobs:
   version:
-    name: Detect version
+    name: Detect versions
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      on_crates: ${{ steps.crates.outputs.published }}
+      version: ${{ steps.cli.outputs.version }}
+      pending: ${{ steps.crates.outputs.pending }}
       tagged: ${{ steps.tag.outputs.exists }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Read package version
-        id: version
+      - name: Read CLI version
+        id: cli
         run: |
-          VERSION=$(grep '^version =' Cargo.toml | head -1 | cut -d '"' -f 2)
+          VERSION=$(grep -m1 '^version = "' crates/cli/Cargo.toml | cut -d '"' -f 2)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Already on crates.io?
+      - name: Any version missing on crates.io?
         id: crates
         run: |
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            -A "specdev-release (github.com/oiwn/specdev)" \
-            "https://crates.io/api/v1/crates/specdev/${{ steps.version.outputs.version }}")
-          if [ "$STATUS" = "200" ]; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
+          PENDING=false
+          for entry in \
+            "specdev-api:crates/api" \
+            "specdev-herdr:crates/herdr" \
+            "specdev-server:crates/server" \
+            "specdev:crates/cli"; do
+            CRATE=${entry%%:*}
+            MANIFEST=${entry##*:}/Cargo.toml
+            VERSION=$(grep -m1 '^version = "' "$MANIFEST" | cut -d '"' -f 2)
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              --retry 3 --retry-delay 5 --max-time 30 \
+              -A "specdev-release (github.com/oiwn/specdev)" \
+              "https://crates.io/api/v1/crates/$CRATE/$VERSION")
+            echo "$CRATE $VERSION: HTTP $STATUS"
+            if [ "$STATUS" != "200" ]; then
+              PENDING=true
+            fi
+          done
+          echo "pending=$PENDING" >> "$GITHUB_OUTPUT"
 
       - name: Already tagged?
         id: tag
         run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/v${{ steps.version.outputs.version }}" > /dev/null; then
+          if git ls-remote --exit-code --tags origin "refs/tags/v${{ steps.cli.outputs.version }}" > /dev/null; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -59,7 +71,7 @@ jobs:
   test:
     name: Test ${{ matrix.os }}
     needs: version
-    if: needs.version.outputs.on_crates != 'true' || needs.version.outputs.tagged != 'true'
+    if: needs.version.outputs.pending == 'true' || needs.version.outputs.tagged != 'true'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -76,16 +88,72 @@ jobs:
   publish:
     name: Publish to crates.io
     needs: [version, test]
-    if: needs.version.outputs.on_crates != 'true'
+    if: needs.version.outputs.pending == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo publish --locked --dry-run
-      - run: cargo publish --locked
+      - name: Publish new versions in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          set -euo pipefail
+          USER_AGENT="specdev-release (github.com/oiwn/specdev)"
+
+          on_crates() {
+            local status
+            status=$(curl -s -o /dev/null -w "%{http_code}" \
+              --retry 3 --retry-delay 5 --max-time 30 \
+              -A "$USER_AGENT" \
+              "https://crates.io/api/v1/crates/$1/$2")
+            [ "$status" = "200" ]
+          }
+
+          index_path() {
+            local name=$1
+            case ${#name} in
+              1) echo "1/$name" ;;
+              2) echo "2/$name" ;;
+              3) echo "3/${name:0:1}/$name" ;;
+              *) echo "${name:0:2}/${name:2:2}/$name" ;;
+            esac
+          }
+
+          # A crate that depends on one published moments ago needs that
+          # version in the index before the dry-run can resolve it.
+          wait_for_index() {
+            local path attempt
+            path=$(index_path "$1")
+            for attempt in $(seq 1 36); do
+              if curl -s --max-time 30 -A "$USER_AGENT" \
+                "https://index.crates.io/$path" | grep -q "\"vers\":\"$2\""; then
+                return 0
+              fi
+              echo "waiting for $1 $2 in the index ($attempt/36)"
+              sleep 10
+            done
+            echo "::error::$1 $2 did not reach the crates.io index"
+            return 1
+          }
+
+          for entry in \
+            "specdev-api:crates/api" \
+            "specdev-herdr:crates/herdr" \
+            "specdev-server:crates/server" \
+            "specdev:crates/cli"; do
+            CRATE=${entry%%:*}
+            MANIFEST=${entry##*:}/Cargo.toml
+            VERSION=$(grep -m1 '^version = "' "$MANIFEST" | cut -d '"' -f 2)
+            if on_crates "$CRATE" "$VERSION"; then
+              echo "$CRATE $VERSION is already on crates.io, skipping"
+              continue
+            fi
+            echo "publishing $CRATE $VERSION"
+            cargo publish -p "$CRATE" --locked --dry-run
+            cargo publish -p "$CRATE" --locked
+            wait_for_index "$CRATE" "$VERSION"
+          done
 
   github-release:
     name: GitHub release

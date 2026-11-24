@@ -1,19 +1,20 @@
 ---
 name: decide
 description: >
-  Consult a local Jev-like decision model for small judgments — triage,
+  Consult Jev (hosted, through specdev-server) for small judgments — triage,
   priority, classification, routing, urgency or staleness checks — via
   `specdev decide`. Probabilities and confidence are always shown and
   decisions stay advisory. Experimental: log every use with its outcome to
   learn where the model genuinely helps.
 ---
 
-# Skill: decide — local decision model at judgment points
+# Skill: decide — hosted Jev at judgment points
 
-**Experimental (2026-11).** This skill exists to discover where a local
-decision model (Jev-like, running in-process through specdev) genuinely
-helps an agentic workflow. Expect churn. The usage log below is the point —
-without it, this is just vibes.
+**Experimental (2026-11).** This skill exists to discover where a decision
+model (Jev, hosted on OpenRouter and reached through `specdev-server`)
+genuinely helps an agentic workflow. The server alone holds the API key; it
+sends the request and returns probabilities. Expect churn. The usage log
+below is the point — without it, this is just vibes.
 
 ## When to use it
 
@@ -28,15 +29,16 @@ seconds given the right context:
 
 Not for: anything needing a reasoning chain, code generation, multi-step
 logic, or exact recall. The model scores the options you give it in one
-forward pass; it does not think out loud and cannot look anything up.
+request; it does not produce reasoning text and cannot look anything up.
 
 ## How
 
 1. Write the **state**: the text the judgment is about. Paste the relevant
    lines; short and concrete beats long and vague.
-2. Write **questions** with two to seven named options, each with a one-line
-   description. Phrase yes/no checks as two-option `choice` questions, not
-   `noul` (statement-form yes/no is a known bias at small sizes).
+2. Write **questions** with two to sixteen named options, each with a
+   one-line description. Phrase yes/no checks as two-option `choice`
+   questions so both sides are spelled out; `boolean` also works (the server
+   sends it to the model as `noul`).
 3. Call it — a JSON request on stdin, answers on stdout:
 
    ```bash
@@ -63,11 +65,15 @@ forward pass; it does not think out loud and cannot look anything up.
    EOF
    ```
 
-   `specdev decide` asks the running `specdev-server`; if it isn't running,
-   the error says how to start it (`specdev service start`). Prefer `--format toon` (as above): it carries the same
+   `specdev decide` asks the running `specdev-server`, which sends the
+   request to hosted Jev (a pinned model id) over its user-only socket; the
+   key never leaves the server. If the server isn't running, the error says
+   how to start it (`specdev service start`); without a key it says
+   `decider_unconfigured`. Prefer `--format toon` (as above): it carries the same
    probabilities in far fewer tokens — context is the budget.
    `--format text` (the default) gives one human-readable line per
-   question; `specdev service status` shows whether the model is ready.
+   question; `specdev service status` shows whether the decider is
+   configured.
 
 4. Read the answer: per question, `probabilities` per option, `top`, and
    `confidence`; `score` is the expectation when options are levels.
@@ -87,11 +93,11 @@ forward pass; it does not think out loud and cannot look anything up.
   stale-or-not, big-or-small, angry-or-calm. Rule nuances go wrong:
   project-specific semantics, multi-step policies, approval-versus-done
   distinctions. Distrust it on this project's own conventions.
-- **Batch.** Related questions about the same state go in one request —
-  every question is scored in the same forward pass, so batching is free.
-- **Options can be dynamic.** `choice` takes up to 255 named options — build
-  the list from the project's own items (task titles, file names, section
-  names) when that is the natural shape of the question.
+- **Batch.** Related questions about the same state go in one request: one
+  server call, one cost line, and the model sees the questions together.
+- **Options can be dynamic.** `choice` takes two to sixteen named options —
+  build the list from the project's own items (task titles, file names,
+  section names) when that is the natural shape of the question.
 
 ## Candidate decision points (the experiment menu)
 
@@ -132,4 +138,4 @@ skill graduates from experimental, and where fine-tuning would pay.
 ## Install
 
 Installed with every other skill by `specdev skill install [--local]`.
-Requires a `specdev` built with the default `service` feature and the separate server: `cargo install specdev-server`, then `specdev-server prepare` once (explicit model download) and `specdev service start` (Metal is the default device on Apple Silicon). The server keeps the model loaded and serves every `specdev decide` call over a user-only Unix socket. Never treat a probability as task approval.
+Requires a `specdev` built with the default `service` feature and the separate server: `cargo install specdev-server`, put `OPENROUTER_API_KEY` in `.env` in the directory you start the server from, then `specdev service start`. The server keeps the key and sends every `specdev decide` call to hosted Jev over a user-only Unix socket. Never treat a probability as task approval.

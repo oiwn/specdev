@@ -10,7 +10,7 @@ Install with a recent stable Rust toolchain:
 cargo install specdev
 ```
 
-From a repository checkout, use `cargo install --path crates/cli`. The spec workflow works without the server or model weights.
+From a repository checkout, use `cargo install --path crates/cli`. The spec workflow works without the server or a key.
 
 ## Set up your project
 
@@ -39,6 +39,10 @@ specdev check
 
 The CLI checks the recorded state. Your agent runs the project's builds and tests. See [commands and task workflow](commands.md) for the full pipeline and [configuration](configuration.md) to tailor checks to your project.
 
+For a terminal view, run `specdev tui` to browse specs, tasks, and tracks, and to add one-line `^^^` remarks. It reads the `[tui]` keys in `specdev.toml` for its confirmations and colors; see [configuration](configuration.md#tui-viewer).
+
 ## Optional local server
 
-The separate `specdev-server` adds Rust code stats (`specdev stats`) and local advisory decision-model inference (`specdev decide`). It is optional; the spec workflow stands on its own. Install it with `cargo install specdev-server` and start it with `specdev service start`; see [server setup](server.md).
+The separate `specdev-server` adds Rust code stats (`specdev stats`) and decisions from hosted Jev on OpenRouter (`specdev decide`). It is optional; the spec workflow stands on its own. Install it with `cargo install specdev-server`, put `OPENROUTER_API_KEY=...` in a `.env` in the directory where you run `specdev service start`, then start it; there is nothing to download or prepare. Without a key the server still serves code stats and `decide` returns `decider_unconfigured`.
+
+Jev decisions are **experimental**: they are advisory only, and we are still finding the places where they fit into the workflow. See [server setup](server.md).
