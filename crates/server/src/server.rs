@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use crate::database::Database;
 use crate::decide::{Decider, MODEL, OpenRouter};
+use crate::events::{Reader, SurrealEvents};
 use crate::mail::SurrealMail;
 use crate::store::Store;
+use crate::task::SurrealTasks;
 use crate::worker::{Config, Inference};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -30,7 +32,7 @@ specdev-server [serve|--version]
 serve (default): serve the v1 API over the user-only Unix socket
 
 Clients: the specdev CLI (`specdev service start|stop|status`, `specdev stats`,
-`specdev decide`, `specdev msg`).
+`specdev decide`, `specdev msg`, `specdev events`).
 
 Environment:
   OPENROUTER_API_KEY             hosted Jev key; .env in the working directory or ~/.specdev is loaded
@@ -160,11 +162,20 @@ async fn serve() -> Result<()> {
     // The router owns the only `Inference` handle. It drops when `serve`
     // returns, which closes the queue and lets the worker thread exit.
     let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
+    // The JSONL logs are the source of the event table; the reader loads
+    // their new lines in the background and never holds up a request.
+    let events = std::sync::Arc::new(Reader::new(
+        std::sync::Arc::new(SurrealEvents::new(database.clone())),
+        specdev_api::paths::home().join("logs"),
+    ));
+    let reader = tokio::spawn(events.clone().run());
     let app = crate::http::App {
         inference,
         store: Store::default(),
         database: database.clone(),
-        mail: Arc::new(SurrealMail::new(database)),
+        mail: Arc::new(SurrealMail::new(database.clone())),
+        tasks: Arc::new(SurrealTasks::new(database)),
+        events,
         started,
         shutdown: shutdown.clone(),
     };
@@ -176,6 +187,8 @@ async fn serve() -> Result<()> {
     let served = axum::serve(listener, crate::http::router(app))
         .with_graceful_shutdown(shutdown_signal(shutdown))
         .await;
+    // Stopped once nothing is served: a load cut short commits nothing.
+    reader.abort();
     remove_own_socket(&path, inode);
     // Released only after the socket is gone, so a new server never
     // races the old one's cleanup.

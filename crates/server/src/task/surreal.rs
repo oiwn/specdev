@@ -1,0 +1,2143 @@
+//! Tasks in the remote SurrealDB store. This is the only code that writes
+//! SurrealQL for tasks. Public ids are validated before they reach a
+//! statement; every other value is a bound parameter. Each write runs in
+//! one transaction.
+
+use std::future::Future;
+#[cfg(test)]
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use specdev_api::task::{
+    CommentRequest, EventKind, Link, LinkRequest, ListQuery, MoveRequest, NewTask,
+    SetRequest, Task, TaskEvent, TaskPatch,
+};
+use surrealdb::Surreal;
+use surrealdb::engine::any::Any;
+use surrealdb::method::Transaction;
+#[cfg(test)]
+use tokio::sync::Semaphore;
+
+use super::{
+    BoxFuture, TaskError, TaskRepo, TaskView, check_comment, check_fields,
+    check_link_request, check_list, check_move, check_name, check_new_task,
+    check_set, check_task_id, hidden, next_task_id, position, project_task,
+    task_map, task_record,
+};
+use crate::database::{ClientError, Database, WriteError};
+use crate::mail::{Ids, RandomIds, now_ms};
+
+/// Attempts before a taken project-scoped id is reported instead of retried.
+const ID_TRIES: usize = 8;
+
+type Refusal = WriteError<TaskError>;
+
+impl From<surrealdb::Error> for Refusal {
+    fn from(error: surrealdb::Error) -> Self {
+        WriteError::Store(error)
+    }
+}
+
+/// Where the repository's client comes from.
+enum Source {
+    /// The server's lazy connection to the remote store.
+    Lazy(Database),
+    /// A client that is already connected: the tests run the repository on
+    /// a SurrealDB in memory.
+    #[cfg(test)]
+    Connected {
+        client: Surreal<Any>,
+        writes: Arc<Semaphore>,
+    },
+}
+
+/// The task repository in SurrealDB: the remote store in the server,
+/// through its lazy client.
+pub struct SurrealTasks {
+    source: Source,
+    ids: Box<dyn Ids>,
+}
+
+impl SurrealTasks {
+    pub fn new(database: Database) -> Self {
+        Self {
+            source: Source::Lazy(database),
+            ids: Box::new(RandomIds::new()),
+        }
+    }
+
+    /// The repository on a connected client.
+    #[cfg(test)]
+    pub(crate) fn on(client: Surreal<Any>) -> Self {
+        Self {
+            source: Source::Connected {
+                client,
+                writes: Arc::new(Semaphore::new(1)),
+            },
+            ids: Box::new(RandomIds::new()),
+        }
+    }
+
+    /// The repository with scripted ids.
+    #[cfg(test)]
+    pub(crate) fn with_ids(mut self, ids: Box<dyn Ids>) -> Self {
+        self.ids = ids;
+        self
+    }
+
+    async fn db(&self) -> Result<Surreal<Any>, TaskError> {
+        match &self.source {
+            Source::Lazy(database) => {
+                database.client().await.map_err(|error| match error {
+                    ClientError::Unconfigured => TaskError::Unconfigured,
+                    ClientError::Message(message) => TaskError::Store(message),
+                })
+            }
+            #[cfg(test)]
+            Source::Connected { client, .. } => Ok(client.clone()),
+        }
+    }
+
+    async fn write<T, F, Fut>(&self, operation: F) -> Result<T, Refusal>
+    where
+        F: FnMut(Surreal<Any>) -> Fut + Send,
+        Fut: Future<Output = Result<T, Refusal>> + Send,
+        T: Send,
+        TaskError: Send,
+    {
+        match &self.source {
+            Source::Lazy(database) => database.write(operation).await,
+            #[cfg(test)]
+            Source::Connected { client, writes } => {
+                Database::write_on(writes, client, operation).await
+            }
+        }
+    }
+
+    /// A store failure ends the operation. The cached client is dropped so
+    /// a stale session is never reused.
+    async fn refused(&self, refusal: Refusal) -> TaskError {
+        match refusal {
+            WriteError::Client(ClientError::Unconfigured) => {
+                TaskError::Unconfigured
+            }
+            WriteError::Client(ClientError::Message(message)) => {
+                TaskError::Store(message)
+            }
+            WriteError::Refused(error) => error,
+            WriteError::Store(error) => {
+                match &self.source {
+                    Source::Lazy(database) => database.disconnect().await,
+                    #[cfg(test)]
+                    Source::Connected { .. } => {}
+                }
+                TaskError::Store(error.to_string())
+            }
+        }
+    }
+
+    /// One attempt at creating a task and its history entry.
+    async fn insert(
+        &self,
+        project: &str,
+        actor: &str,
+        new: &NewTask,
+    ) -> Result<Task, Refusal> {
+        self.write(|db| async move {
+            let id = next_task_id(self.ids.as_ref());
+            check_task_id(&id)?;
+            let now = now_ms();
+            let task = task_record(project, &id, new, now);
+            let tx = db.begin().await?;
+            let written = async {
+                let sql = format!(
+                    "{} RETURN record::id(id) AS `key`",
+                    task_statement(new)
+                );
+                let vars = json!({
+                    "short": task.id,
+                    "project": task.project,
+                    "title": task.title,
+                    "kind": task.kind.as_str(),
+                    "priority": task.priority.as_str(),
+                    "risk": task.risk.as_str(),
+                    "labels": task.labels,
+                    "parent": task.parent,
+                    "source": task.source,
+                    "scope": task.scope,
+                    "goal": task.goal,
+                    "plan": task.plan,
+                    "acceptance": task.acceptance,
+                    "review": task.review,
+                    "summary": task.summary,
+                    "at": now,
+                });
+                let mut response = tx.query(sql).bind(vars).await?.check()?;
+                let rows: Vec<Value> = response.take(0)?;
+                let key = rows
+                    .first()
+                    .and_then(|row| row.get("key"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        TaskError::Store(
+                            "the store created a task without a record key".into(),
+                        )
+                    })?;
+                run(
+                    &tx,
+                    "CREATE task_event SET task = type::record('task', $key), \
+                     at = $at, actor = $actor, kind = 'created', body = ''",
+                    json!({ "key": key, "at": now, "actor": actor }),
+                )
+                .await?;
+                Ok(task)
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
+    }
+
+    async fn load(
+        &self,
+        db: &Surreal<Any>,
+        project: &str,
+        id: &str,
+        fields: Option<&[String]>,
+    ) -> Result<TaskView, Refusal> {
+        let sql = "SELECT *, record::id(id) AS `key` FROM task \
+                   WHERE project = $project AND short = $short LIMIT 1";
+        let vars = json!({ "project": project, "short": id });
+        let row = select_client(db, sql, vars)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| hidden(id))?;
+        let key = text(&row, "key")?;
+        let task = task_from_row(row)?;
+
+        // Both ends must be in the caller's project, even if a bypassing
+        // writer created a cross-project relation.
+        let sql = "SELECT `in`.short AS `from`, out.short AS `to`, kind \
+                   FROM task_link \
+                   WHERE (`in` = type::record('task', $key) \
+                       OR out = type::record('task', $key)) \
+                     AND `in`.project = $project AND out.project = $project \
+                   ORDER BY kind ASC, `from` ASC, `to` ASC";
+        let vars = json!({ "project": project, "key": key });
+        let links = select_client(db, sql, vars)
+            .await?
+            .into_iter()
+            .map(from_row)
+            .collect::<Result<Vec<Link>, TaskError>>()?;
+        Ok(TaskView {
+            task: project_task(task_map(task)?, fields),
+            links,
+        })
+    }
+
+    async fn load_list(
+        &self,
+        db: &Surreal<Any>,
+        project: &str,
+        query: &ListQuery,
+    ) -> Result<Vec<Task>, Refusal> {
+        let mut clauses = vec!["project = $project"];
+        let mut vars = Map::new();
+        vars.insert("project".into(), json!(project));
+        if let Some(status) = query.status {
+            clauses.push("status = $status");
+            vars.insert("status".into(), json!(status.as_str()));
+        }
+        if let Some(kind) = query.kind {
+            clauses.push("kind = $kind");
+            vars.insert("kind".into(), json!(kind.as_str()));
+        }
+        if let Some(priority) = query.priority {
+            clauses.push("priority = $priority");
+            vars.insert("priority".into(), json!(priority.as_str()));
+        }
+        if let Some(label) = &query.label {
+            clauses.push("labels CONTAINS $label");
+            vars.insert("label".into(), json!(label));
+        }
+        if let Some(assignee) = &query.assignee {
+            clauses.push("assignee = $assignee");
+            vars.insert("assignee".into(), json!(assignee));
+        }
+        if let Some(updated_since) = query.updated_since {
+            clauses.push("updated > $updated_since");
+            vars.insert("updated_since".into(), json!(updated_since));
+        }
+        // Only fixed fragments are formatted; every caller value is bound.
+        let sql = format!(
+            "SELECT * FROM task WHERE {} ORDER BY updated DESC, short ASC",
+            clauses.join(" AND ")
+        );
+        select_client(db, &sql, Value::Object(vars))
+            .await?
+            .into_iter()
+            .map(|row| task_from_row(row).map_err(Refusal::from))
+            .collect()
+    }
+
+    async fn set_fields(
+        &self,
+        project: &str,
+        actor: &str,
+        id: &str,
+        request: &SetRequest,
+    ) -> Result<Task, Refusal> {
+        self.write(|db| async move {
+            let now = now_ms();
+            let (assignments, vars, fields) = patch_assignment(&request.patch);
+            let tx = db.begin().await?;
+            let written = async {
+                let (task, key) = update_versioned(
+                    &tx,
+                    project,
+                    id,
+                    request.version,
+                    &assignments,
+                    Value::Object(vars),
+                    now,
+                )
+                .await?;
+                append_event(
+                    &tx,
+                    &key,
+                    now,
+                    actor,
+                    EventKind::Set,
+                    "",
+                    Some(json!({ "fields": fields })),
+                )
+                .await?;
+                Ok(task)
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
+    }
+
+    async fn move_task(
+        &self,
+        project: &str,
+        actor: &str,
+        id: &str,
+        request: &MoveRequest,
+    ) -> Result<Task, Refusal> {
+        self.write(|db| async move {
+            let now = now_ms();
+            let tx = db.begin().await?;
+            let written = async {
+                let sql = "SELECT *, record::id(id) AS `key` FROM task \
+                       WHERE project = $project AND short = $short LIMIT 1";
+                let row =
+                    select_tx(&tx, sql, json!({ "project": project, "short": id }))
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| hidden(id))?;
+                let current = task_from_row(row.clone())?;
+                if current.version != request.version {
+                    return Err(TaskError::Conflict {
+                        current: current.version,
+                    }
+                    .into());
+                }
+                let stage = match request.stage {
+                    Some(_stage) => ", stage = $stage".to_string(),
+                    None => ", stage = NONE".into(),
+                };
+                let assignments = format!("status = $status{stage}");
+                let vars = json!({
+                    "project": project,
+                    "short": id,
+                    "version": request.version,
+                    "status": request.status.as_str(),
+                    "stage": request.stage.map(|stage| stage.as_str()),
+                    "at": now,
+                });
+                let (task, key) = update_versioned(
+                    &tx,
+                    project,
+                    id,
+                    request.version,
+                    &assignments,
+                    vars,
+                    now,
+                )
+                .await?;
+                append_event(
+                    &tx,
+                    &key,
+                    now,
+                    actor,
+                    EventKind::Transition,
+                    "",
+                    Some(json!({
+                        "from": position(current.status, current.stage),
+                        "to": position(request.status, request.stage),
+                    })),
+                )
+                .await?;
+                Ok(task)
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
+    }
+
+    async fn add_comment(
+        &self,
+        project: &str,
+        actor: &str,
+        id: &str,
+        request: &CommentRequest,
+    ) -> Result<TaskEvent, Refusal> {
+        self.write(|db| async move {
+            let now = now_ms();
+            let tx = db.begin().await?;
+            let written = async {
+                let sql = "UPDATE task SET updated = $at \
+                       WHERE project = $project AND short = $short \
+                       RETURN *, record::id(id) AS `key`";
+                let row = select_tx(
+                    &tx,
+                    sql,
+                    json!({ "project": project, "short": id, "at": now }),
+                )
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| hidden(id))?;
+                let key = text(&row, "key")?;
+                let event_id = append_event(
+                    &tx,
+                    &key,
+                    now,
+                    actor,
+                    request.kind,
+                    &request.body,
+                    None,
+                )
+                .await?;
+                Ok(TaskEvent {
+                    id: event_id,
+                    task: id.into(),
+                    at: now,
+                    actor: actor.into(),
+                    kind: request.kind,
+                    body: request.body.clone(),
+                    data: Value::Null,
+                })
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
+    }
+
+    async fn load_events(
+        &self,
+        db: &Surreal<Any>,
+        project: &str,
+        id: &str,
+    ) -> Result<Vec<TaskEvent>, Refusal> {
+        let sql = "SELECT record::id(id) AS `key` FROM task \
+                   WHERE project = $project AND short = $short LIMIT 1";
+        let key =
+            select_client(db, sql, json!({ "project": project, "short": id }))
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| hidden(id))?;
+        let key = text(&key, "key")?;
+        let sql = "SELECT record::id(id) AS `key`, task.short AS task, at, actor, \
+                   kind, body, data FROM task_event \
+                   WHERE task = type::record('task', $key) \
+                   ORDER BY at ASC, id ASC";
+        select_client(db, sql, json!({ "key": key }))
+            .await?
+            .into_iter()
+            .map(|row| task_event_from_row(row).map_err(Refusal::from))
+            .collect()
+    }
+
+    async fn change_link(
+        &self,
+        project: &str,
+        actor: &str,
+        id: &str,
+        request: &LinkRequest,
+    ) -> Result<Task, Refusal> {
+        self.write(|db| async move {
+            let now = now_ms();
+            let tx = db.begin().await?;
+            let written = async {
+            let sql = "SELECT short, version, record::id(id) AS `key` FROM task \
+                       WHERE project = $project AND short IN $shorts";
+            let rows = select_tx(
+                &tx,
+                sql,
+                json!({ "project": project, "shorts": [id, &request.to] }),
+            )
+            .await?;
+            let source = rows
+                .iter()
+                .find(|row| row.get("short").and_then(Value::as_str) == Some(id))
+                .ok_or_else(|| hidden(id))?;
+            let target = rows
+                .iter()
+                .find(|row| {
+                    row.get("short").and_then(Value::as_str) == Some(&request.to)
+                })
+                .ok_or_else(|| hidden(&request.to))?;
+            let current = source
+                .get("version")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| unreadable("no task version"))?;
+            if current != request.version {
+                return Err(TaskError::Conflict { current }.into());
+            }
+            let source_key = text(source, "key")?;
+            let target_key = text(target, "key")?;
+            let relation_vars = json!({
+                "source": source_key,
+                "target": target_key,
+                "kind": request.kind.as_str(),
+            });
+            if request.remove {
+                run(
+                    &tx,
+                    "DELETE task_link WHERE `in` = type::record('task', $source) \
+                     AND out = type::record('task', $target) AND kind = $kind",
+                    relation_vars,
+                )
+                .await?;
+            } else {
+                let sql = "SELECT VALUE id FROM task_link \
+                           WHERE `in` = type::record('task', $source) \
+                             AND out = type::record('task', $target) \
+                             AND kind = $kind LIMIT 1";
+                if !select_tx(&tx, sql, relation_vars.clone()).await?.is_empty() {
+                    return Err(TaskError::Invalid(
+                        "the link already exists".into(),
+                    )
+                    .into());
+                }
+                run(
+                    &tx,
+                    "LET $from = type::record('task', $source); \
+                     LET $to = type::record('task', $target); \
+                     RELATE $from->task_link->$to SET kind = $kind",
+                    relation_vars,
+                )
+                .await
+                .map_err(|error| {
+                    if is_duplicate_link(&error) {
+                        WriteError::Refused(TaskError::Invalid(
+                            "the link already exists".into(),
+                        ))
+                    } else {
+                        WriteError::Store(error)
+                    }
+                })?;
+            }
+            let (task, key) = update_versioned(
+                &tx,
+                project,
+                id,
+                request.version,
+                "",
+                Value::Object(Map::new()),
+                now,
+            )
+            .await?;
+            append_event(
+                &tx,
+                &key,
+                now,
+                actor,
+                EventKind::Set,
+                "",
+                Some(json!({
+                    "link": request.kind.as_str(),
+                    "to": request.to,
+                    "removed": request.remove,
+                })),
+            )
+            .await?;
+                Ok(task)
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
+    }
+}
+
+impl TaskRepo for SurrealTasks {
+    fn create<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        new: NewTask,
+    ) -> BoxFuture<'a, Result<Task, TaskError>> {
+        Box::pin(async move {
+            check_new_task(actor, &new)?;
+            let mut taken = None;
+            for _ in 0..ID_TRIES {
+                match self.insert(project, actor, &new).await {
+                    Ok(task) => return Ok(task),
+                    Err(error) if is_taken(&error) => taken = Some(error),
+                    Err(error) => return Err(self.refused(error).await),
+                }
+            }
+            Err(self.refused(taken.expect("a taken id")).await)
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        project: &'a str,
+        id: &'a str,
+        fields: Option<&'a [String]>,
+    ) -> BoxFuture<'a, Result<TaskView, TaskError>> {
+        Box::pin(async move {
+            check_task_id(id)?;
+            if let Some(fields) = fields {
+                check_fields(fields)?;
+            }
+            let db = self.db().await?;
+            match self.load(&db, project, id, fields).await {
+                Ok(view) => Ok(view),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        project: &'a str,
+        query: ListQuery,
+    ) -> BoxFuture<'a, Result<Vec<Task>, TaskError>> {
+        Box::pin(async move {
+            check_list(&query)?;
+            let db = self.db().await?;
+            match self.load_list(&db, project, &query).await {
+                Ok(tasks) => Ok(tasks),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn update_fields<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        request: SetRequest,
+    ) -> BoxFuture<'a, Result<Task, TaskError>> {
+        Box::pin(async move {
+            check_task_id(id)?;
+            check_set(actor, &request)?;
+            match self.set_fields(project, actor, id, &request).await {
+                Ok(task) => Ok(task),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn transition<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        request: MoveRequest,
+    ) -> BoxFuture<'a, Result<Task, TaskError>> {
+        Box::pin(async move {
+            check_task_id(id)?;
+            check_move(actor, &request)?;
+            match self.move_task(project, actor, id, &request).await {
+                Ok(task) => Ok(task),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn comment<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        request: CommentRequest,
+    ) -> BoxFuture<'a, Result<TaskEvent, TaskError>> {
+        Box::pin(async move {
+            check_task_id(id)?;
+            check_comment(actor, &request)?;
+            match self.add_comment(project, actor, id, &request).await {
+                Ok(event) => Ok(event),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn events<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<TaskEvent>, TaskError>> {
+        Box::pin(async move {
+            check_task_id(id)?;
+            check_name(actor, "the caller")?;
+            let db = self.db().await?;
+            match self.load_events(&db, project, id).await {
+                Ok(events) => Ok(events),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn link<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        request: LinkRequest,
+    ) -> BoxFuture<'a, Result<Task, TaskError>> {
+        Box::pin(async move {
+            check_task_id(id)?;
+            check_link_request(id, &request)?;
+            check_name(actor, "the caller")?;
+            match self.change_link(project, actor, id, &request).await {
+                Ok(task) => Ok(task),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+}
+
+/// Fixed SQL fragments and bound values for every field present in a patch.
+fn patch_assignment(
+    patch: &TaskPatch,
+) -> (String, Map<String, Value>, Vec<String>) {
+    let mut assignments = Vec::new();
+    let mut vars = Map::new();
+    let mut fields = Vec::new();
+    let mut add = |name: &str, value: Value| {
+        assignments.push(format!("{name} = ${name}"));
+        vars.insert(name.into(), value);
+        fields.push(name.into());
+    };
+    if let Some(title) = &patch.title {
+        add("title", json!(title));
+    }
+    if let Some(kind) = patch.kind {
+        add("kind", json!(kind.as_str()));
+    }
+    if let Some(priority) = patch.priority {
+        add("priority", json!(priority.as_str()));
+    }
+    if let Some(risk) = patch.risk {
+        add("risk", json!(risk.as_str()));
+    }
+    if let Some(labels) = &patch.labels {
+        add("labels", json!(labels));
+    }
+    if let Some(assignee) = &patch.assignee {
+        add("assignee", json!(assignee));
+    }
+    if let Some(parent) = &patch.parent {
+        add("parent", json!(parent));
+    }
+    if let Some(source) = &patch.source {
+        add("source", json!(source));
+    }
+    if let Some(scope) = &patch.scope {
+        add("scope", json!(scope));
+    }
+    if let Some(goal) = &patch.goal {
+        add("goal", json!(goal));
+    }
+    if let Some(plan) = &patch.plan {
+        add("plan", json!(plan));
+    }
+    if let Some(acceptance) = &patch.acceptance {
+        add("acceptance", json!(acceptance));
+    }
+    if let Some(review) = &patch.review {
+        add("review", json!(review));
+    }
+    if let Some(summary) = &patch.summary {
+        add("summary", json!(summary));
+    }
+    (assignments.join(", "), vars, fields)
+}
+
+/// The atomic version check and update shared by set, transition, and link.
+async fn update_versioned(
+    tx: &Transaction<Any>,
+    project: &str,
+    id: &str,
+    version: u64,
+    assignments: &str,
+    vars: Value,
+    at: i64,
+) -> Result<(Task, String), Refusal> {
+    let mut vars = vars
+        .as_object()
+        .cloned()
+        .ok_or_else(|| unreadable("update variables are not an object"))?;
+    vars.insert("project".into(), json!(project));
+    vars.insert("short".into(), json!(id));
+    vars.insert("version".into(), json!(version));
+    vars.insert("at".into(), json!(at));
+    let mutation = if assignments.is_empty() {
+        "version = version + 1, updated = $at".to_string()
+    } else {
+        format!("{assignments}, version = version + 1, updated = $at")
+    };
+    let sql = format!(
+        "UPDATE task SET {mutation} WHERE project = $project AND short = $short \
+         AND version = $version RETURN *, record::id(id) AS `key`"
+    );
+    let row = select_tx(tx, &sql, Value::Object(vars))
+        .await?
+        .into_iter()
+        .next();
+    let Some(row) = row else {
+        let current = current_version(tx, project, id).await?;
+        return Err(match current {
+            Some(current) => TaskError::Conflict { current }.into(),
+            None => hidden(id).into(),
+        });
+    };
+    written_task(row)
+}
+
+async fn current_version(
+    tx: &Transaction<Any>,
+    project: &str,
+    id: &str,
+) -> Result<Option<u64>, Refusal> {
+    let sql = "SELECT version FROM task WHERE project = $project AND short = $short LIMIT 1";
+    Ok(
+        select_tx(tx, sql, json!({ "project": project, "short": id }))
+            .await?
+            .first()
+            .and_then(|row| row.get("version"))
+            .and_then(Value::as_u64),
+    )
+}
+
+fn written_task(row: Value) -> Result<(Task, String), Refusal> {
+    let key = text(&row, "key")?;
+    Ok((task_from_row(row)?, key))
+}
+
+/// Append one history entry and return its record key, for `TaskEvent::id`.
+async fn append_event(
+    tx: &Transaction<Any>,
+    task_key: &str,
+    at: i64,
+    actor: &str,
+    kind: EventKind,
+    body: &str,
+    data: Option<Value>,
+) -> Result<String, Refusal> {
+    let mut vars = json!({
+        "task": task_key,
+        "at": at,
+        "actor": actor,
+        "kind": kind.as_str(),
+        "body": body,
+    });
+    let sql = format!(
+        "CREATE task_event SET task = type::record('task', $task), at = $at, \
+         actor = $actor, kind = $kind, body = $body{} \
+         RETURN record::id(id) AS `key`",
+        data.as_ref().map_or_default(|_| ", data = $data")
+    );
+    if let Some(data) = data {
+        vars["data"] = data;
+    }
+    let row = select_tx(tx, &sql, vars)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            TaskError::Store("the store created no task event".into())
+        })?;
+    Ok(text(&row, "key")?)
+}
+
+fn task_event_from_row(mut row: Value) -> Result<TaskEvent, TaskError> {
+    let object = row
+        .as_object_mut()
+        .ok_or_else(|| unreadable("not an object"))?;
+    let key = object
+        .remove("key")
+        .ok_or_else(|| unreadable("no task event id"))?;
+    object.insert("id".into(), key);
+    serde_json::from_value(row).map_err(unreadable)
+}
+
+/// Whether a concurrent insert won the relation's unique index.
+fn is_duplicate_link(error: &surrealdb::Error) -> bool {
+    let text = error.to_string();
+    text.contains("Database index `task_link_by_in_out_kind`")
+        && text.contains("already contains")
+}
+
+/// The `CREATE` of a task. Optional strings are set only when present, so an
+/// absent value stays `NONE` instead of becoming `NULL`.
+fn task_statement(new: &NewTask) -> String {
+    format!(
+        "CREATE task SET short = $short, project = $project, title = $title, \
+         kind = $kind, status = 'draft', priority = $priority, risk = $risk, \
+         labels = $labels{}{}, scope = $scope, goal = $goal, plan = $plan, \
+         acceptance = $acceptance, review = $review, summary = $summary, \
+         created = $at, updated = $at, version = 1",
+        set("parent", new.parent.as_deref()),
+        set("source", new.source.as_deref()),
+    )
+}
+
+/// `, name = $name` when the value is set; nothing otherwise.
+fn set(name: &str, value: Option<&str>) -> String {
+    value.map_or_default(|_| format!(", {name} = ${name}"))
+}
+
+/// A stored row as an API task: the record key is internal, and `short` is
+/// the public `id`.
+fn task_from_row(mut row: Value) -> Result<Task, TaskError> {
+    let object = row
+        .as_object_mut()
+        .ok_or_else(|| unreadable("not an object"))?;
+    object.remove("key");
+    object.remove("id");
+    let short = object
+        .remove("short")
+        .ok_or_else(|| unreadable("no short task id"))?;
+    object.insert("id".into(), short);
+    serde_json::from_value(row).map_err(unreadable)
+}
+
+fn from_row<T: DeserializeOwned>(row: Value) -> Result<T, TaskError> {
+    serde_json::from_value(row).map_err(unreadable)
+}
+
+fn text(row: &Value, field: &str) -> Result<String, TaskError> {
+    row.get(field)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| unreadable(format!("no string `{field}`")))
+}
+
+fn unreadable(error: impl std::fmt::Display) -> TaskError {
+    TaskError::Store(format!("an unreadable row came from the store: {error}"))
+}
+
+/// Whether the store refused the project-scoped unique index. Other index
+/// failures are real store errors, not reasons to draw another id.
+fn is_taken(refusal: &Refusal) -> bool {
+    let WriteError::Store(error) = refusal else {
+        return false;
+    };
+    let text = error.to_string();
+    text.contains("Database index `task_by_project_short`")
+        && text.contains("already contains")
+}
+
+/// Run a statement whose rows nobody reads; a failed statement is an error.
+async fn run(
+    tx: &Transaction<Any>,
+    sql: &str,
+    vars: Value,
+) -> Result<(), surrealdb::Error> {
+    tx.query(sql).bind(vars).await?.check()?;
+    Ok(())
+}
+
+/// Run one statement in a transaction and return its rows.
+async fn select_tx(
+    tx: &Transaction<Any>,
+    sql: &str,
+    vars: Value,
+) -> Result<Vec<Value>, surrealdb::Error> {
+    let mut response = tx.query(sql).bind(vars).await?.check()?;
+    response.take(0)
+}
+
+/// Run one statement on the client and return its rows.
+async fn select_client(
+    db: &Surreal<Any>,
+    sql: &str,
+    vars: Value,
+) -> Result<Vec<Value>, surrealdb::Error> {
+    let mut response = db.query(sql).bind(vars).await?.check()?;
+    response.take(0)
+}
+
+/// Commit when every statement succeeded; otherwise roll back and return
+/// the refusal.
+async fn finish<T>(
+    tx: Transaction<Any>,
+    written: Result<T, Refusal>,
+) -> Result<T, Refusal> {
+    match written {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(refusal) => {
+            let _ = tx.cancel().await;
+            Err(refusal)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+    use specdev_api::task::{
+        CommentRequest, EventKind, Kind, LinkKind, LinkRequest, ListQuery,
+        MAX_COMMENT, MAX_TEXT, MAX_TITLE, MoveRequest, NewTask, Priority, Risk,
+        SetRequest, Stage, Status, TaskPatch, valid_task_id,
+    };
+    use surrealdb::Surreal;
+
+    use super::*;
+    use crate::testkit::scenario;
+
+    /// A task repository on a fresh SurrealDB in memory with the real
+    /// schema. The client comes back for assertions and test-only writes.
+    async fn tasks() -> (SurrealTasks, Surreal<Any>) {
+        let db = crate::testkit::memory_db(crate::testkit::TASK_SCHEMA).await;
+        (SurrealTasks::on(db.clone()), db)
+    }
+
+    /// Task ids handed out in a fixed order, so a test can force a collision.
+    #[derive(Default)]
+    struct Scripted(Mutex<VecDeque<String>>);
+
+    impl Ids for Scripted {
+        fn next(&self, _kind: char) -> String {
+            self.0.lock().unwrap().pop_front().expect("a scripted id")
+        }
+    }
+
+    fn scripted(tasks: SurrealTasks, ids: &[&str]) -> SurrealTasks {
+        tasks.with_ids(Box::new(Scripted(Mutex::new(
+            ids.iter().map(|id| format!("t{id}")).collect(),
+        ))))
+    }
+
+    /// Rows of one statement, run straight on the test database.
+    async fn rows(db: &Surreal<Any>, sql: &str) -> Vec<Value> {
+        let mut response = db.query(sql).await.unwrap().check().unwrap();
+        response.take(0).unwrap()
+    }
+
+    /// How many records `table` holds.
+    async fn count(db: &Surreal<Any>, table: &str) -> u64 {
+        rows(db, &format!("SELECT count() FROM {table} GROUP ALL"))
+            .await
+            .first()
+            .and_then(|row| row.get("count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+
+    fn empty_query() -> ListQuery {
+        ListQuery {
+            status: None,
+            kind: None,
+            priority: None,
+            label: None,
+            assignee: None,
+            updated_since: None,
+        }
+    }
+
+    #[test]
+    fn twenty_concurrent_comments_on_one_task_all_commit_their_events() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Concurrent"))
+                .await
+                .unwrap();
+            let repo = Arc::new(repo);
+            let mut writes = Vec::new();
+            for number in 0..20 {
+                let repo = repo.clone();
+                let task = created.id.clone();
+                writes.push(tokio::spawn(async move {
+                    repo.comment(
+                        "project",
+                        "worker-1",
+                        &task,
+                        CommentRequest {
+                            kind: EventKind::Comment,
+                            body: format!("comment {number}"),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }));
+            }
+            let mut comments = Vec::new();
+            for write in writes {
+                comments.push(write.await.unwrap());
+            }
+            assert_eq!(comments.len(), 20);
+            let unique: std::collections::HashSet<_> =
+                comments.iter().map(|event| event.id.as_str()).collect();
+            assert_eq!(unique.len(), 20);
+
+            let events = repo.events("project", "orch", &created.id).await.unwrap();
+            assert_eq!(events.len(), 21, "the creation event and twenty comments");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == EventKind::Comment)
+                    .count(),
+                20
+            );
+            assert_eq!(count(&db, "task_event").await, 21);
+        });
+    }
+
+    fn new(title: &str) -> NewTask {
+        NewTask {
+            title: title.into(),
+            kind: Kind::Feature,
+            priority: Priority::P2,
+            risk: Risk::Safe,
+            labels: Vec::new(),
+            parent: None,
+            source: None,
+            scope: Vec::new(),
+            goal: String::new(),
+            plan: String::new(),
+            acceptance: String::new(),
+        }
+    }
+
+    fn empty_patch() -> TaskPatch {
+        TaskPatch {
+            title: None,
+            kind: None,
+            priority: None,
+            risk: None,
+            labels: None,
+            assignee: None,
+            parent: None,
+            source: None,
+            scope: None,
+            goal: None,
+            plan: None,
+            acceptance: None,
+            review: None,
+            summary: None,
+        }
+    }
+
+    fn set_request(version: u64, patch: TaskPatch) -> SetRequest {
+        SetRequest { version, patch }
+    }
+
+    fn move_to(version: u64, status: Status, stage: Option<Stage>) -> MoveRequest {
+        MoveRequest {
+            version,
+            status,
+            stage,
+        }
+    }
+
+    fn ids(tasks: &[Task]) -> Vec<&str> {
+        tasks.iter().map(|task| task.id.as_str()).collect()
+    }
+
+    #[test]
+    fn create_then_get_returns_the_task_and_its_created_event() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created = repo
+                .create(
+                    "project",
+                    "worker-1",
+                    NewTask {
+                        title: "Store tasks".into(),
+                        kind: Kind::Feature,
+                        priority: Priority::P1,
+                        risk: Risk::NeedsApproval,
+                        labels: vec!["api".into(), "task-store".into()],
+                        parent: Some("a234".into()),
+                        source: Some("specs/tracks/task-store.md".into()),
+                        scope: vec!["crates/server".into()],
+                        goal: "One repository.".into(),
+                        plan: "Copy the mailbox patterns.".into(),
+                        acceptance: "The scenarios pass.".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(valid_task_id(&created.id), "{}", created.id);
+            assert_eq!(created.project, "project");
+            assert_eq!(created.status, Status::Draft);
+            assert_eq!(created.version, 1);
+            assert_eq!(created.created, created.updated);
+            assert!(created.review.is_empty());
+            assert!(created.summary.is_empty());
+
+            let view = repo.get("project", &created.id, None).await.unwrap();
+            assert_eq!(
+                view.task,
+                serde_json::to_value(&created)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            );
+            assert!(view.links.is_empty());
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT task.short AS short, at, actor, kind, body \
+                     FROM task_event",
+                )
+                .await,
+                [json!({
+                    "short": created.id,
+                    "at": created.created,
+                    "actor": "worker-1",
+                    "kind": "created",
+                    "body": ""
+                })]
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT short, version FROM task WHERE project = 'project'",
+                )
+                .await,
+                [json!({"short": created.id, "version": 1})]
+            );
+        });
+    }
+
+    #[test]
+    fn list_orders_by_update_and_applies_every_filter() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let mut bug = new("Bug");
+            bug.kind = Kind::Bug;
+            bug.priority = Priority::P0;
+            bug.labels = vec!["api".into()];
+            let bug = repo.create("project", "orch", bug).await.unwrap();
+            let mut feature = new("Feature");
+            feature.priority = Priority::P3;
+            feature.labels = vec!["cli".into()];
+            let feature = repo.create("project", "orch", feature).await.unwrap();
+
+            // Creation always makes a draft and has no assignee; move one
+            // record directly so those filters have two values to distinguish.
+            db.query(
+                "UPDATE task SET status = 'ready', assignee = 'worker-1' \
+                 WHERE short = $short",
+            )
+            .bind(json!({ "short": bug.id }))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+            db.query("UPDATE task SET assignee = 'worker-2' WHERE short = $short")
+                .bind(json!({ "short": feature.id }))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let ready = Task {
+                status: Status::Ready,
+                assignee: Some("worker-1".into()),
+                ..bug.clone()
+            };
+
+            assert_eq!(
+                ids(&repo.list("project", empty_query()).await.unwrap()),
+                [feature.id.as_str(), bug.id.as_str()]
+            );
+            for (query, expected) in [
+                (
+                    ListQuery {
+                        status: Some(Status::Ready),
+                        ..empty_query()
+                    },
+                    bug.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        status: Some(Status::Draft),
+                        ..empty_query()
+                    },
+                    feature.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        kind: Some(Kind::Bug),
+                        ..empty_query()
+                    },
+                    bug.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        kind: Some(Kind::Feature),
+                        ..empty_query()
+                    },
+                    feature.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        priority: Some(Priority::P0),
+                        ..empty_query()
+                    },
+                    bug.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        priority: Some(Priority::P3),
+                        ..empty_query()
+                    },
+                    feature.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        label: Some("api".into()),
+                        ..empty_query()
+                    },
+                    bug.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        label: Some("cli".into()),
+                        ..empty_query()
+                    },
+                    feature.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        assignee: Some("worker-1".into()),
+                        ..empty_query()
+                    },
+                    bug.id.as_str(),
+                ),
+                (
+                    ListQuery {
+                        assignee: Some("worker-2".into()),
+                        ..empty_query()
+                    },
+                    feature.id.as_str(),
+                ),
+            ] {
+                assert_eq!(
+                    ids(&repo.list("project", query).await.unwrap()),
+                    [expected],
+                    "filter did not select {expected}"
+                );
+            }
+            assert_eq!(
+                repo.list(
+                    "project",
+                    ListQuery {
+                        status: Some(Status::Ready),
+                        kind: Some(Kind::Bug),
+                        priority: Some(Priority::P0),
+                        label: Some("api".into()),
+                        assignee: Some("worker-1".into()),
+                        ..empty_query()
+                    },
+                )
+                .await
+                .unwrap(),
+                [ready]
+            );
+            assert!(
+                repo.list(
+                    "project",
+                    ListQuery {
+                        label: Some("missing".into()),
+                        ..empty_query()
+                    }
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn updated_since_is_strictly_newer() {
+        scenario(async {
+            let (repo, _) = tasks().await;
+            let first = repo.create("project", "orch", new("First")).await.unwrap();
+            let second =
+                repo.create("project", "orch", new("Second")).await.unwrap();
+            assert!(second.updated > first.updated);
+            assert_eq!(
+                ids(&repo
+                    .list(
+                        "project",
+                        ListQuery {
+                            updated_since: Some(first.updated),
+                            ..empty_query()
+                        },
+                    )
+                    .await
+                    .unwrap()),
+                [second.id.as_str()]
+            );
+            assert!(
+                repo.list(
+                    "project",
+                    ListQuery {
+                        updated_since: Some(second.updated),
+                        ..empty_query()
+                    },
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn get_can_project_api_fields() {
+        scenario(async {
+            let (repo, _) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Projected"))
+                .await
+                .unwrap();
+            let fields =
+                vec!["id".to_string(), "title".to_string(), "labels".to_string()];
+            let view = repo
+                .get("project", &created.id, Some(&fields))
+                .await
+                .unwrap();
+            assert_eq!(
+                view.task,
+                json!({"id": created.id, "title": "Projected", "labels": []})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            );
+            assert!(view.links.is_empty());
+            assert!(matches!(
+                repo.get("project", &created.id, Some(&["short".into()]))
+                    .await,
+                Err(TaskError::Invalid(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn unknown_ids_and_other_projects_are_not_found() {
+        scenario(async {
+            let (repo, _) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Private"))
+                .await
+                .unwrap();
+            for id in ["zzzz", "bad"] {
+                assert!(matches!(
+                    repo.get("project", id, None).await,
+                    Err(TaskError::NotFound(_))
+                ));
+            }
+            assert!(matches!(
+                repo.get("other", &created.id, None).await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert!(repo.list("other", empty_query()).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn invalid_input_is_refused_before_anything_is_written() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            for invalid in [
+                NewTask {
+                    title: String::new(),
+                    ..new("")
+                },
+                NewTask {
+                    title: "é".repeat(MAX_TITLE + 1),
+                    ..new("Too long")
+                },
+                NewTask {
+                    goal: "é".repeat(MAX_TEXT + 1),
+                    ..new("Long goal")
+                },
+                NewTask {
+                    labels: vec!["Bad Label".into()],
+                    ..new("Bad label")
+                },
+                NewTask {
+                    parent: Some("a238".into()),
+                    ..new("Bad parent")
+                },
+            ] {
+                assert!(matches!(
+                    repo.create("project", "orch", invalid).await,
+                    Err(TaskError::Invalid(_))
+                ));
+            }
+            assert!(matches!(
+                repo.create("project", "Bad Actor", new("Bad actor")).await,
+                Err(TaskError::Invalid(_))
+            ));
+            assert!(matches!(
+                repo.list(
+                    "project",
+                    ListQuery {
+                        label: Some("Bad Label".into()),
+                        ..empty_query()
+                    },
+                )
+                .await,
+                Err(TaskError::Invalid(_))
+            ));
+            assert_eq!(
+                (count(&db, "task").await, count(&db, "task_event").await),
+                (0, 0)
+            );
+        });
+    }
+
+    #[test]
+    fn a_taken_project_id_is_retried_without_partial_history() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let repo = scripted(repo, &["a234", "a234", "b234"]);
+            let first = repo.create("project", "orch", new("First")).await.unwrap();
+            let second =
+                repo.create("project", "orch", new("Second")).await.unwrap();
+            assert_eq!((first.id.as_str(), second.id.as_str()), ("a234", "b234"));
+            assert_eq!(
+                (count(&db, "task").await, count(&db, "task_event").await),
+                (2, 2)
+            );
+
+            // The unique index is project-scoped: another project may use
+            // the same short id, under a different internal record key.
+            let other = scripted(SurrealTasks::on(db.clone()), &["a234"]);
+            let same_short =
+                other.create("other", "orch", new("Other")).await.unwrap();
+            assert_eq!(same_short.id, "a234");
+            assert_eq!(
+                ids(&repo.list("other", empty_query()).await.unwrap()),
+                ["a234"]
+            );
+            assert_eq!(count(&db, "task").await, 3);
+        });
+    }
+
+    #[test]
+    fn get_returns_directed_links_inside_the_project() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let from = repo.create("project", "orch", new("From")).await.unwrap();
+            let to = repo.create("project", "orch", new("To")).await.unwrap();
+            let keys = rows(
+                &db,
+                "SELECT short, record::id(id) AS key FROM task ORDER BY short ASC",
+            )
+            .await;
+            db.query(
+                "LET $from = type::record('task', $from_key); \
+                 LET $to = type::record('task', $to_key); \
+                 RELATE $from->task_link->$to SET kind = $kind",
+            )
+            .bind(json!({
+                "from_key": keys.iter().find(|row| row["short"] == from.id).unwrap()["key"],
+                "to_key": keys.iter().find(|row| row["short"] == to.id).unwrap()["key"],
+                "kind": "relates"
+            }))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+            let view = repo.get("project", &from.id, None).await.unwrap();
+            assert_eq!(
+                view.links,
+                [Link {
+                    from: from.id,
+                    to: to.id.clone(),
+                    kind: LinkKind::Relates,
+                }]
+            );
+            assert_eq!(
+                repo.get("project", &to.id, None).await.unwrap().links,
+                view.links
+            );
+        });
+    }
+
+    #[test]
+    fn set_bumps_version_records_fields_and_rejects_a_stale_version() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created =
+                repo.create("project", "orch", new("Before")).await.unwrap();
+            let patch = TaskPatch {
+                title: Some("After".into()),
+                labels: Some(vec!["api".into()]),
+                assignee: Some("worker-1".into()),
+                goal: Some("Ship it.".into()),
+                ..empty_patch()
+            };
+            let updated = repo
+                .update_fields(
+                    "project",
+                    "worker-1",
+                    &created.id,
+                    set_request(created.version, patch.clone()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(updated.version, 2);
+            assert!(updated.updated > created.updated);
+            assert_eq!(updated.title, "After");
+            assert_eq!(updated.labels, ["api"]);
+            assert_eq!(updated.assignee.as_deref(), Some("worker-1"));
+            assert_eq!(updated.goal, "Ship it.");
+            assert_eq!(updated.status, created.status);
+
+            let events = repo.events("project", "orch", &created.id).await.unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].kind, EventKind::Set);
+            assert_eq!(events[1].actor, "worker-1");
+            assert_eq!(
+                events[1].data,
+                json!({"fields": ["title", "labels", "assignee", "goal"]})
+            );
+            assert!(matches!(
+                repo.update_fields(
+                    "project",
+                    "orch",
+                    &created.id,
+                    set_request(created.version, patch),
+                )
+                .await,
+                Err(TaskError::Conflict { current: 2 })
+            ));
+            assert!(matches!(
+                repo.update_fields(
+                    "project",
+                    "orch",
+                    &created.id,
+                    set_request(updated.version, empty_patch()),
+                )
+                .await,
+                Err(TaskError::Invalid(_))
+            ));
+            for patch in [
+                TaskPatch {
+                    title: Some(String::new()),
+                    ..empty_patch()
+                },
+                TaskPatch {
+                    title: Some("x".repeat(MAX_TITLE + 1)),
+                    ..empty_patch()
+                },
+                TaskPatch {
+                    labels: Some(vec!["Bad Label".into()]),
+                    ..empty_patch()
+                },
+                TaskPatch {
+                    assignee: Some("Worker".into()),
+                    ..empty_patch()
+                },
+                TaskPatch {
+                    parent: Some("a238".into()),
+                    ..empty_patch()
+                },
+                TaskPatch {
+                    review: Some("x".repeat(MAX_TEXT + 1)),
+                    ..empty_patch()
+                },
+            ] {
+                assert!(matches!(
+                    repo.update_fields(
+                        "project",
+                        "orch",
+                        &created.id,
+                        set_request(updated.version, patch),
+                    )
+                    .await,
+                    Err(TaskError::Invalid(_))
+                ));
+            }
+            assert_eq!(count(&db, "task_event").await, 2);
+            assert_eq!(
+                repo.get("project", &created.id, None).await.unwrap().task["version"],
+                2
+            );
+        });
+    }
+
+    #[test]
+    fn transition_records_positions_and_only_allows_a_stage_in_progress() {
+        scenario(async {
+            let (repo, _) = tasks().await;
+            let created =
+                repo.create("project", "orch", new("Move")).await.unwrap();
+            assert!(matches!(
+                repo.transition(
+                    "project",
+                    "orch",
+                    &created.id,
+                    move_to(1, Status::Ready, Some(Stage::Implement)),
+                )
+                .await,
+                Err(TaskError::Invalid(_))
+            ));
+            let ready = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &created.id,
+                    move_to(1, Status::Ready, None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (ready.status, ready.stage, ready.version),
+                (Status::Ready, None, 2)
+            );
+            let active = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &created.id,
+                    move_to(2, Status::InProgress, Some(Stage::Implement)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(active.stage, Some(Stage::Implement));
+            assert_eq!(active.version, 3);
+            let done = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &created.id,
+                    move_to(3, Status::Done, None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (done.status, done.stage, done.version),
+                (Status::Done, None, 4)
+            );
+            let events = repo.events("project", "orch", &created.id).await.unwrap();
+            assert_eq!(
+                events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+                [
+                    EventKind::Created,
+                    EventKind::Transition,
+                    EventKind::Transition,
+                    EventKind::Transition
+                ]
+            );
+            assert_eq!(events[1].data, json!({"from": "draft", "to": "ready"}));
+            assert_eq!(
+                events[2].data,
+                json!({"from": "ready", "to": "in-progress/implement"})
+            );
+            assert_eq!(
+                events[3].data,
+                json!({"from": "in-progress/implement", "to": "done"})
+            );
+        });
+    }
+
+    #[test]
+    fn comments_advance_updated_not_version_and_events_are_oldest_first() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Discuss"))
+                .await
+                .unwrap();
+            let report = repo
+                .comment(
+                    "project",
+                    "worker-1",
+                    &created.id,
+                    CommentRequest {
+                        kind: EventKind::Report,
+                        body: "prête".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(report.task, created.id);
+            assert_eq!(report.kind, EventKind::Report);
+            assert_eq!(report.body, "prête");
+            assert!(!report.id.is_empty());
+            assert!(report.at > created.updated);
+            let after =
+                repo.list("project", empty_query()).await.unwrap().remove(0);
+            assert_eq!(after.version, created.version);
+            assert_eq!(after.updated, report.at);
+            assert_eq!(
+                ids(&repo
+                    .list(
+                        "project",
+                        ListQuery {
+                            updated_since: Some(created.updated),
+                            ..empty_query()
+                        },
+                    )
+                    .await
+                    .unwrap()),
+                [created.id.as_str()]
+            );
+
+            let remark = repo
+                .comment(
+                    "project",
+                    "orch",
+                    &created.id,
+                    CommentRequest {
+                        kind: EventKind::Remark,
+                        body: "noted".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            let events = repo.events("project", "orch", &created.id).await.unwrap();
+            assert_eq!(
+                events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+                [EventKind::Created, EventKind::Report, EventKind::Remark]
+            );
+            assert_eq!(events[1], report);
+            assert_eq!(events[2], remark);
+            for request in [
+                CommentRequest {
+                    kind: EventKind::Created,
+                    body: "x".into(),
+                },
+                CommentRequest {
+                    kind: EventKind::Comment,
+                    body: String::new(),
+                },
+                CommentRequest {
+                    kind: EventKind::Comment,
+                    body: "é".repeat(MAX_COMMENT + 1),
+                },
+            ] {
+                assert!(matches!(
+                    repo.comment("project", "orch", &created.id, request).await,
+                    Err(TaskError::Invalid(_))
+                ));
+            }
+            assert!(matches!(
+                repo.events("other", "orch", &created.id).await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert_eq!(count(&db, "task_event").await, 3);
+        });
+    }
+
+    #[test]
+    fn links_are_versioned_visible_and_removable_with_clean_refusals() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let from = repo.create("project", "orch", new("From")).await.unwrap();
+            let to = repo.create("project", "orch", new("To")).await.unwrap();
+            let foreign =
+                repo.create("other", "orch", new("Foreign")).await.unwrap();
+            let request = LinkRequest {
+                version: from.version,
+                to: to.id.clone(),
+                kind: LinkKind::Relates,
+                remove: false,
+            };
+            let linked = repo
+                .link("project", "orch", &from.id, request)
+                .await
+                .unwrap();
+            assert_eq!(linked.version, 2);
+            assert_eq!(
+                repo.get("project", &from.id, None).await.unwrap().links,
+                [Link {
+                    from: from.id.clone(),
+                    to: to.id.clone(),
+                    kind: LinkKind::Relates,
+                }]
+            );
+            assert!(matches!(
+                repo.link(
+                    "project",
+                    "orch",
+                    &from.id,
+                    LinkRequest {
+                        version: linked.version,
+                        to: to.id.clone(),
+                        kind: LinkKind::Relates,
+                        remove: false,
+                    },
+                )
+                .await,
+                Err(TaskError::Invalid(_))
+            ));
+            assert!(matches!(
+                repo.link(
+                    "project",
+                    "orch",
+                    &from.id,
+                    LinkRequest {
+                        version: from.version,
+                        to: to.id.clone(),
+                        kind: LinkKind::Relates,
+                        remove: false,
+                    },
+                )
+                .await,
+                Err(TaskError::Conflict { current: 2 })
+            ));
+            for invalid in [
+                LinkRequest {
+                    version: linked.version,
+                    to: from.id.clone(),
+                    kind: LinkKind::Blocks,
+                    remove: false,
+                },
+                LinkRequest {
+                    version: linked.version,
+                    to: "zzzz".into(),
+                    kind: LinkKind::Blocks,
+                    remove: false,
+                },
+            ] {
+                let error = repo
+                    .link("project", "orch", &from.id, invalid)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    TaskError::Invalid(_) | TaskError::NotFound(_)
+                ));
+            }
+            assert!(matches!(
+                repo.link(
+                    "project",
+                    "orch",
+                    &from.id,
+                    LinkRequest {
+                        version: linked.version,
+                        to: foreign.id.clone(),
+                        kind: LinkKind::Blocks,
+                        remove: false,
+                    },
+                )
+                .await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert!(matches!(
+                repo.link(
+                    "other",
+                    "orch",
+                    &from.id,
+                    LinkRequest {
+                        version: linked.version,
+                        to: to.id.clone(),
+                        kind: LinkKind::Blocks,
+                        remove: false,
+                    },
+                )
+                .await,
+                Err(TaskError::NotFound(_))
+            ));
+
+            let unlinked = repo
+                .link(
+                    "project",
+                    "orch",
+                    &from.id,
+                    LinkRequest {
+                        version: linked.version,
+                        to: to.id.clone(),
+                        kind: LinkKind::Relates,
+                        remove: true,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(unlinked.version, 3);
+            assert!(
+                repo.get("project", &from.id, None)
+                    .await
+                    .unwrap()
+                    .links
+                    .is_empty()
+            );
+            let events = repo.events("project", "orch", &from.id).await.unwrap();
+            assert_eq!(events.len(), 3);
+            assert_eq!(
+                events[1].data,
+                json!({"link": "relates", "to": to.id, "removed": false})
+            );
+            assert_eq!(
+                events[2].data,
+                json!({"link": "relates", "to": to.id, "removed": true})
+            );
+            assert_eq!(count(&db, "task_link").await, 0);
+        });
+    }
+
+    #[test]
+    fn writes_and_events_in_another_project_are_not_found() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let task = repo
+                .create("project", "orch", new("Private"))
+                .await
+                .unwrap();
+            let target =
+                repo.create("project", "orch", new("Target")).await.unwrap();
+            assert!(matches!(
+                repo.update_fields(
+                    "other",
+                    "orch",
+                    &task.id,
+                    set_request(
+                        task.version,
+                        TaskPatch {
+                            title: Some("Stolen".into()),
+                            ..empty_patch()
+                        },
+                    ),
+                )
+                .await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert!(matches!(
+                repo.transition(
+                    "other",
+                    "orch",
+                    &task.id,
+                    move_to(task.version, Status::Done, None),
+                )
+                .await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert!(matches!(
+                repo.comment(
+                    "other",
+                    "orch",
+                    &task.id,
+                    CommentRequest {
+                        kind: EventKind::Comment,
+                        body: "private".into(),
+                    },
+                )
+                .await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert!(matches!(
+                repo.events("other", "orch", &task.id).await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert!(matches!(
+                repo.link(
+                    "other",
+                    "orch",
+                    &task.id,
+                    LinkRequest {
+                        version: task.version,
+                        to: target.id,
+                        kind: LinkKind::Relates,
+                        remove: false,
+                    },
+                )
+                .await,
+                Err(TaskError::NotFound(_))
+            ));
+            let stored = repo.list("project", empty_query()).await.unwrap();
+            assert_eq!(stored.len(), 2);
+            assert!(stored.iter().all(|stored| stored.version == 1));
+            assert_eq!(count(&db, "task_event").await, 2);
+        });
+    }
+
+    #[test]
+    fn patch_statements_use_fixed_fragments_and_bound_values() {
+        let patch = TaskPatch {
+            title: Some("private title".into()),
+            labels: Some(vec!["api".into()]),
+            assignee: Some("worker-1".into()),
+            ..empty_patch()
+        };
+        let (sql, vars, fields) = patch_assignment(&patch);
+        assert_eq!(
+            sql,
+            "title = $title, labels = $labels, assignee = $assignee"
+        );
+        assert_eq!(fields, ["title", "labels", "assignee"]);
+        assert_eq!(vars["title"], "private title");
+        assert!(!sql.contains("private title"));
+    }
+
+    #[test]
+    fn statements_set_optionals_only_when_given() {
+        let mut task = new("Task");
+        assert!(!task_statement(&task).contains("parent ="));
+        assert!(!task_statement(&task).contains("source ="));
+        task.parent = Some("a234".into());
+        task.source = Some("spec".into());
+        let sql = task_statement(&task);
+        for name in ["parent", "source"] {
+            assert!(sql.contains(&format!(", {name} = ${name}")), "{sql}");
+        }
+        assert_eq!(set("source", None), "");
+        assert_eq!(set("source", Some("spec")), ", source = $source");
+    }
+
+    #[test]
+    fn only_the_task_short_id_index_counts_as_a_collision() {
+        let taken = WriteError::Store(surrealdb::Error::validation(
+            "Database index `task_by_project_short` already contains a conflicting value in another record".into(),
+            None,
+        ));
+        assert!(is_taken(&taken));
+        for other in [
+            WriteError::Store(surrealdb::Error::validation(
+                "Database index `task_by_project_updated` already contains a conflicting value".into(),
+                None,
+            )),
+            WriteError::Store(surrealdb::Error::validation(
+                "Database record `task:one` already exists".into(),
+                None,
+            )),
+            WriteError::Refused(TaskError::Unconfigured),
+        ] {
+            assert!(!is_taken(&other));
+        }
+    }
+}

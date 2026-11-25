@@ -150,10 +150,13 @@ impl Client {
         })?;
         let body = body.unwrap_or_default();
         let session = specdev_api::calllog::session(&self.root);
+        // The call's request id: the server's events join the CLI call.
+        let request = crate::calllog::request_id();
         let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: {root}\r\n{}: {session}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: {root}\r\n{}: {session}\r\n{}: {request}\r\n",
             specdev_api::ROOT_HEADER,
             specdev_api::calllog::SESSION_HEADER,
+            specdev_api::calllog::REQUEST_HEADER,
         );
         if method == "POST" {
             request.push_str("Content-Type: application/json\r\n");

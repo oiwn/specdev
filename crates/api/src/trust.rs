@@ -114,14 +114,21 @@ pub fn resolve(
     if !root.join(".git").exists() {
         return Err(IdentityError::NotGit(root.display().to_string()));
     }
-    Ok(Project {
-        id: project_id(root),
-        name: root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        root: root.clone(),
-    })
+    Ok(Project::at(root))
+}
+
+impl Project {
+    /// The project of a root path: its id and name.
+    pub fn at(root: &Path) -> Self {
+        Self {
+            id: project_id(root),
+            name: root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            root: root.to_path_buf(),
+        }
+    }
 }
 
 /// FNV-1a 64 of the root path: stable across builds and Rust versions,
@@ -166,6 +173,21 @@ mod tests {
         let sub = resolve(Some(&at(&f, "/crates/server")), &trusted).unwrap();
         assert_eq!(sub, exact);
         assert_eq!(exact.id.len(), 16);
+    }
+
+    #[test]
+    fn a_root_has_its_id_and_name_without_being_trusted() {
+        let f = fixture();
+        let project = Project::at(&f.root);
+        assert_eq!(project.name, "specdev");
+        assert!(project.id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(
+            project.id,
+            resolve(Some(&at(&f, "")), std::slice::from_ref(&f.root))
+                .unwrap()
+                .id
+        );
+        assert_eq!(Project::at(Path::new("/")).name, "");
     }
 
     #[test]

@@ -76,9 +76,25 @@ Need a running `specdev-server` (the service commands are always built; `--no-de
 
 The body comes from `--body` or from stdin (a heredoc or a pipe; trailing whitespace is dropped); a terminal refuses to wait for one. Kinds: `prompt` (default for `send`), `report` (default for `reply`), `question`, `answer`, `note`. A body is at most 2,000 characters; a longer one is refused with a hint to put the long text in a file and send the path. Output is one line per item and one line on success; `--format json|toon` prints the server's records with each message's local time as `time`. When an orchestrator hands you a message id, read it with `msg show`, then answer with `msg reply`.
 
+## Issues (tasks in the store)
+
+`specdev issue` works on tasks kept in the task store, beside the Markdown tasks of `specdev task`. Ids are 4 characters (`k7f3`). The caller is `--as <NAME>`, else `SPECDEV_AGENT`, else `operator`. Needs the running server, a trusted project, and the store with its schema.
+
+- `specdev issue new "<TITLE>" --kind <bug|feature|chore|research|maintenance> [--priority p0..p3] [--risk safe|needs-approval|destructive] [--label L]... [--scope PATH]... [--parent ID] [--source S] [--goal T] [--plan T] [--acceptance T]` — prints `<ID> created: <title>`; the task starts as `draft`, version 1.
+- `specdev issue list [--status S] [--kind K] [--priority P] [--label L] [--assignee A]` — one line per task, newest change first.
+- `specdev issue show <ID> [--field NAME]...` — header, metadata (version included), text fields, links; `--field` prints only those values.
+- `specdev issue brief <ID> [--last N]` — what a worker needs: header, goal, plan, acceptance, scope, links, the last N comments. Read this first when handed a task id.
+- `specdev issue set <ID> --version <N> [field flags]` — changes only the fields given (`--label`/`--scope` replace the list); also `--assignee`, `--review`, `--summary`.
+- `specdev issue move <ID> <STATUS>[/<STAGE>] --version <N>` — any status; a stage only with `in-progress`.
+- `specdev issue comment <ID> [--kind comment|report|review|remark|approval] [--body T]` — appends to the timeline (stdin when no `--body`, at most 4,000 characters); no version needed.
+- `specdev issue link <ID> <blocks|relates|duplicates> <OTHER> --version <N> [--remove]`.
+- `specdev issue log <ID>` — the timeline, one line per event.
+
+`set`, `move` and `link` refuse a stale version with `<ID>: stale version 3, current is 5; re-read with issue show`: read the task again, then retry with the current version; never guess it. Text values may start with `-`.
+
 ## Call log
 
-Every `specdev` call and every `specdev-server` request is appended as one JSON line to `~/.specdev/logs/calls-YYYY-MM.jsonl`: full arguments including prose, the `decide` request, exit code or HTTP status, error or refusal text, duration, and session. The operator uses it to study how agents use specdev. It never changes a command's output or exit code. Off with `SPECDEV_CALL_LOG=0` or `[log] calls = false`; that is the user's decision, not yours.
+Every `specdev` call, `specdev-server` request and mail write is appended as one event envelope to `~/.specdev/logs/calls-YYYY-MM.jsonl`: kind, actor, session, project, request id, outcome, duration, a one-line summary, and per-kind `data` (arguments, exit code or HTTP status). Message bodies and `decide` input are logged as their length; other prose arguments in full. The server copies the events into its `event` table; `specdev events reindex` rebuilds it. The operator uses it to study how agents use specdev. It never changes a command's output or exit code. Off with `SPECDEV_CALL_LOG=0` or `[log] calls = false`; that is the user's decision, not yours.
 
 ## Environment
 

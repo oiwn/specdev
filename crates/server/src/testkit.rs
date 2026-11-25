@@ -11,6 +11,14 @@ use surrealdb::engine::any::{Any, connect};
 pub(crate) const MAIL_SCHEMA: &str =
     include_str!("../../../database/schema/mail.surql");
 
+/// The task schema, exactly as `surrealkit sync` applies it.
+pub(crate) const TASK_SCHEMA: &str =
+    include_str!("../../../database/schema/task.surql");
+
+/// The event schema, exactly as `surrealkit sync` applies it.
+pub(crate) const EVENT_SCHEMA: &str =
+    include_str!("../../../database/schema/event.surql");
+
 /// A fresh SurrealDB in memory, with `schema` applied.
 pub(crate) async fn memory_db(schema: &str) -> Surreal<Any> {
     let db = connect("mem://").await.unwrap();

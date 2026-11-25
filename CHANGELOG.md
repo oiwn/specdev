@@ -15,6 +15,9 @@ task. This coexists with any conventional release notes already here.
 
 - server connects to SurrealDB Cloud (v4, wss); specdev service health reports server and store; service cargo feature removed
 - agent mailbox: specdev msg send/reply/show/thread/inbox --wait/close over threads in SurrealDB; schema in database/schema/mail.surql; tests on in-memory SurrealDB (dev-only)
+- skills teach the mailbox: crew reads msg show and reports with msg reply; orchestrator dispatches graded packages as messages and waits on msg inbox --wait; AGENTS.md block tells workers not to load the specdev skill
+- telemetry: one event envelope for CLI calls, server requests and mail writes in the call log (bodies as lengths); the server copies events into the schemaless event table; specdev events reindex; audit table dropped
+- tasks in the store: task.surql (task, task_event, task_link), TaskRepo with versioned writes and task.* telemetry, /v1/tasks routes, specdev issue new/show/list/set/move/comment/link/log/brief; live scenario passed on the cloud
 - Track `task-store`
 
 ## 2026-11-24 — release bugs

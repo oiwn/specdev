@@ -6,36 +6,29 @@ Tasks move from Markdown files into SurrealDB, so state changes never rewrite a 
 
 ## State
 
-- **Connection works** (unit 1, 2026-11-25). The server connects to the operator's SurrealDB Cloud instance (v4.0.0) over `wss`, lazily on first use, and retries after an error (`crates/server/src/database.rs`). `GET /v1/health` and `specdev service health` report the server and the store in one call; live: `store: connected (SurrealDB 4.0.0, ~95 ms)`.
-- **Settings:** `SURREALDB_*` come from `.env` in the server's working directory or `~/.specdev/.env`.
-- **The CLI's `service` feature is gone;** service commands are always built.
-- **Cost of `surrealdb` 4.0.1** (remote client only): the server's release binary went 4.14 → 7.31 MB, and a clean build 20 → 43 s. Justified in `specs/overview.md` (Dependencies).
-- **TLS:** `ureq` now runs rustls without its own crypto provider, so AWS-LC (from `surrealdb`) is the only one in the server. `decide` over TLS was verified live afterwards.
-- **Mailbox works** (unit 2, 2026-11-25).
-  - `database/schema/mail.surql` (thread, message, cursor, audit) is applied to the cloud with `surrealkit sync`, which now reports it in sync.
-  - The `MailRepo` (`crates/server/src/mail.rs`, `mail/surreal.rs`) is the only place that builds mail SurrealQL. Each write and its audit row run in one SDK transaction, and ids are validated before any query.
-  - Routes are under `/v1/mail/`, and the caller's name comes in the `specdev-agent` header. New error codes: `forbidden` (403), `store_unconfigured` (503), `store` (502).
-  - The CLI is `specdev msg send | reply | show | thread | inbox [--wait] | close`.
-  - Live trial: orch sent `mcjhf7` to the tester, the tester replied, `inbox --wait` returned after 30 s, the cursor cleared the inbox, and a non-participant got "not found".
-- **Tests run on `mem://`** with the real schema (`crates/server/src/testkit.rs`): 558 pass across the workspace, 37 of them new.
-- **Costs of testing on `mem://`:**
-  - a cold `cargo test --workspace --no-run` takes 249 s, about 3 minutes of it the engine (4 s warm);
-  - the release server is 7.76 MB, and its tree has no `kv-mem`;
-  - but after a test build, `target/debug/specdev-server` contains the engine (290 MB), because Cargo merges dev features inside a test build.
-- **`database/setup.surql`, `database/rollouts/` and `database/snapshots/`** appeared from SurrealKit; whether to commit them is the operator's call.
+The basis is in place (units 1–4, 2026-11-25; details in `CHANGELOG.md` and git):
+- **Store:** the server connects to SurrealDB Cloud (v4.0.0) over `wss` (`crates/server/src/database.rs`), with `SURREALDB_*` from `.env` or `~/.specdev/.env`; `specdev service health` reports the server and the store. The release server binary is 7.76 MB. `ureq` uses rustls without its own provider, so AWS-LC is the only one.
+- **Schema** in `database/schema/` (`mail.surql`, `event.surql`, plus SurrealKit's `setup.surql`), applied with `surrealkit sync` and in sync in the cloud. The old `audit` table is dropped.
+- **Mailbox:** `specdev msg send | reply | show | thread | inbox [--wait] | close` over threads; `MailRepo` is the only mail SurrealQL. It's out of the workflow for now (see "Review after the basis").
+- **Telemetry:** one event envelope (`crates/api/src/event.rs`) for CLI calls, server requests and mail writes, in `~/.specdev/logs/calls-YYYY-MM.jsonl`; message bodies are logged as lengths. The server copies events into the schemaless `event` table every 2 s; `specdev events reindex` rebuilds it (live: 58 events loaded, 1,998 old lines skipped, in 13 s).
+- **Tests** run on `mem://` with the real schema (dev-only `kv-mem`): 604 pass. A cold test build takes about 4 minutes, and after one, `target/debug/specdev-server` contains the engine (290 MB).
+- **Skills:** crew and orchestrator use the mailbox and graded packages, and the `AGENTS.md` block from `specdev init` tells workers not to load the specdev skill. Projects initialized earlier keep the old block, since `init` never rewrites it. The installed skills update after `cargo install --path .` and `specdev skill update`.
+- **Tasks in the store** (units 5–7, 2026-11-25): `database/schema/task.surql` (`task`, `task_event`, `task_link`), `TaskRepo` in `crates/server/src/task.rs`, `/v1/tasks/…` routes, and `specdev issue new | show | list | set | move | comment | link | log | brief`, with versioned writes and `task.*` telemetry. Live on the cloud: a full scenario passed, `issue list` takes 0.3–0.4 s. The TUI lists them under `issues` from a snapshot in `~/.specdev/cache/<project>.json`, refreshed every 10 s; `issues (stale)` when the server or the store is down.
+- **Store writes are serialized and retried** (R1): a semaphore in `Database` lets one write transaction run at a time, and retryable errors (transaction conflict, "Transaction not found", the cloud's `isolate_memory` overload) are retried up to 5 times with backoff. 12 parallel writes: 1 of 12 succeeded before, 12 of 12 after.
+- **Open nits:** `valid_request_id` accepts characters outside base32, so test fixtures use ids like `rm4k7f3a2q9`; `REINDEX`/`Reindex` are duplicated in server and CLI; `specdev-api` needs a version bump (`ServerCall` was removed, task types added); reindex makes about one round trip per line (13 s for 58 events). TUI: issue rows use a synthetic `issue:<id>` path and an extra `IssuesStale` group for the header; refresh runs on the UI thread with a 2 s timeout. `issue move` prints only the new position (the route returns the task, not `from`). The live-trial tasks `czax` and `hmsz` are still in the store.
 - **Markdown tasks** (`specdev task …`) keep working unchanged until the cut-over unit.
 
 ## Decisions
 
 - **For the operator first.** Hardcoded layout and enums, one operator, no general-purpose configuration. Generalize later from use.
-- **Git keeps specs, tracks and workflows.** Only tasks, their timelines, messages, agents and the audit log go to the store.
+- **Git keeps specs, tracks and workflows.** Only tasks, their timelines, messages, agents and a copy of the telemetry go to the store.
 - **specdev-server owns the store.** It holds the connection and credentials; the CLI and TUI reach the store only through the server's socket API. Store commands need a running server, as `stats` does.
 - **A repository with a closed set of operations.** All store access goes through one `TaskRepo` trait. Nothing else builds SurrealQL, and there are no free-form queries. The operations:
   - tasks: create, get (whole task or chosen fields), list (filter by status, kind, priority, label, assignee), update fields, transition, link and unlink;
   - timeline: append event, list events;
   - agents: register, list;
   - mailbox: send, inbox, ack;
-  - audit: list (read-only).
+  - telemetry: stats and reindex (read-only on the app's data).
 - **Remote only, no embedded engine** (operator 2026-11-25): embedded engines add too many dependencies and too much build time. The client is `surrealdb` 4.x over `protocol-ws` (`wss://`) to the operator's SurrealDB Cloud instance (v4). Tests run on a full SurrealDB in memory (operator 2026-11-25): `surrealdb` with `kv-mem` sits in the server's `[dev-dependencies]` only, so test builds get the engine and release builds don't. Each test connects to `mem://`, applies the real `database/schema/*.surql`, and runs scenarios through the real repository. No hand-written in-memory fakes. A cloud test still runs only when `SURREALDB_HOST` is set.
 - **The server is an integral part of specdev** (operator 2026-11-25): no `store` feature in the server, and the CLI's `service` cargo feature goes away (service commands always built).
 - **Schema as `.surql` files in `database/schema/` at the repo root,** SurrealKit's default layout (`SURREALDB_FOLDER` defaults to `./database`). Applied with the installed SurrealKit CLI (`surrealkit sync`, 1.0.0-rc.1); the server never runs schema changes.
@@ -46,13 +39,7 @@ Tasks move from Markdown files into SurrealDB, so state changes never rewrite a 
     - **M:** two or three modules, or one new concept (a new table, a new route family);
     - **L:** a new external system, a new layer, or more than three modules. **L is never dispatched; it's split first.**
   - **Calibrated from the record.** Each package report ends with its actual turns, the worker's context % at the end, and minutes. At checkpoints the orchestrator compares them with the grade and adjusts the criteria under Learned. Later this can feed the "task size estimate" decide application in `specs/ideas.md`.
-  - Example for unit 2:
-    - schema plus `surrealkit sync` (S);
-    - the repository plus `mem://` tests (M);
-    - API types plus routes and rights (M);
-    - the CLI (S);
-    - docs (S). Once the mailbox and tasks are in the store, this becomes the orchestrator's normal tool: a package is a sub-task with its own thread, so dispatching, waiting and reading reports stay cheap (see "Orchestrator dispatch" under Later).
-- **Code is written by the opencode workers;** the orchestrator plans, prompts, reviews and runs the full checks. A worker reports in `target/reports/<unit>-<agent>.md` (gitignored), at most 6 bullets, because tracks are edited only by the orchestrator.
+- **Code is written by the opencode workers;** the orchestrator plans, prompts, reviews, runs the full checks, and finishes small leftovers itself. Tracks are edited only by the orchestrator.
 - **Optimistic locking.** Every task carries a `version`. Each write names the version it read, and a stale write is refused with the current version.
 - **Separate commands while the store is built:** `specdev issue …`, so `specdev task …` on Markdown keeps working. The cut-over unit decides whether `issue` replaces `task`.
 - **Agent identity is a name, not a record** (operator 2026-11-25). Workers are fluid: no fixed slots and no `.ws.ron` roster; the orchestrator decides how many workers run and in which roles. A name (`[a-z0-9-]{1,32}`, such as `orch`, `coder`, `coder-2`) comes from `--as` or `SPECDEV_AGENT`; `orch` is the orchestrator. This is coordination, not security: one operator, trusted agents.
@@ -76,73 +63,63 @@ Tasks move from Markdown files into SurrealDB, so state changes never rewrite a 
   - `version`.
 - **Text fields:** `goal`, `plan` (Markdown checklist), `acceptance` (Markdown checklist), `review`, `summary`. No frontmatter and no log inside the text.
 - **Links (graph edges):** `blocks`, `relates`, `duplicates`.
-- **Timeline (`event` records)**, which replaces `## Log` and the report sections: `task`, `at`, `actor`, `kind` (created, set, transition, comment, report, review, approval, remark), `body`, `data`.
+- **Timeline (`task_event` records; `event` is telemetry)**, which replaces `## Log` and the report sections: `task`, `at`, `actor`, `kind` (created, set, transition, comment, report, review, approval, remark), `body`, `data`.
+- **Storage** (2026-11-25): `database/schema/task.surql` with `task` (SCHEMAFULL, unique `project` + `short`), `task_event`, and `task_link` (`TYPE RELATION IN task OUT task`, `kind`). Ids are 4-character base32 from `RandomIds`. `move` goes to any status (no pipeline rules yet) and records a `transition` event. `set`, `move` and `link` name the version they read; a stale one gets `conflict` (409) with the current version. `comment` only appends.
 
 ### Mailbox
 
-Threads are the mailboxes (operator 2026-11-25): an agent lists its threads and reads a thread to see what's going on. The orchestrator passes a message id in its herdr prompt; the worker reads that message and its thread, then replies.
+Threads are the mailboxes (operator 2026-11-25); tables `thread`, `message` and `cursor`, 6-character prefixed ids, pull-only delivery with `msg inbox --wait`. `orch` sees every thread; any other name sees only the threads it's in. The full layout is in `docs/server.md` (Mailbox). Since units 5–7 the mailbox carries only workers' done and stuck reports; briefs go in the prompt.
 
-- **`thread`:** `id` (short), `project`, `subject`, `task` (optional free reference: a task id or a track unit), `participants` (names), `status` (open | closed), `created_by`, `created`, `updated`.
-- **`message`:** `id` (short), `project`, `thread`, `from`, `to` (a name, or empty for all participants), `kind` (prompt | report | question | answer | note), `body` (at most 2,000 characters; longer is refused with a hint), `reply_to` (message id), `created`.
-- **`cursor`:** `reader`, `thread`, `seen_at`: read state per reader per thread, so a new instance with the same name carries on from it.
-- **Ids:** 6-character random base32 with a kind prefix (`t…`, `m…`), short enough to type in prompts. Generated in Rust from `std::hash::RandomState` plus time (no new crate), retried on collision.
-- **Rights, checked in the server:**
-  - `orch` reads and writes every thread of the project and closes threads;
-  - any other name reads only threads it participates in, and a non-participant gets "not found";
-  - sending to someone (`--to`) adds them as a participant.
-- **Delivery is pull-only.** `msg inbox --wait <secs>` is a long poll: the server re-checks every second until something new arrives or the wait ends (live queries later). Waking a worker stays a `herdr agent prompt` carrying the message id.
+### Telemetry (replaces the audit log, operator 2026-11-25)
 
-### Audit log
+The goal is statistics for finding bottlenecks. Product history (a task's timeline, cursors, versions) is app data in its own tables; telemetry is never read to decide behaviour, so it can be dropped at any time.
 
-- **One `audit` record per write,** in the same transaction as the write: `at`, `actor`, `op`, `record`, `version_before`, `version_after`, `changed` (the field names).
-- **Written by the repository, never by callers.** Read-only through `audit list` and a JSONL export for analytics, alongside `~/.specdev/logs`.
+- **One envelope for every event,** CLI and server alike:
+  - `id`: time-ordered;
+  - `at`: a datetime;
+  - `v`: the envelope's version;
+  - `source`: `cli` or `server`;
+  - `kind`: a dotted name, such as `cli.call`, `mail.post`, `mail.mark_seen`, `task.transition`, `store.error`;
+  - `actor` (an agent name or `operator`), `session`, `project` (id and name);
+  - `request`: shared by a CLI call, its server request and the store operation behind it;
+  - `outcome`: ok, refused or error, plus `error_code`;
+  - `ms`: duration;
+  - `summary`: one readable line;
+  - `data`: a JSON object shaped per kind (a Rust enum). It holds sizes, ids and counts, never bodies or secrets.
+- **JSONL files are the source.** Events append to JSONL in `~/.specdev/logs/`. The server reads new lines into a schemaless `event` table in the background, remembering an offset; `specdev events reindex` rebuilds the table from the files. Dropping the table loses nothing, and an event write never fails or blocks a real operation.
+- **The questions it should answer:** the slowest and most-failing commands; retry loops; package turnaround (prompt to report); worker idle time; message sizes; `inbox --wait` latency; how the store's speed changes over time.
+
+## Review after the basis (operator 2026-11-25)
+
+Agreed after units 2–4; to be reviewed once the basis is done (unit 4 closed, tasks in the store):
+
+- **Bare-id prompts were poor.** A prompt like "read message m7k2a1" gave a fresh worker too little. The orchestrator should hand over a full brief it writes itself: goal, files, checks, and why the work matters.
+- **The mailbox becomes redundant once tasks live in the store.** The task is the brief and its timeline carries the reports, which is a more efficient way to pass instructions around. The operator didn't like how the mailbox was used in this run.
+  - **For now:** keep the mailbox code, but stop using it in the workflow. Put the orchestrator and crew skills back to rich prompts, and decide later whether the mailbox stays (for example as crew chat) or goes.
+- **Focus next: tasks on the server.**
+  - A task stores its brief; a worker gets it with `specdev task brief <id>`, or inline in the prompt.
+  - Reports become task comments.
+- **Worker model stability.** The worker model was unstable at peak hours (overloads, interrupted turns); the operator has switched the worker model.
 
 ## Units
 
-### 3. Skills teach the mailbox
+Units 5 and 6 landed (see State and Checkpoints).
 
-Goal: once the operator has tried the mailbox, the orchestrator and crew skills use it: a prompt carries a message id, workers report with `msg reply`, and the report sections and `target/reports` go away. From the live trial: a fresh worker didn't know that "message mcjhf7" meant `specdev msg` and had to grep the repo, so every prompt names the command (`specdev msg show <mid> --as <name>`) until the crew skill teaches it.
+### 7. TUI tasks from the store
 
-Packages (dispatched 2026-11-25 through the mailbox; reports come back as `msg reply`):
-- **P1, crew skill (S), worker in the coder pane:** `skills/crew/SKILL.md`.
-  - A prompt carries a name and a message id: read it with `specdev msg show <mid> --as <name>`, and the thread with `msg thread`.
-  - Report with `msg reply <mid> --kind report`: at most 6 bullets, ending with the turns, context % and minutes spent.
-  - Drop "follow the specdev skill" and the report sections in task files.
-  - Roles are assigned per prompt, not fixed.
-- **P2, orchestrator skill (M), worker in the tester pane:** `skills/orchestrator/SKILL.md`.
-  - Dispatch is a message plus a herdr prompt naming the command and the id; reports are read with `msg inbox --wait` and `msg thread`.
-  - Units are umbrellas of graded packages (S/M/L; L is split first), each package on a fresh context, with independent packages in parallel.
-  - Rename the pane after `/new`.
-  - Drop the fixed coder/tester/researcher roster.
-- **P3, workers don't load specdev (S), worker in the coder pane after P1:** the managed `AGENTS.md` block in `src/init.rs` says the specdev skill is for the orchestrator (or a solo agent), and a worker follows its prompt and the crew skill. Update the init tests.
-
-### 4. Task layout and repository
-
-Goal: `database/schema/task.surql` and a `TaskRepo` trait with every task and timeline operation, versioned writes and audit rows, on the plumbing from unit 2. Shared types (task, enums, event) go in `specdev-api`.
-
-### 5. Server routes and `specdev issue` commands
-
-Goal: `issue new | show | list | set | move | comment | link` through the server. Output is compact by default: one line per item, one line on success. `show` takes `--field` to read only a field.
-
-### 6. TUI tasks from the store
-
-Goal: the TUI's task views read from the server. A local snapshot (`~/.specdev/cache/<project>.json`, with the versions seen) shows the last state when the server or the cloud is down; refresh asks the server only for records changed since the snapshot. Live queries for push updates come later.
-
-### 7. Audit export
-
-Goal: `specdev audit` lists and exports the audit log as JSONL for analytics.
+Goal: the TUI's task views read from the server, with a local snapshot for when the server or the cloud is down. Built: 7A (`src/issue/cache.rs`) and 7B (an `issues` group in the TUI browser); left: 7C, a check by hand with the operator. Live queries for push updates come later.
 
 ### Later (no plans yet)
 
 - Migrate the Markdown tasks and decide the cut-over (`issue` replaces `task`; `specs/tasks/` retires).
 - `issue brief` for workers and `issue digest` for the orchestrator.
 - **Orchestrator dispatch:** tools for many small packages instead of one long run per worker:
-  - split a task into sub-tasks, each with its own thread and a brief;
+  - split a task into sub-tasks, each with its brief;
   - list free workers;
-  - send one package to a worker, with a fresh context and the message id in the prompt;
-  - a single `msg inbox --wait` across all running packages.
+  - send one package to a worker, with a fresh context and a rich prompt;
+  - wait once for all running packages.
 
-  The aim: no worker idles while another carries an hour of context.
+  The aim: no worker idles while another carries an hour of context. How reports flow (mailbox or task comments) is open under "Review after the basis".
 - Agent memory (facts with kind, labels, source, superseded).
 - Areas as labels mapped to code paths.
 - An embedded on-disk store (`kv-surrealkv`), with the server applying the schema itself through the SurrealKit library.
@@ -163,10 +140,22 @@ Goal: `specdev audit` lists and exports the audit log as JSONL for analytics.
 - `surrealdb` 4 pulls AWS-LC into rustls while `ureq`'s default features pull ring; two providers make rustls panic at runtime unless one is installed explicitly. Give the HTTP client `rustls-no-provider` so one provider is left.
 - `cargo test` at the root covers only the CLI package; the server's tests need `cargo test --workspace`.
 - **Calibration, unit 2:** dispatched as one package, which by the criteria was L (a new layer, a new external system, more than three modules). It took one coder 1 h 15 min and ended with its context 46% full (455 k tokens) while the tester sat idle. That confirms the rule to split L work before dispatch.
+- **Calibration, unit 3:** two S packages, each on a fresh context and dispatched through the mailbox: P1 (crew skill) took 32 turns in 7 min (about 76 k tokens); P3 (the init block plus two doc lines) took 22 turns in 8 min (about 35%). Both grades held. opencode doesn't know GLM-5.4's context limit, so workers report a token count instead of a percentage.
+- **Parallel packages in one working tree collide on the build, not only on files.** In unit 4, P2 and P3 edited different files of the same crate (`crates/server`). Each worker's mid-edit state broke the other's compile, and one worker started a 4-minute cold build in a copy of the tree to get around it. So "independent" has to mean a different crate, or each worker needs its own git worktree. The orchestrator skill's rule ("packages that touch the same files go to one worker") should say "the same crate".
+- **Calibration, unit 4:** P1 (S) took 50 turns in 21 min; P3 (S) took 65 turns in 38 min; P2 (M) took 88 turns in 45 min. The S packages ran long because they ran in parallel in a shared tree (see the next entry).
+- **SurrealDB 4 refuses to make a table that already has rows SCHEMAFULL** without a migration clause. Tables a background writer may create before `surrealkit sync` runs (`event`, `event_offset`) are schemaless.
 - **SurrealDB's engine overflows the default 2 MiB test-thread stack** in debug builds; scenario tests run on a 32 MiB stack (`testkit.rs`).
 - **herdr drops a pane's name** on the first prompt after `/new` (every time today), so the orchestrator renames the pane after each reset.
+- **Calibration, units 5–7** (full briefs in the prompt, generic workers, parallel packages in different crates): 5A S 12 min; 5B M 30 min; 5B′ S 20 min; 5C M 40 min; 5C′ S 28 min; 6A M 30 min; 6B (live check) 5 min; 7A S 6 min; 7B S 30 min; R1 M 30 min. Workers reported 15–70 k tokens per package. Every grade held. Splitting by crate (server against CLI) gave no build collisions.
+- **The stuck path worked:** worker-1 (5C) and worker-2 (7B) each hit a file outside their scope, sent `… stuck` to `orch`, and went idle. Orch made the one-line change and resumed them in minutes. The answer goes into the prompt as well, since the mailbox write itself can fail.
+- **SurrealDB Cloud (free tier) refuses concurrent writes** on one connection: `isolate_memory` overloads, retryable transaction conflicts, and "Transaction not found" when two SDK transactions overlap. The server serializes writes and retries them.
+- **clap reads a value starting with `-` as a flag** (`--plan "- [ ] one"`): free-text options need `allow_hyphen_values`.
+- **The installed `specdev` goes stale** while a track adds commands. Workers fell back to `target/debug/specdev`; the orchestrator reinstalls (`cargo install --path .`) after the CLI changes.
 
 ## Checkpoints
 
+- 2026-11-25 — tasks in the store: task.surql (task, task_event, task_link), TaskRepo with versioned writes and task.* telemetry, /v1/tasks routes, specdev issue new/show/list/set/move/comment/link/log/brief; live scenario passed on the cloud
+- 2026-11-25 — telemetry: one event envelope for CLI calls, server requests and mail writes in the call log (bodies as lengths); the server copies events into the schemaless event table; specdev events reindex; audit table dropped
+- 2026-11-25 — skills teach the mailbox: crew reads msg show and reports with msg reply; orchestrator dispatches graded packages as messages and waits on msg inbox --wait; AGENTS.md block tells workers not to load the specdev skill
 - 2026-11-25 — agent mailbox: specdev msg send/reply/show/thread/inbox --wait/close over threads in SurrealDB; schema in database/schema/mail.surql; tests on in-memory SurrealDB (dev-only)
 - 2026-11-25 — server connects to SurrealDB Cloud (v4, wss); specdev service health reports server and store; service cargo feature removed

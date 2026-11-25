@@ -1,8 +1,11 @@
-//! The call log both binaries write: one JSON line per `specdev` invocation
-//! (`source: "cli"`) and per `specdev-server` request (`source: "server"`),
-//! in `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (UTC month). Raw data for
-//! later analysis of how agents use specdev; it keeps full arguments and
-//! request bodies, so it lives only in the user's home, mode 0600.
+//! The event log both binaries append to: one JSON line per event
+//! ([`event::Envelope`]) in `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (UTC
+//! month). Lines keep arguments and paths, so the files live only in the
+//! user's home, mode 0600.
+//!
+//! The CLI writes one `cli.call` event per invocation; the server one
+//! `server.request` event per request and one per mail operation. Before
+//! they wrote events, the CLI wrote [`CliCall`]: such lines have no `v`.
 //!
 //! On by default; `SPECDEV_CALL_LOG=0` turns it off for either binary.
 //! Callers swallow write errors: logging never changes a result.
@@ -17,6 +20,10 @@ use serde::Serialize;
 
 /// Header carrying the caller's session, so server lines join CLI lines.
 pub const SESSION_HEADER: &str = "specdev-session";
+
+/// Header carrying the caller's request id (an [`event::request_id`]), so
+/// the server's lines join the CLI call they serve.
+pub const REQUEST_HEADER: &str = "specdev-request";
 
 /// False when `SPECDEV_CALL_LOG=0`.
 pub fn enabled() -> bool {
@@ -62,7 +69,7 @@ pub fn append(record: &impl Serialize) -> io::Result<()> {
         .write_all(&line)
 }
 
-/// One `specdev` invocation.
+/// A line the CLI wrote before it wrote events: one `specdev` invocation.
 #[derive(Debug, Serialize)]
 pub struct CliCall {
     pub source: &'static str,
@@ -82,42 +89,9 @@ pub struct CliCall {
     pub kind: Option<String>,
 }
 
-/// One `specdev-server` request.
-#[derive(Debug, Serialize)]
-pub struct ServerCall {
-    pub source: &'static str,
-    pub ts_ms: u64,
-    pub ms: u64,
-    pub version: String,
-    pub session: Option<String>,
-    pub root: Option<String>,
-    pub method: String,
-    pub path: String,
-    pub status: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// `YYYY-MM` in UTC (civil-from-days, Howard Hinnant's algorithm).
+/// `YYYY-MM` in UTC: the date of the RFC 3339 datetime.
 fn month(ms: u64) -> String {
-    let days = (ms / 86_400_000) as i64 + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524
-        - day_of_era / 146_096)
-        / 365;
-    let day_of_year =
-        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}")
+    crate::event::at(ms)[..7].to_string()
 }
 
 #[cfg(test)]

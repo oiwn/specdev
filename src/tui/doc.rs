@@ -6,8 +6,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use specdev_api::task::Task as StoredTask;
+
 use crate::md::{self, DocKind, Marker};
 use crate::task::Task;
+
+use super::browser::issue_path;
 
 /// What a file is, from its location — decides the write-back path and the
 /// read-only rules.
@@ -21,6 +25,8 @@ pub enum FileKind {
     Track,
     /// `specs/tasks/done/*.md`: archived, fully read-only.
     DoneTask,
+    /// A stored task rendered from the cache, never written to disk.
+    Issue,
 }
 
 impl FileKind {
@@ -62,6 +68,7 @@ pub struct Doc {
 
 /// Where a comment may not go, with the reason shown in the notice bar.
 const READ_ONLY_FILE: &str = "archived task (done/) is read-only";
+const READ_ONLY_ISSUE: &str = "stored task is read-only";
 const READ_ONLY_FRONTMATTER: &str = "frontmatter is specdev-owned";
 const READ_ONLY_MARKER: &str = "remarks attach to content, not to markers";
 const READ_ONLY_CODE: &str = "remarks inside code blocks are ignored by scan";
@@ -74,7 +81,20 @@ impl Doc {
     }
 
     pub fn from_content(path: &Path, content: &str) -> Result<Self, String> {
-        let kind = FileKind::of(path);
+        Ok(Self::from_content_kind(path, content, FileKind::of(path)))
+    }
+
+    /// A stored task is rendered from its fields, not read from its synthetic
+    /// `issue:<id>` path, and every block is read-only.
+    pub(crate) fn from_issue(task: &StoredTask) -> Self {
+        Self::from_content_kind(
+            &issue_path(&task.id),
+            &issue_markdown(task),
+            FileKind::Issue,
+        )
+    }
+
+    fn from_content_kind(path: &Path, content: &str, kind: FileKind) -> Self {
         let outline = md::outline(content);
         let read_only_from = match kind {
             FileKind::Task => section_heading_line(&outline, "Log"),
@@ -94,13 +114,13 @@ impl Doc {
             .collect();
         let meta = fs::metadata(path).ok();
         let stamp = stamp_of(&meta);
-        Ok(Self {
+        Self {
             path: path.to_path_buf(),
             kind,
             lines: content.lines().map(str::to_string).collect(),
             blocks,
             stamp,
-        })
+        }
     }
 
     /// Content as written back: for task files, joined as-is (writes go
@@ -403,6 +423,9 @@ fn block_rules(
     kind: FileKind,
     read_only_from: Option<usize>,
 ) -> (bool, &'static str) {
+    if kind == FileKind::Issue {
+        return (false, READ_ONLY_ISSUE);
+    }
     if kind == FileKind::DoneTask {
         return (false, READ_ONLY_FILE);
     }
@@ -438,6 +461,45 @@ fn section_heading_line(outline: &md::Outline, name: &str) -> Option<usize> {
 pub fn remark_text(line: &str) -> &str {
     let line = line.trim_start();
     line.strip_prefix("^^^").unwrap_or(line).trim()
+}
+
+/// The read-only Markdown view of a stored task. Empty text fields do not
+/// invent sections; missing list/assignee metadata stays visible as `-`.
+fn issue_markdown(task: &StoredTask) -> String {
+    let labels = if task.labels.is_empty() {
+        "-".to_string()
+    } else {
+        task.labels.join(", ")
+    };
+    let assignee = task.assignee.as_deref().unwrap_or("-");
+    let status = match task.stage {
+        Some(stage) => format!("{}/{}", task.status, stage),
+        None => task.status.to_string(),
+    };
+    let mut content = format!(
+        "# {} {}\n\nkind: {} · status: {} · priority: {} · risk: {} · labels: {} · assignee: {} · version: {}\n",
+        task.id,
+        task.title,
+        task.kind,
+        status,
+        task.priority,
+        task.risk,
+        labels,
+        assignee,
+        task.version,
+    );
+    for (heading, text) in [
+        ("Goal", &task.goal),
+        ("Plan", &task.plan),
+        ("Acceptance", &task.acceptance),
+        ("Review", &task.review),
+        ("Summary", &task.summary),
+    ] {
+        if !text.trim().is_empty() {
+            content.push_str(&format!("\n## {heading}\n\n{text}\n"));
+        }
+    }
+    content
 }
 
 fn join(lines: &[String]) -> String {

@@ -1,10 +1,13 @@
 mod code;
 mod database;
 mod decide;
+mod events;
 mod http;
 mod mail;
 mod server;
 mod store;
+mod task;
+mod telemetry;
 #[cfg(test)]
 mod testkit;
 mod worker;

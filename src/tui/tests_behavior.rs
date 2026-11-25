@@ -2,14 +2,18 @@
 //! contents out. They drive the app only through `Harness`, so they survive
 //! the tui-realm refactor (task 0048) unchanged; only `Harness` is rewired.
 
+use std::cell::Cell;
 use std::fs;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use specdev_api::task::{Kind, Priority, Risk, Stage, Status, Task, TaskList};
 
 use super::app::{Model, to_event};
+use super::browser::Browser;
+use crate::issue::cache::{Cache, TaskClient};
 
 /// The notice bar's hints, one per focus: what the operator reads to know
 /// where the cursor is.
@@ -35,6 +39,31 @@ const TASK: &str = "---\nid: 0001-x\nstatus: draft\nscope: []\ncreated: 2026-11-
 
 /// An archived task.
 const ARCHIVED: &str = "---\nid: 0000-old\nstatus: done\nscope: []\ncreated: 2026-11-19\n---\n# Task: old\n\n## Log\n\n- 2026-11-19 created: old\n";
+
+/// The task-list call, in memory: issue behavior tests never open a socket.
+struct FakeClient {
+    reply: Result<TaskList, String>,
+    calls: Cell<usize>,
+}
+
+impl FakeClient {
+    fn new(reply: Result<TaskList, String>) -> Self {
+        Self {
+            reply,
+            calls: Cell::new(0),
+        }
+    }
+}
+
+impl TaskClient for FakeClient {
+    fn tasks(
+        &self,
+        _query: &specdev_api::task::ListQuery,
+    ) -> Result<TaskList, String> {
+        self.calls.set(self.calls.get() + 1);
+        self.reply.clone()
+    }
+}
 
 /// A scratch project in a temp dir: `specs/` with `tasks/` (and its `done/`
 /// archive) and `tracks/`, holding the files a test hands in.
@@ -64,6 +93,46 @@ impl Project {
     }
 }
 
+fn stored_task() -> Task {
+    Task {
+        id: "k7f3".into(),
+        project: "0123456789abcdef".into(),
+        title: "Show stored tasks".into(),
+        kind: Kind::Feature,
+        status: Status::InProgress,
+        stage: Some(Stage::Implement),
+        priority: Priority::P1,
+        risk: Risk::NeedsApproval,
+        labels: vec!["api".into(), "task-store".into()],
+        assignee: Some("worker-2".into()),
+        parent: None,
+        source: None,
+        scope: vec!["src/tui".into()],
+        goal: "List cached work.".into(),
+        plan: "Render the task fields.".into(),
+        acceptance: "The issue opens read-only.".into(),
+        review: "Pending operator review.".into(),
+        summary: "Shipped in the TUI.".into(),
+        created: 1,
+        updated: 2,
+        version: 3,
+    }
+}
+
+/// Write a snapshot through the fake client, then load it as a stale cache, as
+/// a restart of the TUI would.
+fn cached_browser(project: &Project) -> Browser {
+    let dir = project.dir.path().join("cache");
+    let api_project = crate::calllog::project(project.dir.path());
+    let mut cache = Cache::load_from(api_project.clone(), &dir);
+    cache
+        .refresh(&FakeClient::new(Ok(TaskList {
+            tasks: vec![stored_task()],
+        })))
+        .unwrap();
+    Browser::with_cache(project.dir.path(), Cache::load_from(api_project, &dir))
+}
+
 /// The only place that touches the model: starts it on a temp project, feeds
 /// it keys the way the event loop does (a frame, then the key), and reads the
 /// screen and the files back. Tests see panes, hints, notices, and file
@@ -89,6 +158,26 @@ impl Harness {
             model,
             terminal,
         }
+    }
+
+    fn start_with_browser(project: Project, browser: Browser) -> Self {
+        let model = Model::with_browser(project.dir.path(), browser)
+            .expect("a specs project");
+        let terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        Self {
+            project,
+            model,
+            terminal,
+        }
+    }
+
+    fn cached(project: Project) -> Self {
+        let browser = cached_browser(&project);
+        Self::start_with_browser(project, browser)
+    }
+
+    fn refresh_issues(&mut self, client: &impl TaskClient) -> bool {
+        self.model.refresh_issues_with(client)
     }
 
     /// The app on a project holding one file, `specs/ctx.md`.
@@ -357,6 +446,122 @@ fn files_are_grouped_and_the_done_archive_stays_folded_until_d() {
     h.ch('d');
     assert_eq!(h.pointed(), "ctx");
     assert!(!h.screen().contains("0000-old"));
+}
+
+#[test]
+fn cached_issues_sit_between_tasks_and_specs_without_changing_markdown_groups() {
+    let mut h = Harness::cached(grouped());
+    let screen = h.screen();
+    for text in [
+        "── tracks",
+        "── tasks",
+        "── issues (stale)",
+        "k7f3 Show stored tasks (in-progress/implement)",
+        "── specs",
+        "── done (1) ▸ d",
+    ] {
+        assert!(screen.contains(text), "`{text}` missing: {screen}");
+    }
+    let ordered = ["── tracks", "── tasks", "── issues (stale)", "── specs"]
+        .map(|text| screen.find(text).unwrap());
+    assert!(
+        ordered.windows(2).all(|pair| pair[0] < pair[1]),
+        "{ordered:?}"
+    );
+
+    // The Markdown jump keys and archive fold keep their old targets.
+    h.ch('t');
+    assert_eq!(h.pointed(), "0001-x (draft)");
+    h.ch(']');
+    assert_eq!(
+        h.pointed(),
+        "k7f3 Show stored tasks (in-progress/implement)"
+    );
+    h.ch(']');
+    assert_eq!(h.pointed(), "ctx");
+    h.ch('r');
+    assert_eq!(h.pointed(), "alpha");
+    h.ch('d');
+    assert!(h.screen().contains("── done (1) ▾"));
+    assert!(h.screen().contains("0000-old"));
+}
+
+#[test]
+fn a_failed_issue_refresh_keeps_the_rows_and_only_marks_the_group_stale() {
+    let mut h = Harness::cached(grouped());
+    let good = FakeClient::new(Ok(TaskList {
+        tasks: vec![stored_task()],
+    }));
+    assert!(h.refresh_issues(&good));
+    let screen = h.screen();
+    assert!(screen.contains("── issues "), "{screen}");
+    assert!(!screen.contains("issues (stale)"), "{screen}");
+
+    let down = FakeClient::new(Err("server unavailable".into()));
+    assert!(h.refresh_issues(&down));
+    assert_eq!(down.calls.get(), 1);
+    let screen = h.screen();
+    assert!(screen.contains("── issues (stale)"), "{screen}");
+    assert!(
+        screen.contains("k7f3 Show stored tasks (in-progress/implement)"),
+        "{screen}"
+    );
+    assert_eq!(h.bar(), FILES_HINT, "no error dialog or notice");
+    assert!(!h.shows_box("comment"));
+    assert!(!h.shows_box("help"));
+    assert!(!h.shows_box("quit"));
+
+    // The ordinary reload tick does not hammer a failing server.
+    assert!(!h.model.tick_with_client(&down));
+    assert_eq!(down.calls.get(), 1);
+}
+
+#[test]
+fn opening_a_cached_issue_renders_its_fields_and_refuses_remarks() {
+    let mut h = Harness::cached(grouped());
+    h.ch('t');
+    h.ch(']');
+    assert_eq!(
+        h.pointed(),
+        "k7f3 Show stored tasks (in-progress/implement)"
+    );
+    let screen = h.screen();
+    for text in [
+        "issue:k7f3",
+        "k7f3 Show stored tasks",
+        "kind: feature",
+        "status: in-progress/implement",
+        "priority: p1",
+        "risk: needs-approval",
+        "labels: api, task-store",
+        "assignee: worker-2",
+        "version: 3",
+        "Goal",
+        "List cached work.",
+        "Plan",
+        "Render the task fields.",
+        "Acceptance",
+        "The issue opens read-only.",
+        "Review",
+        "Pending operator review.",
+        "Summary",
+        "Shipped in the TUI.",
+    ] {
+        assert!(screen.contains(text), "`{text}` missing: {screen}");
+    }
+
+    h.key(KeyCode::Right);
+    h.ch('c');
+    assert!(!h.composing());
+    assert_eq!(h.bar(), bar("stored task is read-only", BLOCK_HINT));
+    h.ch('e');
+    assert!(!h.composing());
+    assert_eq!(h.bar(), bar("no ^^^ remark here to edit", BLOCK_HINT));
+    assert!(
+        !h.model.tick(),
+        "a synthetic issue key is never re-opened as a file"
+    );
+    assert_eq!(h.read("specs/ctx.md"), MIX);
 }
 
 #[test]

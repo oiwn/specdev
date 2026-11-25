@@ -6,8 +6,10 @@ mod calllog;
 mod check;
 mod config;
 mod diag;
+mod events;
 mod fmt;
 mod init;
+mod issue;
 mod list;
 mod lock;
 mod md;
@@ -127,6 +129,13 @@ enum Commands {
         #[command(subcommand)]
         command: TaskCommands,
     },
+    /// Manage tasks stored by specdev-server
+    Issue {
+        #[command(flatten)]
+        agent: issue::As,
+        #[command(subcommand)]
+        command: issue::IssueCommands,
+    },
     /// Manage tracks (continuous tasks) in specs/tracks/
     Track {
         #[command(subcommand)]
@@ -146,6 +155,11 @@ enum Commands {
         agent: msg::As,
         #[command(subcommand)]
         command: msg::MsgCommands,
+    },
+    /// Telemetry events in the task store; the JSONL logs in ~/.specdev/ are the source
+    Events {
+        #[command(subcommand)]
+        command: events::EventsCommands,
     },
     /// The herdr workspace described by .ws.ron
     #[cfg(feature = "herdr")]
@@ -317,6 +331,12 @@ fn main() {
         }
     };
     let format = cli.format;
+    // The name a `msg` or `issue` command runs as: the call log's actor.
+    let actor = match &cli.command {
+        Commands::Msg { agent, .. } => agent.name.clone(),
+        Commands::Issue { agent, .. } => agent.name.clone(),
+        _ => None,
+    };
     let result = match cli.command {
         Commands::Init { yes } => {
             output::require_text("init", format).and_then(|()| init::run(yes))
@@ -346,6 +366,9 @@ fn main() {
                 SkillCommands::Update => skill::update(),
             }),
         Commands::Task { command } => run_task(command, format),
+        Commands::Issue { agent, command } => {
+            issue::run(command, agent.name.as_deref(), format)
+        }
         Commands::Track { command } => run_track(command, format),
         Commands::Service { command } => match command {
             ServiceCommands::Start => service::start(format),
@@ -357,13 +380,18 @@ fn main() {
         Commands::Msg { agent, command } => {
             msg::run(command, agent.name.as_deref(), format)
         }
+        Commands::Events { command } => events::run(command, format),
         #[cfg(feature = "herdr")]
         Commands::Ws { command } => ws::run(command, format),
     };
-    call.finish(result.as_ref().err());
+    call.finish(actor.as_deref(), result.as_ref().err());
     if let Err(e) = result {
         if !matches!(e, Error::Unhealthy) {
-            eprintln!("error: {e}");
+            if let Some(line) = issue::conflict_line(&e) {
+                eprintln!("{line}");
+            } else {
+                eprintln!("error: {e}");
+            }
         }
         std::process::exit(1);
     }
@@ -747,6 +775,18 @@ mod tests {
             msg::MsgCommands::Close { .. }
         ));
         assert!(cli(&["msg", "inbox", "--wait", "-1"]).is_err());
+    }
+
+    #[test]
+    fn parses_events_commands() {
+        assert_eq!(
+            cli(&["events", "reindex"]).unwrap(),
+            Commands::Events {
+                command: events::EventsCommands::Reindex
+            }
+        );
+        assert!(cli(&["events"]).is_err(), "a subcommand is needed");
+        assert!(cli(&["events", "stats"]).is_err(), "only reindex exists");
     }
 
     #[test]

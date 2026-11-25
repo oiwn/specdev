@@ -60,9 +60,12 @@ const AGENTS_SECTION: &str = "\
 <!-- BEGIN specdev -->
 ## specdev
 
-This project uses **specdev** (specification-driven development). Load the
-specdev skill when starting a session, continuing from specs, or picking up a
-task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
+This project uses **specdev** (specification-driven development). The
+specdev skill is for the orchestrator or a solo agent: load it when starting a
+session, continuing from specs, or picking up a task, and always read
+`specs/overview.md` and `specs/ctx.md` before coding. A worker prompted by an
+orchestrator follows only that prompt and the `crew` skill, and
+does not load the specdev skill.
 <!-- END specdev -->
 ";
 
@@ -398,11 +401,13 @@ mod tests {
         // user content fully preserved
         assert!(agents.starts_with("# My Project"));
         assert!(agents.contains("Custom rules go here."));
-        // section appended
+        // section appended: the specdev skill is for the orchestrator or a
+        // solo agent; a worker prompted by an orchestrator stays on `crew`
         assert!(agents.contains("<!-- BEGIN specdev -->"));
         assert!(agents.contains("<!-- END specdev -->"));
-        assert!(agents.contains("Load the"));
-        assert!(agents.contains("specdev skill"));
+        assert!(agents.contains("for the orchestrator or a solo agent"));
+        assert!(agents.contains("`crew` skill"));
+        assert!(agents.contains("does not load the specdev skill"));
         // exactly one section, not duplicated
         assert_eq!(agents.matches("<!-- BEGIN specdev -->").count(), 1);
     }

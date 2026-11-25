@@ -2,16 +2,26 @@
 //! CLI only sees health. A failed connection or probe drops the client so
 //! the next request retries.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use specdev_api::v1::StoreHealth;
 use surrealdb::Surreal;
 use surrealdb::engine::any::{Any, connect};
 use surrealdb::opt::auth::{Database as DatabaseAuth, Namespace, Root};
-use tokio::sync::Mutex;
+use surrealdb::types::{NotFoundError, QueryError};
+use tokio::sync::{Mutex, Semaphore};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_ATTEMPTS: usize = 5;
+const WRITE_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+];
 
 /// Why [`Database::client`] handed out no client. The settings carry no
 /// secret, so an invalid one is named; connection errors are redacted.
@@ -21,10 +31,28 @@ pub enum ClientError {
     Message(String),
 }
 
+/// A write's connection failure, store failure, or domain refusal. Only a
+/// store failure classified as transient is retried.
+#[derive(Debug)]
+pub enum WriteError<E> {
+    Client(ClientError),
+    Store(surrealdb::Error),
+    Refused(E),
+}
+
+impl<E> From<E> for WriteError<E> {
+    fn from(error: E) -> Self {
+        Self::Refused(error)
+    }
+}
+
 #[derive(Clone)]
 pub struct Database {
     configuration: Configuration,
     client: Arc<Mutex<Option<Surreal<Any>>>>,
+    /// One permit covers a complete write, including retries and rollback.
+    /// Plain reads do not take it.
+    writes: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -61,6 +89,7 @@ impl Database {
         Self {
             configuration,
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -71,6 +100,7 @@ impl Database {
         Self {
             configuration: Configuration::Missing,
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -110,6 +140,53 @@ impl Database {
         }
     }
 
+    /// Run one whole store write at a time on the shared client. Every retry
+    /// calls `operation` again, so its transaction, timestamp, and generated
+    /// ids are all drawn afresh. Reads stay concurrent.
+    pub async fn write<T, E, F, Fut>(
+        &self,
+        mut operation: F,
+    ) -> Result<T, WriteError<E>>
+    where
+        F: FnMut(Surreal<Any>) -> Fut + Send,
+        Fut: Future<Output = Result<T, WriteError<E>>> + Send,
+        T: Send,
+        E: Send,
+    {
+        let _permit = self
+            .writes
+            .acquire()
+            .await
+            .expect("the database write gate is never closed");
+        let db = self.client().await.map_err(WriteError::Client)?;
+        let result = retry_write(&mut operation, db).await;
+        if matches!(result, Err(WriteError::Store(_))) {
+            self.disconnect().await;
+        }
+        result
+    }
+
+    /// The same gated retry loop for a repository on an already connected
+    /// test client. Production repositories share their [`Self`] instead.
+    #[cfg(test)]
+    pub(crate) async fn write_on<T, E, F, Fut>(
+        gate: &Semaphore,
+        client: &Surreal<Any>,
+        mut operation: F,
+    ) -> Result<T, WriteError<E>>
+    where
+        F: FnMut(Surreal<Any>) -> Fut + Send,
+        Fut: Future<Output = Result<T, WriteError<E>>> + Send,
+        T: Send,
+        E: Send,
+    {
+        let _permit = gate
+            .acquire()
+            .await
+            .expect("the database write gate is never closed");
+        retry_write(&mut operation, client.clone()).await
+    }
+
     /// Drop the cached client; the next operation reconnects.
     pub async fn disconnect(&self) {
         *self.client.lock().await = None;
@@ -132,6 +209,7 @@ impl Database {
             Self {
                 configuration: Configuration::Ready(settings),
                 client: Arc::new(Mutex::new(None)),
+                writes: Arc::new(Semaphore::new(1)),
             },
             namespace,
         ))
@@ -191,6 +269,107 @@ impl Database {
             }
         }
     }
+}
+
+/// Retry only transient store failures, never a domain refusal. The caller
+/// holds the write permit for this whole loop.
+async fn retry_write<T, E, C, F, Fut>(
+    operation: &mut F,
+    context: C,
+) -> Result<T, WriteError<E>>
+where
+    C: Clone + Send,
+    F: FnMut(C) -> Fut + Send,
+    Fut: Future<Output = Result<T, WriteError<E>>> + Send,
+    T: Send,
+    E: Send,
+{
+    for attempt in 1..=WRITE_ATTEMPTS {
+        match operation(context.clone()).await {
+            Ok(value) => return Ok(value),
+            Err(WriteError::Store(error)) if is_retryable(&error) => {
+                let reason = retry_reason(&error);
+                if attempt == WRITE_ATTEMPTS {
+                    tracing::warn!(
+                        attempts = attempt,
+                        kind = error.details().kind_str(),
+                        reason,
+                        "store write failed after retries"
+                    );
+                    return Err(WriteError::Store(error));
+                }
+                let backoff = WRITE_BACKOFF[attempt - 1];
+                let delay = backoff
+                    + Duration::from_millis(jitter_ms(backoff.as_millis() as u64));
+                tracing::debug!(
+                    attempt,
+                    next_attempt = attempt + 1,
+                    backoff_ms = delay.as_millis(),
+                    kind = error.details().kind_str(),
+                    reason,
+                    "retrying store write"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the retry loop returns on its last attempt")
+}
+
+/// SurrealDB 4 exposes transaction conflicts and missing transactions as
+/// structured errors. Cloud resource failures still arrive as messages, so
+/// keep a narrow message fallback for those known transient replies.
+fn is_retryable(error: &surrealdb::Error) -> bool {
+    if error.details().is_validation()
+        || error.details().is_thrown()
+        || error.to_string().to_ascii_lowercase().contains("assert")
+    {
+        return false;
+    }
+    if matches!(error.query_details(), Some(QueryError::TransactionConflict))
+        || matches!(error.not_found_details(), Some(NotFoundError::Transaction))
+    {
+        return true;
+    }
+    if error.details().is_not_found() {
+        return false;
+    }
+    retry_reason(error).is_some()
+}
+
+fn retry_reason(error: &surrealdb::Error) -> Option<&'static str> {
+    if matches!(error.query_details(), Some(QueryError::TransactionConflict)) {
+        return Some("transaction_conflict");
+    }
+    if matches!(error.not_found_details(), Some(NotFoundError::Transaction)) {
+        return Some("transaction_not_found");
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    [
+        ("isolate_memory", "isolate_memory"),
+        ("transaction not found", "transaction_not_found"),
+        ("transaction conflict", "transaction_conflict"),
+        ("can be retried", "can_be_retried"),
+        ("overloaded", "overloaded"),
+    ]
+    .into_iter()
+    .find_map(|(needle, reason)| message.contains(needle).then_some(reason))
+}
+
+/// A small deterministic-per-process mixer avoids a random dependency. The
+/// added jitter is between zero and the attempt's base backoff.
+fn jitter_ms(span: u64) -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut value = NEXT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            Some(value.wrapping_add(0x9e3779b97f4a7c15))
+        })
+        .unwrap_or(0)
+        .wrapping_add(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+    (value ^ (value >> 31)) % span.max(1)
 }
 
 impl Settings {
@@ -304,7 +483,130 @@ fn redact(message: &str, password: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    #[test]
+    fn transient_store_messages_are_retryable_but_refusals_are_not() {
+        for message in [
+            "overloaded: the executor's isolate has no memory for this reply now; retry (isolate_memory)",
+            "There was a problem with the key-value store: Transaction conflict: conflict (409). This transaction can be retried",
+            "Transaction not found",
+            "This transaction can be retried",
+            "Transaction conflict",
+            "isolate_memory",
+            "overloaded",
+        ] {
+            assert!(
+                is_retryable(&surrealdb::Error::internal(message.into())),
+                "{message}"
+            );
+        }
+        assert!(is_retryable(&surrealdb::Error::query(
+            "write conflict".into(),
+            Some(QueryError::TransactionConflict),
+        )));
+        assert!(is_retryable(&surrealdb::Error::not_found(
+            "The transaction does not exist".into(),
+            Some(NotFoundError::Transaction),
+        )));
+        for error in [
+            surrealdb::Error::validation("parse error".into(), None),
+            surrealdb::Error::validation("ASSERT expression failed".into(), None),
+            surrealdb::Error::internal("ASSERT expression failed".into()),
+            surrealdb::Error::not_found(
+                "The record does not exist".into(),
+                Some(NotFoundError::Record {
+                    id: "task:one".into(),
+                }),
+            ),
+            surrealdb::Error::already_exists(
+                "Database record `task:one` already exists".into(),
+                None,
+            ),
+        ] {
+            assert!(!is_retryable(&error), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_reruns_the_whole_closure_until_the_third_attempt() {
+        let mut attempts = 0;
+        let mut operation = |_| {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                if attempt < 3 {
+                    Err(WriteError::Store(surrealdb::Error::internal(
+                        "overloaded".into(),
+                    )))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        };
+        let result: Result<usize, WriteError<()>> =
+            retry_write(&mut operation, ()).await;
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn a_domain_version_conflict_is_not_retried() {
+        let mut attempts = 0;
+        let mut operation = |_| {
+            attempts += 1;
+            async move {
+                Err(WriteError::Refused(crate::task::TaskError::Conflict {
+                    current: 7,
+                }))
+            }
+        };
+        let result: Result<(), WriteError<crate::task::TaskError>> =
+            retry_write(&mut operation, ()).await;
+        assert!(matches!(
+            result,
+            Err(WriteError::Refused(crate::task::TaskError::Conflict {
+                current: 7
+            }))
+        ));
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn the_write_gate_keeps_one_whole_closure_active_at_a_time() {
+        let gate = Arc::new(Semaphore::new(1));
+        let client = connect("mem://").await.unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let most_active = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let gate = gate.clone();
+            let client = client.clone();
+            let active = active.clone();
+            let most_active = most_active.clone();
+            tasks.push(tokio::spawn(async move {
+                Database::write_on(&gate, &client, |_db| {
+                    let active = active.clone();
+                    let most_active = most_active.clone();
+                    async move {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        most_active.fetch_max(now, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<(), WriteError<()>>(())
+                    }
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(most_active.load(Ordering::SeqCst), 1);
+    }
 
     fn settings() -> Settings {
         Settings::from_values(
@@ -394,6 +696,7 @@ mod tests {
         let database = Database {
             configuration: Configuration::Missing,
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         };
         assert_eq!(database.health().await, StoreHealth::Unconfigured);
     }
@@ -403,6 +706,7 @@ mod tests {
         let database = Database {
             configuration: Configuration::Invalid("bad auth level".into()),
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         };
         assert_eq!(
             database.health().await,
@@ -419,6 +723,7 @@ mod tests {
         let database = Database {
             configuration: Configuration::Ready(settings),
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         };
         assert!(matches!(database.health().await, StoreHealth::Error { .. }));
         assert!(database.client.lock().await.is_none());
@@ -444,6 +749,7 @@ mod tests {
         let database = Database {
             configuration: Configuration::Ready(settings),
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         };
         let health = database.health().await;
         assert!(
@@ -470,6 +776,7 @@ mod tests {
         let database = Database {
             configuration: Configuration::Missing,
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         };
         assert_eq!(
             database.client().await.unwrap_err(),
@@ -478,6 +785,7 @@ mod tests {
         let database = Database {
             configuration: Configuration::Invalid("bad auth level".into()),
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         };
         assert_eq!(
             database.client().await.unwrap_err(),
@@ -492,6 +800,7 @@ mod tests {
         let database = Database {
             configuration: Configuration::Ready(settings),
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
         };
         assert!(matches!(
             database.client().await,

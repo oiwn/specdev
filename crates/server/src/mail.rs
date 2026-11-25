@@ -1,6 +1,7 @@
 //! The mailbox: threads of messages between agents. [`MailRepo`] is the
 //! closed set of mail operations; the routes reach the store only through
-//! it, and every write adds its `audit` rows in the same transaction.
+//! it, and each write is one transaction. What a write did goes into the
+//! telemetry events the routes write, not into the store.
 //!
 //! Rights are checked here, in the server: `orch` reads and writes every
 //! thread of the project and closes them; any other name reads and writes
@@ -28,15 +29,6 @@ pub use surreal::SurrealMail;
 /// A boxed future: the repository is used as `dyn MailRepo`, so its
 /// operations return boxed futures instead of `async fn`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// The operations in the audit log's `op` field.
-pub mod op {
-    pub const CREATE_THREAD: &str = "create_thread";
-    pub const POST: &str = "post";
-    pub const ADD_PARTICIPANT: &str = "add_participant";
-    pub const MARK_SEEN: &str = "mark_seen";
-    pub const CLOSE: &str = "close";
-}
 
 /// Why a mail operation failed. `NotFound` covers what the caller may not
 /// see, so a non-participant learns nothing about a thread.
@@ -106,7 +98,7 @@ pub trait MailRepo: Send + Sync {
         &'a self,
         caller: Caller<'a>,
         post: Post,
-    ) -> BoxFuture<'a, Result<Message, MailError>>;
+    ) -> BoxFuture<'a, Result<Posted, MailError>>;
 
     /// The message, its thread, and the thread's message count.
     fn message<'a>(
@@ -147,20 +139,13 @@ pub trait MailRepo: Send + Sync {
     ) -> BoxFuture<'a, Result<Thread, MailError>>;
 }
 
-/// The fields of each record, in the audit row's `changed`.
-pub(crate) const THREAD_FIELDS: &[&str] = &[
-    "project",
-    "subject",
-    "task",
-    "participants",
-    "status",
-    "created_by",
-    "created",
-    "updated",
-];
-pub(crate) const MESSAGE_FIELDS: &[&str] = &[
-    "project", "thread", "from", "to", "kind", "body", "reply_to", "created",
-];
+/// A message posted into a thread, and the participant the post added.
+#[derive(Debug, Clone)]
+pub struct Posted {
+    pub message: Message,
+    /// `to`, when it was new to the thread.
+    pub added: Option<String>,
+}
 
 /// Short ids for records: [`RandomIds`] in the server, scripted ones in
 /// tests.
@@ -246,11 +231,6 @@ pub(crate) fn can_read(thread: &Thread, reader: &str) -> bool {
 /// "not found" for what the caller may not know exists.
 pub(crate) fn hidden(what: &str, id: &str) -> MailError {
     MailError::NotFound(format!("no such {what}: {id}"))
-}
-
-/// `table:id`, as the audit log names a record.
-pub(crate) fn record(table: &str, id: &str) -> String {
-    format!("{table}:{id}")
 }
 
 pub(crate) fn check_name(name: &str, what: &str) -> Result<(), MailError> {
@@ -531,24 +511,11 @@ mod tests {
         response.take(0).unwrap()
     }
 
-    /// `(op, record)` of every audit row, sorted so the order of rows
-    /// written together doesn't matter.
-    async fn audit(db: &Surreal<Any>) -> Vec<(String, String)> {
-        let mut rows: Vec<(String, String)> = rows(
-            db,
-            "SELECT op, `record` FROM audit WHERE project = 'project'",
-        )
-        .await
-        .into_iter()
-        .map(|row| {
-            (
-                row["op"].as_str().unwrap().to_string(),
-                row["record"].as_str().unwrap().to_string(),
-            )
-        })
-        .collect();
-        rows.sort();
-        rows
+    /// How many records `table` holds.
+    async fn count(db: &Surreal<Any>, table: &str) -> u64 {
+        rows(db, &format!("SELECT count() FROM {table} GROUP ALL")).await[0]["count"]
+            .as_u64()
+            .unwrap()
     }
 
     fn caller(name: &str) -> Caller<'_> {
@@ -590,18 +557,26 @@ mod tests {
     #[test]
     fn ids_are_six_base32_characters_with_their_kind_prefix() {
         let ids = RandomIds::new();
-        let mut seen = std::collections::HashSet::new();
         for kind in ['t', 'm'] {
-            for _ in 0..500 {
-                let id = ids.next(kind);
-                assert!(v1::valid_mail_id(kind, &id), "{id}");
-                assert!(seen.insert(id.clone()), "{id} twice");
+            let drawn: std::collections::HashSet<String> =
+                (0..500).map(|_| ids.next(kind)).collect();
+            for id in &drawn {
+                assert!(v1::valid_mail_id(kind, id), "{id}");
             }
+            // Five base32 characters make 32^5 ids, so 500 random ones
+            // repeat in about one run of 270; the repository retries a
+            // taken id (`a_taken_id_is_retried`). What must hold is that
+            // ids vary: a generator stuck on one value gives one, not 490.
+            assert!(
+                drawn.len() >= 490,
+                "only {} different {kind} ids of 500",
+                drawn.len()
+            );
         }
     }
 
     #[test]
-    fn a_new_thread_holds_its_first_message_and_two_audit_rows() {
+    fn a_new_thread_holds_its_first_message() {
         scenario(async {
             let (mail, db) = mailbox().await;
             let message = mail
@@ -658,22 +633,6 @@ mod tests {
                     json!({"from": "orch", "to": "coder", "kind": "prompt", "body": "implement unit 2"})
                 ]
             );
-            let changed = rows(
-            &db,
-            "SELECT op, changed FROM audit WHERE project = 'project' ORDER BY `record`",
-        )
-        .await;
-            assert_eq!(changed[0]["op"], "post");
-            assert_eq!(changed[0]["changed"], json!(MESSAGE_FIELDS));
-            assert_eq!(changed[1]["op"], "create_thread");
-            assert_eq!(changed[1]["changed"], json!(THREAD_FIELDS));
-            assert_eq!(
-                audit(&db).await,
-                sorted([
-                    ("create_thread", format!("thread:{}", message.thread)),
-                    ("post", format!("message:{}", message.id)),
-                ])
-            );
 
             // A thread to yourself lists you once, and one without a task works.
             let own = mail
@@ -690,17 +649,6 @@ mod tests {
             assert_eq!(view.thread.participants, ["orch"]);
             assert_eq!(view.thread.task, None);
         });
-    }
-
-    fn sorted(
-        rows: impl IntoIterator<Item = (&'static str, String)>,
-    ) -> Vec<(String, String)> {
-        let mut rows: Vec<(String, String)> = rows
-            .into_iter()
-            .map(|(op, record)| (op.to_string(), record))
-            .collect();
-        rows.sort();
-        rows
     }
 
     #[test]
@@ -723,12 +671,11 @@ mod tests {
                 (second.thread.as_str(), second.id.as_str()),
                 ("tdef23", "mabc45")
             );
-            // The failed attempts wrote nothing: no partial thread, no audit row.
+            // The failed attempts wrote nothing: no partial thread, no loose message.
             assert_eq!(
-                rows(&db, "SELECT count() FROM thread GROUP ALL").await[0]["count"],
-                2
+                (count(&db, "thread").await, count(&db, "message").await),
+                (2, 2)
             );
-            assert_eq!(audit(&db).await.len(), 4);
         });
     }
 
@@ -770,7 +717,8 @@ mod tests {
             let reply = mail
                 .post(caller("coder"), post(&first.thread, "", "done"))
                 .await
-                .unwrap();
+                .unwrap()
+                .message;
             assert_eq!(
                 inbox_lines(&mail.inbox(caller("orch")).await.unwrap()),
                 [format!("{} 1 {}", first.thread, reply.id)]
@@ -788,7 +736,8 @@ mod tests {
             let next = mail
                 .post(caller("orch"), post(&first.thread, "coder", "next"))
                 .await
-                .unwrap();
+                .unwrap()
+                .message;
             let read = mail.thread(caller("coder"), &first.thread).await.unwrap();
             assert_eq!(read.unseen, [next.id.as_str()]);
             assert_eq!(read.thread.updated, next.created);
@@ -851,11 +800,13 @@ mod tests {
             let first = mail
                 .post(caller("coder"), post(&unit.thread, "orch", "first"))
                 .await
-                .unwrap();
+                .unwrap()
+                .message;
             let second = mail
                 .post(caller("coder"), post(&unit.thread, "orch", "second"))
                 .await
-                .unwrap();
+                .unwrap()
+                .message;
             assert!(second.created > first.created);
             let orch = mail.inbox(caller("orch")).await.unwrap();
             assert_eq!(
@@ -918,7 +869,11 @@ mod tests {
                 .to_string()
                 .starts_with("the caller is not a valid agent name")
             );
-            assert!(audit(&db).await.is_empty(), "nothing was written");
+            assert_eq!(
+                (count(&db, "thread").await, count(&db, "message").await),
+                (0, 0),
+                "nothing was written"
+            );
 
             // The limits themselves pass, as characters rather than bytes.
             let edge = mail
@@ -935,7 +890,7 @@ mod tests {
     #[test]
     fn rights_hide_threads_from_non_participants_and_add_recipients() {
         scenario(async {
-            let (mail, db) = mailbox().await;
+            let (mail, _) = mailbox().await;
             let first = mail
                 .create_thread(caller("orch"), start("coder", "Unit 2", "go"))
                 .await
@@ -962,27 +917,18 @@ mod tests {
             // Sending to someone adds them; they read from then on.
             let mut question = post(&first.thread, "tester", "which tests?");
             question.kind = MessageKind::Question;
-            let added = mail.post(caller("coder"), question).await.unwrap();
+            let posted = mail.post(caller("coder"), question).await.unwrap();
+            assert_eq!(posted.added.as_deref(), Some("tester"));
+            let added = posted.message;
             let view = mail.thread(caller("tester"), &first.thread).await.unwrap();
             assert_eq!(view.thread.participants, ["orch", "coder", "tester"]);
             assert_eq!(view.unseen, [first.id.as_str(), added.id.as_str()]);
-            // Posting again to the same participant changes nothing.
-            mail.post(caller("coder"), post(&first.thread, "tester", "and?"))
+            // Posting again to the same participant adds nothing.
+            let again = mail
+                .post(caller("coder"), post(&first.thread, "tester", "and?"))
                 .await
                 .unwrap();
-            let adds: Vec<Value> = rows(
-            &db,
-            "SELECT `record`, actor, changed FROM audit WHERE op = 'add_participant'",
-        )
-        .await;
-            assert_eq!(
-                adds,
-                [json!({
-                    "record": format!("thread:{}", first.thread),
-                    "actor": "coder",
-                    "changed": ["participants", "updated"],
-                })]
-            );
+            assert_eq!(again.added, None, "already a participant");
 
             // A participant may not close; orch may, and then the thread is read-only.
             assert_eq!(
@@ -1009,13 +955,6 @@ mod tests {
                 format!("thread {} is closed", first.thread)
             );
             assert!(mail.inbox(caller("orch")).await.unwrap().is_empty());
-            assert_eq!(
-                rows(&db, "SELECT `record`, actor FROM audit WHERE op = 'close'")
-                    .await,
-                [
-                    json!({"record": format!("thread:{}", first.thread), "actor": "orch"})
-                ]
-            );
             // The thread is still there to read.
             assert_eq!(
                 mail.thread(caller("tester"), &first.thread)
@@ -1049,7 +988,7 @@ mod tests {
             );
             let mut answered = post(&other.thread, "", "fine");
             answered.reply_to = Some(other.id.clone());
-            let reply = mail.post(caller("coder"), answered).await.unwrap();
+            let reply = mail.post(caller("coder"), answered).await.unwrap().message;
             assert_eq!(reply.reply_to.as_deref(), Some(other.id.as_str()));
             assert_eq!(reply.from, "coder");
         });
@@ -1108,14 +1047,6 @@ mod tests {
                 rows(&db, "SELECT reader, seen_at FROM cursor").await,
                 [json!({"reader": "coder", "seen_at": first.created})]
             );
-            assert_eq!(
-                rows(
-                    &db,
-                    "SELECT count() FROM audit WHERE op = 'mark_seen' GROUP ALL"
-                )
-                .await[0]["count"],
-                1
-            );
         });
     }
 
@@ -1134,7 +1065,6 @@ mod tests {
             message("kind = 'note', body = ''"),
             "CREATE thread SET project = 'p', subject = 's', participants = [], status = 'open', created_by = 'orch', created = 1, updated = 1".to_string(),
             "CREATE thread SET project = 'p', subject = 's', participants = ['orch'], status = 'archived', created_by = 'orch', created = 1, updated = 1".to_string(),
-            "CREATE audit SET project = 'p', `at` = 1, actor = 'orch', op = 'x', `record` = 'thread:t', changed = 'status'".to_string(),
         ] {
             assert!(
                 db.query(&sql).await.unwrap().check().is_err(),

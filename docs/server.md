@@ -50,6 +50,10 @@ Sync makes the database match the files and deletes every definition that is mis
 
 `GET /v1/health` performs a real health and version round trip. `specdev service health` prints the server and store on separate lines and exits non-zero unless the store is connected.
 
+## Tasks
+
+Tasks stored in the store (`database/schema/task.surql`): the `task` table with the fields of a task, its 4-character id unique per project, and a `version`; `task_event`, the timeline of each task (created, set, transition, comment, report, review, approval, remark), which replaces the Markdown `## Log` and report sections; and `task_link`, directed links (blocks, relates, duplicates) between tasks of one project. Every write goes through one repository (`crates/server/src/task.rs`); a change names the version it read, and a stale one gets `conflict` with the current version, so two agents never overwrite each other silently. Each write also logs a `task.*` telemetry event with ids, versions and sizes, never text. The CLI side is `specdev issue` (see [commands](commands.md#issues-tasks-in-the-store)).
+
 ## Mailbox
 
 Threads are the mailboxes: the orchestrator starts a thread with a worker (or posts into one), a worker reads the message and its thread and replies, and the orchestrator's inbox lists the threads with news. Messages live in the store, so nothing depends on a file an agent is editing or on a report on disk. The CLI side is `specdev msg` (see [commands](commands.md#mailbox)).
@@ -57,7 +61,14 @@ Threads are the mailboxes: the orchestrator starts a thread with a worker (or po
 - **Who is calling:** the `specdev-agent` header carries the agent's name (`[a-z0-9-]{1,32}`); the CLI sends it from `--as` or `SPECDEV_AGENT`. A missing or invalid name is a 400. This is coordination, not security: anyone who can reach the socket may use any name.
 - **Rights:** `orch` reads and writes every thread of the project and is the only one who closes threads. Any other name reads and writes only the threads it participates in; for anything else it gets `404 not_found`, as if the thread didn't exist.
 - **Records:** a `thread` (id `t…`, subject, optional task reference, participants, open or closed) holds `message`s (id `m…`, sender, a recipient or everyone, kind `prompt | report | question | answer | note`, a body of at most 2,000 characters, an optional `reply_to`). Ids are six characters. A `cursor` per reader and thread remembers what was read, so a new instance with the same name carries on from it.
-- **Audit:** every write (a thread created, a message posted, a participant added, a cursor moved, a thread closed) adds one `audit` row in the same transaction, with the time, the actor, the operation, the record, and the fields it changed.
+- **Telemetry, not audit:** each write (a thread created, a message posted, a cursor moved, a thread closed) is logged as a `mail.*` event in the call log: ids, kind, body length, recipient and participants added, never the body. Nothing is written to the store inside the mail transaction, so the `event` table (below) can be dropped at any time.
+
+## Events
+
+- **The JSONL files are the source.** The CLI and the server append one event envelope per call, request and mail write to `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (see [call log](commands.md#call-log)).
+- **The `event` table is a copy** (`database/schema/event.surql`, schemaless). Every 2 seconds a background reader loads new lines into it, keyed by the envelope's `id`, and records how far it has read each file in `event_offset` in the same transaction. Lines without `v` and `id` (from before the envelope) are skipped.
+- **Never in the way:** the reader takes no lock a request needs, gives up a store call after 30 s, and retries a refused batch line by line.
+- **Rebuild:** `POST /v1/events/reindex` (CLI: `specdev events reindex`) clears both tables and loads every file again, so dropping `event` loses nothing.
 - **Delivery is pull-only:** `GET /v1/mail/inbox?wait=<secs>` is a long poll. The server asks the store again every second until something new arrives or the wait ends (at most 3,600 seconds); a shutdown ends it at once. `SPECDEV_SERVER_TIMEOUT_SECONDS` bounds `decide` only, never this route.
 
 ```sh
@@ -112,6 +123,11 @@ Routes:
 - `GET /v1/mail/thread/{id}`: the thread, its messages oldest first, and the ids the reader had not seen; marks the thread seen.
 - `GET /v1/mail/inbox?wait=<secs>`: `{"threads": [{"thread", "unseen", "latest"}]}`, newest activity first; a long poll with `wait`.
 - `POST /v1/mail/close` `{"thread"}`: closes the thread (`orch` only) and returns it.
+- `POST /v1/tasks` (a new task: `title`, `kind`, optional `priority`, `risk`, `labels`, `parent`, `source`, `scope`, `goal`, `plan`, `acceptance`) returns the task; `GET /v1/tasks?status=&kind=&priority=&label=&assignee=&updated_since=` returns `{"tasks"}`, newest change first. Every task route needs the root header; the agent header names the actor (`operator` without it).
+- `GET /v1/tasks/{id}[?fields=a,b]`: `{"task", "links"}`, the task limited to the named fields when given.
+- `POST /v1/tasks/{id}/set` `{"version", "patch"}`, `POST /v1/tasks/{id}/move` `{"version", "status", "stage"?}`, `POST /v1/tasks/{id}/link` `{"version", "to", "kind", "remove"?}`: each returns the task at its new version, or 409 `conflict` with `current version <n>` in the message.
+- `POST /v1/tasks/{id}/comment` `{"kind", "body"}` returns the timeline event; `GET /v1/tasks/{id}/events` returns `{"events"}`, oldest first.
+- `POST /v1/events/reindex`: rebuilds the `event` table from the JSONL files and returns the counts loaded, skipped and failed.
 
 Check it by hand with curl:
 
@@ -155,7 +171,7 @@ An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. That deadline is th
 
 At `info`, the log shows startup settings, whether a decider is configured, and one line per request with method, path, status, and time; decide lines add the question count, queue wait, call duration, `cost_usd`, and token counts. At `debug`, each decision answer's raw JSON is logged (the provider's answer only, never the request state or questions, the API key, or headers), so a shape drift from the documented reply can be diagnosed from `~/.specdev/logs/server.log`. Request content (state, questions), the API key, and the root header are never in this log.
 
-The separate call log, `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (user-only), gets one line per request with the full request body, status, duration, session (`specdev-session` header, else the root header), and the error message of failed requests. The CLI writes its own lines to the same files. See [call log](commands.md#call-log).
+The separate call log, `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (user-only), gets one `server.request` event per request: method, path, status, body size, outcome, error code and duration, with the CLI's `specdev-request` id so both sides of a call share it. Mail writes add `mail.*` events. Request bodies are not logged. The CLI writes its own events to the same files. See [call log](commands.md#call-log).
 
 ## From the CLI
 

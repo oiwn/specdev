@@ -10,6 +10,10 @@
 //! - `POST /v1/code/stats` [`CodeStatsRequest`] → [`CodeStats`] (needs the
 //!   root header)
 //! - `POST /v1/shutdown` → [`Shutdown`]: the server stops gracefully
+//! - `POST /v1/events/reindex` → [`Reindex`]: rebuilds the event table
+//!   from the JSONL files; needs no header
+//! - the task routes ([`TASKS`] and the constants after it): stored tasks,
+//!   their history, and links; every one needs the root header
 //! - the mail routes ([`MAIL_SEND`] and the constants after it): the agents'
 //!   mailbox; every one needs the root header and the agent header
 //!
@@ -27,6 +31,8 @@ pub const PROJECT_RESET: &str = "/v1/project/reset";
 pub const DECIDE: &str = "/v1/decide";
 pub const CODE_STATS: &str = "/v1/code/stats";
 pub const SHUTDOWN: &str = "/v1/shutdown";
+/// `POST`: rebuild the event table from the JSONL files in `~/.specdev/logs/`.
+pub const EVENTS_REINDEX: &str = "/v1/events/reindex";
 
 pub const MAIL_SEND: &str = "/v1/mail/send";
 /// `GET`: the message, its thread, and the thread's message count. Marks the
@@ -39,6 +45,28 @@ pub const MAIL_THREAD: &str = "/v1/mail/thread/{id}";
 /// open threads with messages the reader hasn't seen.
 pub const MAIL_INBOX: &str = "/v1/mail/inbox";
 pub const MAIL_CLOSE: &str = "/v1/mail/close";
+
+/// `POST`: create a task ([`NewTask`](crate::task::NewTask)) and return the
+/// stored [`Task`](crate::task::Task). `GET`: list tasks matching an optional
+/// [`ListQuery`](crate::task::ListQuery).
+pub const TASKS: &str = "/v1/tasks";
+/// `GET`: one task and its links ([`TaskView`](crate::task::TaskView)). The
+/// optional `?fields=a,b` limits which task fields are returned.
+pub const TASK: &str = "/v1/tasks/{id}";
+/// `POST`: patch editable fields if the supplied version is current
+/// ([`SetRequest`](crate::task::SetRequest)).
+pub const TASK_SET: &str = "/v1/tasks/{id}/set";
+/// `POST`: change status and optionally stage if the supplied version is
+/// current ([`MoveRequest`](crate::task::MoveRequest)).
+pub const TASK_MOVE: &str = "/v1/tasks/{id}/move";
+/// `POST`: append a comment, report, review, approval, or remark
+/// ([`CommentRequest`](crate::task::CommentRequest)).
+pub const TASK_COMMENT: &str = "/v1/tasks/{id}/comment";
+/// `GET`: the task's history ([`TaskEvents`](crate::task::TaskEvents)).
+pub const TASK_EVENTS: &str = "/v1/tasks/{id}/events";
+/// `POST`: add or remove a task link if the supplied version is current
+/// ([`LinkRequest`](crate::task::LinkRequest)).
+pub const TASK_LINK: &str = "/v1/tasks/{id}/link";
 
 /// `MAIL_MESSAGE` for one message.
 pub fn mail_message(id: &str) -> String {
@@ -124,6 +152,23 @@ pub struct Cache {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Shutdown {
     pub stopping: bool,
+}
+
+/// `POST /v1/events/reindex`: what a rebuild read. The table is a copy of
+/// the JSONL files, so rebuilding it changes no result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reindex {
+    /// JSONL files read.
+    pub files: u64,
+    /// Events stored.
+    pub events: u64,
+    /// Lines that are no events: written before the envelope, blank, or
+    /// longer than the server reads.
+    pub skipped: u64,
+    /// Events the store refused one by one, and were passed over.
+    pub failed: u64,
+    /// How long the rebuild took.
+    pub ms: u64,
 }
 
 /// Files or directories to analyze, relative to the directory in the root
@@ -425,6 +470,8 @@ pub mod code {
     pub const NOT_FOUND: &str = "not_found";
     /// 422: the body parsed but breaks a limit or rule.
     pub const INVALID: &str = "invalid_request";
+    /// 409: stale task version; the message names the current version.
+    pub const CONFLICT: &str = "conflict";
     /// 500: inference failed on a loaded model.
     pub const INTERNAL: &str = "internal";
     /// 503 with `Retry-After`: the decide queue is full.
@@ -494,6 +541,26 @@ mod tests {
             created: 1_700_000_000_000,
             updated: 1_700_000_000_001,
         }
+    }
+
+    #[test]
+    fn a_rebuild_is_reported_in_the_wire_shape() {
+        let report = Reindex {
+            files: 2,
+            events: 3,
+            skipped: 1944,
+            failed: 0,
+            ms: 340,
+        };
+        let wire = serde_json::json!({
+            "files": 2, "events": 3, "skipped": 1944, "failed": 0, "ms": 340
+        });
+        assert_eq!(serde_json::to_value(report).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<Reindex>(wire.clone()).unwrap(),
+            report
+        );
+        assert_eq!(serde_json::to_value(Reindex::default()).unwrap()["ms"], 0);
     }
 
     #[test]

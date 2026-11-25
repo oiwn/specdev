@@ -34,6 +34,7 @@ specdev service health                  # server + remote store; non-zero if eit
 specdev stats src                       # per-function Rust complexity, nesting, and length
 specdev decide --format toon < q.json   # advisory hosted-Jev answers for a JSON request
 specdev msg inbox --as orch --wait 60   # threads with messages you haven't seen (see Mailbox)
+specdev events reindex                  # rebuild the store's event table from the call log
 specdev service stop                    # shut the server down
 ```
 
@@ -48,9 +49,9 @@ specdev service stop                    # shut the server down
 `specdev msg` is how agents talk to each other through the task store; threads are the mailboxes (see [mailbox](server.md#mailbox)). Every command calls as a named agent: `--as <name>`, or `SPECDEV_AGENT` when the flag is not given. `orch` is the orchestrator: it reads and writes every thread and is the only one who closes them. Any other name sees only the threads it is in.
 
 ```sh
-specdev msg send --as orch --to coder --subject "Unit 2" --task task-store/2 --body "implement unit 2"
-echo "done" | specdev msg reply --as coder m7ubnt
-specdev msg show --as coder m7ubnt
+specdev msg send --as worker-1 --to orch --subject "5B stuck" --kind question --body "the api type lacks X"
+echo "answer" | specdev msg reply --as orch m7ubnt --kind answer
+specdev msg show --as worker-1 m7ubnt
 specdev msg thread --as orch tqqgjv --last 5
 specdev msg inbox --as orch --wait 600
 specdev msg close --as orch tqqgjv
@@ -64,6 +65,29 @@ specdev msg close --as orch tqqgjv
 - `close <tid>` closes a thread (`orch` only); a closed thread can still be read.
 
 The body comes from `--body`, or from stdin when the flag is omitted (a heredoc, a file, a pipe); its trailing whitespace is dropped. `--kind` is `prompt` (the default for `send`), `report` (the default for `reply`), `question`, `answer`, or `note`. A body is at most 2,000 characters: a longer one is refused with a hint to put the long text in a file and send the path. Every command prints one line per item and one line on success; `--format json|toon` prints the server's records, with each message's local time added as `time`.
+
+### Issues (tasks in the store)
+
+`specdev issue` works on tasks stored in the task store (see [tasks](server.md#tasks)), next to the Markdown tasks of `specdev task`, which keep working unchanged. A task has a 4-character id such as `k7f3`. The caller is `--as <name>`, else `SPECDEV_AGENT`, else `operator`.
+
+```sh
+specdev issue new "Fix the TUI padding" --kind bug --priority p1 --label tui --plan "- [ ] pad remarks"
+specdev issue list --status in-progress --label tui
+specdev issue show k7f3 [--field plan]...
+specdev issue set k7f3 --version 2 --assignee worker-1 --summary "padded all remark kinds"
+specdev issue move k7f3 in-progress/implement --version 3
+echo "done; tests pass" | specdev issue comment k7f3 --kind report
+specdev issue link k7f3 blocks m2q9 --version 4 [--remove]
+specdev issue log k7f3
+specdev issue brief k7f3 [--last 5]
+```
+
+- `new` takes `--kind` (bug, feature, chore, research, maintenance), `--priority` (p0 to p3, default p2), `--risk` (safe, needs-approval, destructive), repeated `--label` and `--scope`, `--parent`, `--source`, and the text fields `--goal`, `--plan`, `--acceptance`. A task starts as `draft` at version 1.
+- `set`, `move` and `link` name the version they read. A stale version is refused with one line, `k7f3: stale version 3, current is 5; re-read with issue show`, and a non-zero exit. `set` changes only the fields given; a repeated `--label` or `--scope` replaces the whole list.
+- `move` goes to any status (`draft`, `ready`, `in-progress`, `approval`, `done`, `blocked`, `dropped`); a stage (`implement`, `verify`, `review`, `fix`) only with `in-progress`.
+- `comment` appends to the task's timeline without a version: `--kind` comment (default), report, review, remark, or approval; the body comes from `--body` or stdin, at most 4,000 characters.
+- `log` prints the timeline, one line per event (what a `set` or `move` changed included). `brief` prints what a worker needs: the header, goal, plan, acceptance, scope, links, and the last comments.
+- Text values may start with `-` (a Markdown checklist). Output is one line per item and one line on success; `--format json|toon` prints the server's records.
 
 ## Tracks
 
@@ -106,8 +130,8 @@ specdev ws down     # close every pane and process in the workspace
 `ws up` starts the herdr session if it is stopped and attaches; when it is already up it only attaches. `ws down` closes every pane and its processes, agents included. `ws status` shows the workspace in `.ws.ron` next to what herdr holds.
 
 - The **workspace** skill covers `.ws.ron`: the session, tabs, layouts, commands, and crew.
-- The **orchestrator** skill covers driving workers: short pointer prompts, reading reports from task files, and reviewing and accepting the result.
-- The **crew** skill covers a worker's side: the role in `$SPECDEV_SESSION` (`coder`, `tester`, `researcher`), staying in scope, and reporting in the task file.
+- The **orchestrator** skill covers driving workers: splitting work into graded packages, handing each over as a full brief in a herdr prompt, keeping parallel packages in different crates, collecting done and stuck reports from the mailbox (`specdev msg`), and reviewing and accepting the result.
+- The **crew** skill covers a worker's side: generic names (`worker-1`, `worker-2`) with the role given by each prompt (implementer, live checker, researcher), staying in scope, and reporting done or stuck to `orch` with `specdev msg send`.
 
 It requires the `herdr` cargo feature (on by default) and herdr itself. The core CLI remains agent-agnostic; only `ws` assumes herdr.
 
@@ -171,14 +195,22 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 - `specdev list [--stats]` lists spec files; `--stats` adds Markdown metrics.
 - `specdev stats [paths...]` reports Rust code stats from the server; see [server commands](#server-commands).
 
-The global `--format json|toon` flag provides structured output for `check`, `task`, `track`, `fmt`, `scan`, `status`, `list`, `stats`, `service`, `decide`, `msg`, and `ws`. `init`, `skill`, and `tui` support text output only.
+The global `--format json|toon` flag provides structured output for `check`, `task`, `track`, `fmt`, `scan`, `status`, `list`, `stats`, `service`, `decide`, `msg`, `issue`, and `ws`. `init`, `skill`, and `tui` support text output only.
 
 ## Call log
 
-Every `specdev` call and every `specdev-server` request is appended as one JSON line to `~/.specdev/logs/calls-YYYY-MM.jsonl` (UTC month; `SPECDEV_HOME` moves it), for later analysis of how agents use specdev. CLI lines (`"source": "cli"`) hold the time, duration in ms, session, working directory, version, the full arguments including prose (`--reason`, `--note`, `--approval`), the `decide` request, the exit code, and the error or refusal text. Server lines (`"source": "server"`) hold method, path, status, duration, session, project root, the request body, and the error message of failed requests. Stdout is not recorded.
+Every `specdev` call, every `specdev-server` request and every mail write is appended as one event to `~/.specdev/logs/calls-YYYY-MM.jsonl` (UTC month; `SPECDEV_HOME` moves it), for later analysis of how agents use specdev. Each line is the same envelope:
 
-- **Session:** `SPECDEV_SESSION` when set; otherwise the project directory. The CLI passes it to the server in the `specdev-session` header, so both sides of a call share it. Set `SPECDEV_SESSION` per agent session to tell sessions apart.
-- **Privacy:** the log keeps full arguments and request bodies. The directory is 0700 and the files 0600; nothing leaves the machine.
+- `id` (time-ordered), `at` (RFC 3339 UTC), `v` (envelope version, now 1), `source` (`cli` or `server`), `kind` (`cli.call`, `server.request`, `mail.post`, …);
+- `actor` (the `--as` name, else `SPECDEV_AGENT`, else `operator`), `session`, `project` (`id` and `name`);
+- `request` (shared by a CLI call and the server request it made), `outcome` (`ok`, `refused` or `error`), `error_code`, `ms`, a one-line `summary`;
+- `data`, shaped per kind. `cli.call` holds the arguments, exit code, version and working directory; `server.request` holds method, path, status and body size; `mail.*` holds ids, kind, lengths and recipients.
+
+Lines from before the envelope (no `v`) stay in the files and are skipped by the event table. Stdout is not recorded.
+
+- **Session:** `SPECDEV_SESSION` when set; otherwise the project directory. The CLI passes it to the server in the `specdev-session` header. Set `SPECDEV_SESSION` per agent session to tell sessions apart.
+- **Privacy:** message bodies (`--body`) and `decide` input are logged as their length only; other prose arguments (`--reason`, `--note`, `--approval`) are kept in full. The directory is 0700 and the files 0600.
+- **In the store:** specdev-server copies new events into the `event` table in the background; `specdev events reindex` rebuilds that table from the files ([server](server.md#events)).
 - **Off:** `SPECDEV_CALL_LOG=0` (CLI and server) or `[log] calls = false` in `specdev.toml` (CLI, per project). A failed write never changes a command's output or exit code.
 - No rotation and no analysis command yet; the files are plain JSON lines.
 

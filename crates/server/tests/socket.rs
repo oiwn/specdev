@@ -326,6 +326,93 @@ fn mail_routes_check_the_caller_and_name_a_missing_store() {
     assert_eq!((status, error_code(&reply)), (404, "not_found"));
 }
 
+/// The task routes trust the same root as mail, default a missing actor to
+/// `operator`, and name a missing store. A successful create/get round trip
+/// runs in the handler tests on `mem://`; like the mail socket tests, this
+/// boundary checks identity and an unconfigured store without a database.
+#[test]
+fn task_routes_require_a_trusted_root_and_name_a_missing_store() {
+    let home = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    let server = Server::start(home.path());
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let agent = |dir: &Path, name: &str| {
+        format!("{}specdev-agent: {name}\r\n", for_root(dir))
+    };
+    let body = r#"{"title":"Stored task","kind":"feature"}"#;
+    let missing = (503, "store_unconfigured");
+
+    let other = home.path().join("other");
+    let (status, _, reply) =
+        server.call("POST", "/v1/tasks", &agent(&other, "orch"), body);
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+    let (status, reply) = server.get("/v1/tasks/a234", &agent(&other, "orch"));
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+    let (status, _, reply) =
+        server.call("POST", "/v1/tasks", "specdev-agent: orch\r\n", body);
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    let (status, _, reply) =
+        server.call("POST", "/v1/tasks", &agent(&root, "Orch"), body);
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    let (status, _, reply) =
+        server.call("POST", "/v1/tasks", &for_root(&root), "{not json");
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+
+    // Tasks may be worked by the operator: no agent header is not an error.
+    let (status, _, reply) =
+        server.call("POST", "/v1/tasks", &for_root(&root), body);
+    assert_eq!((status, error_code(&reply)), missing);
+    let (status, _, reply) =
+        server.call("POST", "/v1/tasks", &agent(&root, "orch"), body);
+    assert_eq!((status, error_code(&reply)), missing);
+
+    let (status, reply) = server.get("/v1/tasks/a234", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), missing, "get");
+    let (status, reply) =
+        server.get("/v1/tasks?status=draft&label=api", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), missing, "list");
+    let (status, reply) =
+        server.get("/v1/tasks/a234?fields=short", &agent(&root, "orch"));
+    assert_eq!(
+        (status, error_code(&reply)),
+        (422, "invalid_request"),
+        "projection"
+    );
+    let (status, reply) =
+        server.get("/v1/tasks?status=nope", &agent(&root, "orch"));
+    assert_eq!(
+        (status, error_code(&reply)),
+        (422, "invalid_request"),
+        "filter"
+    );
+
+    for (path, request) in [
+        (
+            "/v1/tasks/a234/set",
+            r#"{"version":1,"patch":{"title":"Renamed"}}"#,
+        ),
+        (
+            "/v1/tasks/a234/move",
+            r#"{"version":1,"status":"in-progress","stage":"implement"}"#,
+        ),
+        (
+            "/v1/tasks/a234/comment",
+            r#"{"kind":"report","body":"done"}"#,
+        ),
+        (
+            "/v1/tasks/a234/link",
+            r#"{"version":1,"to":"b234","kind":"relates"}"#,
+        ),
+    ] {
+        let (status, _, reply) =
+            server.call("POST", path, &agent(&root, "orch"), request);
+        assert_eq!((status, error_code(&reply)), missing, "{path}");
+    }
+    let (status, reply) =
+        server.get("/v1/tasks/a234/events", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), missing, "events");
+}
+
 #[test]
 fn a_mail_route_on_an_unreachable_store_keeps_the_password() {
     let home = tempfile::TempDir::new().unwrap();
@@ -547,6 +634,45 @@ fn shutdown_route_stops_the_server_and_removes_the_socket() {
     assert!(!server.socket.exists(), "shutdown removes the socket");
 }
 
+/// `POST /v1/events/reindex` needs no headers. Without store settings it
+/// names the missing store; on an unreachable one the store's error comes
+/// back without the password. The server keeps serving and shuts down
+/// cleanly either way, although its background reader fails the same way
+/// on its own.
+#[test]
+fn events_reindex_names_a_missing_or_unreachable_store_and_the_server_stays_up() {
+    let home = tempfile::TempDir::new().unwrap();
+    let mut server = Server::start(home.path());
+    let (status, _, reply) = server.call("POST", "/v1/events/reindex", "", "");
+    assert_eq!((status, error_code(&reply)), (503, "store_unconfigured"));
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SURREALDB_HOST")
+    );
+    assert_eq!(server.get("/v1/status", "").0, 200);
+    server.terminate();
+
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        home.path().join(".env"),
+        "SURREALDB_HOST=ws://127.0.0.1:1\n\
+         SURREALDB_NAMESPACE=test\n\
+         SURREALDB_NAME=specdev\n\
+         SURREALDB_USER=root\n\
+         SURREALDB_PASSWORD=not-a-real-secret\n",
+    )
+    .unwrap();
+    let mut server = Server::start(home.path());
+    let (status, _, reply) = server.call("POST", "/v1/events/reindex", "", "");
+    assert_eq!((status, error_code(&reply)), (502, "store"));
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("not-a-real-secret"), "{message}");
+    assert_eq!(server.get("/v1/status", "").0, 200);
+    server.terminate();
+}
+
 #[test]
 fn stale_socket_is_replaced_and_a_second_server_is_refused() {
     let home = tempfile::TempDir::new().unwrap();
@@ -658,25 +784,128 @@ fn call_log(home: &Path, count: usize) -> Vec<Value> {
 }
 
 #[test]
-fn requests_go_to_the_call_log_with_session_body_and_error() {
+fn requests_are_events_that_share_the_caller_s_request_and_session() {
     let home = tempfile::TempDir::new().unwrap();
     let server = Server::start(home.path());
-    assert_eq!(server.get("/v1/status", "specdev-session: s1\r\n").0, 200);
+    let headers = "specdev-session: s1\r\nspecdev-request: rm4k7f3a2q9\r\n";
+    assert_eq!(server.get("/v1/status", headers).0, 200);
     let (status, _, _) = server.call("POST", "/v1/decide", "", "{not json");
     assert_eq!(status, 400);
 
     let log = call_log(home.path(), 2);
     assert_eq!(log.len(), 2, "{log:?}");
-    let status_line = log.iter().find(|l| l["path"] == "/v1/status").unwrap();
+    let line = |path: &str| log.iter().find(|l| l["data"]["path"] == path).unwrap();
+    let status_line = line("/v1/status");
     assert_eq!(status_line["source"], "server");
-    assert_eq!(status_line["method"], "GET");
-    assert_eq!(status_line["status"], 200);
+    assert_eq!(status_line["kind"], "server.request");
+    assert_eq!(status_line["v"], 1);
+    assert_eq!(
+        status_line["data"],
+        json!({"method": "GET", "path": "/v1/status", "status": 200})
+    );
     assert_eq!(status_line["session"], "s1");
+    assert_eq!(status_line["request"], "rm4k7f3a2q9");
+    assert_eq!(status_line["outcome"], "ok");
+    assert_eq!(status_line["summary"], "GET /v1/status");
     assert!(status_line["ms"].is_u64());
-    let decide = log.iter().find(|l| l["path"] == "/v1/decide").unwrap();
-    assert_eq!(decide["status"], 400);
-    assert_eq!(decide["request"], "{not json");
-    assert!(decide["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(
+        status_line["id"].as_str().is_some_and(|id| id.len() == 24),
+        "{status_line}"
+    );
+
+    // No request id sent: a fresh one, so the request's own events still
+    // join. A failure carries its code, and the body stays out.
+    let decide = line("/v1/decide");
+    assert!(
+        decide["request"]
+            .as_str()
+            .is_some_and(|id| id.starts_with('r') && id.len() == 11),
+        "{decide}"
+    );
+    assert_eq!(decide["outcome"], "refused");
+    assert_eq!(decide["error_code"], "bad_request");
+    assert_eq!(decide["data"]["body_bytes"], 9);
+    assert_eq!(decide["summary"], "POST /v1/decide → 400 bad_request");
+    assert!(!decide.to_string().contains("not json"), "{decide}");
+}
+
+#[test]
+fn mail_operations_are_events_that_hold_no_body() {
+    fn of_kind<'a>(log: &'a [Value], kind: &str) -> Vec<&'a Value> {
+        log.iter().filter(|event| event["kind"] == kind).collect()
+    }
+
+    let home = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    let server = Server::start(home.path());
+    let headers = format!(
+        "specdev-root: {}\r\nspecdev-agent: orch\r\nspecdev-request: rm4k7f3a2q9\r\nspecdev-session: w3\r\n",
+        root.display()
+    );
+    // Without a store every operation fails once its request was checked.
+    let body = json!({
+        "to": "coder", "subject": "a private subject", "body": "a private body",
+    })
+    .to_string();
+    let (status, _, reply) = server.call("POST", "/v1/mail/send", &headers, &body);
+    assert_eq!((status, error_code(&reply)), (503, "store_unconfigured"));
+    let (_, _, reply) = server.call(
+        "POST",
+        "/v1/mail/send",
+        &headers,
+        r#"{"thread":"tabcde","to":"orch","kind":"note","body":"x"}"#,
+    );
+    assert_eq!(error_code(&reply), "store_unconfigured");
+    let (_, _, reply) =
+        server.call("POST", "/v1/mail/close", &headers, r#"{"thread":"tabcde"}"#);
+    assert_eq!(error_code(&reply), "store_unconfigured");
+
+    let log = call_log(home.path(), 6);
+    assert_eq!(log.len(), 6, "{log:?}");
+    for event in &log {
+        // Every event of a request shares what the request is.
+        assert_eq!(event["source"], "server");
+        assert_eq!(event["request"], "rm4k7f3a2q9");
+        assert_eq!(event["session"], "w3");
+        assert_eq!(event["actor"], "orch");
+        assert_eq!(event["project"]["name"], "proj");
+        assert!(!event.to_string().contains("a private"), "{event}");
+    }
+
+    let requests = of_kind(&log, "server.request");
+    assert_eq!(requests.len(), 3, "{log:?}");
+    assert_eq!(
+        requests[0]["data"],
+        json!({"method": "POST", "path": "/v1/mail/send", "status": 503, "body_bytes": body.len()})
+    );
+    assert_eq!(
+        requests[0]["summary"],
+        "POST /v1/mail/send → 503 store_unconfigured"
+    );
+
+    // One event per operation, with lengths where prose was asked for.
+    let create = of_kind(&log, "mail.create_thread")[0];
+    assert_eq!(
+        create["data"],
+        json!({
+            "thread": "", "message": "", "kind": "prompt",
+            "body_chars": 14, "to": "coder", "subject_chars": 17,
+        })
+    );
+    let post = of_kind(&log, "mail.post")[0];
+    assert_eq!(
+        post["data"],
+        json!({
+            "thread": "tabcde", "message": "", "kind": "note",
+            "body_chars": 1, "to": "orch", "added": [],
+        })
+    );
+    let close = of_kind(&log, "mail.close")[0];
+    assert_eq!(close["data"], json!({"thread": "tabcde"}));
+    for event in [create, post, close] {
+        assert_eq!(event["outcome"], "error", "{event}");
+        assert_eq!(event["error_code"], "store_unconfigured", "{event}");
+    }
 }
 
 #[test]

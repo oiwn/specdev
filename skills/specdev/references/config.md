@@ -105,7 +105,7 @@ max_words = 3000
 calls = true   # record every specdev call made in this project
 ```
 
-- Calls go to `~/.specdev/logs/calls-YYYY-MM.jsonl` with full arguments; see `references/cli.md` (Call log). `false` stops it for this project; `SPECDEV_CALL_LOG=0` stops it everywhere. Turning it off is the user's choice: don't change it to hide calls.
+- Calls go to `~/.specdev/logs/calls-YYYY-MM.jsonl` as event envelopes (message bodies as lengths); see `references/cli.md` (Call log). `false` stops it for this project; `SPECDEV_CALL_LOG=0` stops it everywhere. Turning it off is the user's choice: don't change it to hide calls.
 
 ## `[tui]` — the viewer
 

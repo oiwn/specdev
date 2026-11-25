@@ -2,8 +2,11 @@
 //! writes SurrealQL for mail. A record id reaches a statement only after
 //! `valid_mail_id`, so interpolating it is safe; every other value is a
 //! bound parameter. Rows come back as plain JSON with the short id in `key`
-//! and are turned into the API types. Each write runs in one transaction
-//! together with its audit rows.
+//! and are turned into the API types. Each write runs in one transaction.
+
+use std::future::Future;
+#[cfg(test)]
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -14,44 +17,34 @@ use specdev_api::v1::{
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::method::Transaction;
+#[cfg(test)]
+use tokio::sync::Semaphore;
 
 use super::{
-    BoxFuture, Caller, Ids, MESSAGE_FIELDS, MailError, MailRepo, Markers,
-    NewThread, Outgoing, Post, RandomIds, THREAD_FIELDS, check_message_id,
-    check_name, check_new_thread, check_post, check_post_input, check_thread_id,
-    hidden, inbox_entry, is_unseen, now_ms, op, record, sort_inbox, thread_record,
+    BoxFuture, Caller, Ids, MailError, MailRepo, Markers, NewThread, Outgoing,
+    Post, Posted, RandomIds, check_message_id, check_name, check_new_thread,
+    check_post, check_post_input, check_thread_id, hidden, inbox_entry, is_unseen,
+    now_ms, sort_inbox, thread_record,
 };
-use crate::database::{ClientError, Database};
+use crate::database::{ClientError, Database, WriteError};
 
 /// Attempts before a taken id (or a cursor a concurrent read created
 /// first) is reported instead of retried.
 const ID_TRIES: usize = 8;
+
+type Refusal = WriteError<MailError>;
+
+impl From<surrealdb::Error> for Refusal {
+    fn from(error: surrealdb::Error) -> Self {
+        WriteError::Store(error)
+    }
+}
 
 /// The columns of each record, with the short id in `key`.
 const THREAD_COLUMNS: &str = "record::id(id) AS `key`, project, subject, task, participants, status, created_by, created, updated";
 const MESSAGE_COLUMNS: &str = "record::id(id) AS `key`, project, thread, `from`, `to`, kind, body, reply_to, created";
 /// What the inbox needs to know per message.
 const MARKER_COLUMNS: &str = "record::id(id) AS `key`, thread, `from`, created";
-
-const AUDIT: &str = "CREATE audit SET project = $project, `at` = $at, actor = $actor, op = $op, `record` = $record, version_before = NONE, version_after = NONE, changed = $changed";
-
-/// A failure inside an operation: the store's, or a refused request.
-enum Refusal {
-    Store(surrealdb::Error),
-    Mail(MailError),
-}
-
-impl From<surrealdb::Error> for Refusal {
-    fn from(error: surrealdb::Error) -> Self {
-        Self::Store(error)
-    }
-}
-
-impl From<MailError> for Refusal {
-    fn from(error: MailError) -> Self {
-        Self::Mail(error)
-    }
-}
 
 /// Where the repository's client comes from.
 enum Source {
@@ -60,7 +53,10 @@ enum Source {
     /// A client that is already connected: the tests run the repository on
     /// a SurrealDB in memory.
     #[cfg(test)]
-    Connected(Surreal<Any>),
+    Connected {
+        client: Surreal<Any>,
+        writes: Arc<Semaphore>,
+    },
 }
 
 /// The mailbox in SurrealDB: the remote store in the server, through its
@@ -82,7 +78,10 @@ impl SurrealMail {
     #[cfg(test)]
     pub(crate) fn on(client: Surreal<Any>) -> Self {
         Self {
-            source: Source::Connected(client),
+            source: Source::Connected {
+                client,
+                writes: Arc::new(Semaphore::new(1)),
+            },
             ids: Box::new(RandomIds::new()),
         }
     }
@@ -103,7 +102,23 @@ impl SurrealMail {
                 })
             }
             #[cfg(test)]
-            Source::Connected(client) => Ok(client.clone()),
+            Source::Connected { client, .. } => Ok(client.clone()),
+        }
+    }
+
+    async fn write<T, F, Fut>(&self, operation: F) -> Result<T, Refusal>
+    where
+        F: FnMut(Surreal<Any>) -> Fut + Send,
+        Fut: Future<Output = Result<T, Refusal>> + Send,
+        T: Send,
+        MailError: Send,
+    {
+        match &self.source {
+            Source::Lazy(database) => database.write(operation).await,
+            #[cfg(test)]
+            Source::Connected { client, writes } => {
+                Database::write_on(writes, client, operation).await
+            }
         }
     }
 
@@ -111,40 +126,22 @@ impl SurrealMail {
     /// a stale session is never reused.
     async fn refused(&self, refusal: Refusal) -> MailError {
         match refusal {
-            Refusal::Mail(error) => error,
-            Refusal::Store(error) => {
+            WriteError::Client(ClientError::Unconfigured) => {
+                MailError::Unconfigured
+            }
+            WriteError::Client(ClientError::Message(message)) => {
+                MailError::Store(message)
+            }
+            WriteError::Refused(error) => error,
+            WriteError::Store(error) => {
                 match &self.source {
                     Source::Lazy(database) => database.disconnect().await,
                     #[cfg(test)]
-                    Source::Connected(_) => {}
+                    Source::Connected { .. } => {}
                 }
                 MailError::Store(error.to_string())
             }
         }
-    }
-
-    async fn audit(
-        &self,
-        tx: &Transaction<Any>,
-        caller: &Caller<'_>,
-        at: i64,
-        op: &str,
-        record: String,
-        changed: &[&str],
-    ) -> Result<(), surrealdb::Error> {
-        run(
-            tx,
-            AUDIT,
-            json!({
-                "project": caller.project,
-                "at": at,
-                "actor": caller.name,
-                "op": op,
-                "record": record,
-                "changed": changed,
-            }),
-        )
-        .await
     }
 
     /// The thread as the caller may see it, and how many messages it holds.
@@ -176,162 +173,130 @@ impl SurrealMail {
 
     async fn insert_thread(
         &self,
-        db: &Surreal<Any>,
         caller: &Caller<'_>,
         new: &NewThread,
-        thread_id: &str,
-        message_id: &str,
     ) -> Result<Message, Refusal> {
-        let now = now_ms();
-        let thread = thread_record(caller, thread_id, new, now);
-        let message = Outgoing {
-            thread: thread_id,
-            to: &new.to,
-            kind: new.kind,
-            body: &new.body,
-            reply_to: None,
-        }
-        .record(caller, message_id, now);
-        let tx = db.clone().begin().await?;
-        let written = async {
-            let sql = thread_statement(thread_id, new.task.as_deref());
-            run(
-                &tx,
-                &sql,
-                json!({
-                    "project": thread.project,
-                    "subject": thread.subject,
-                    "task": new.task,
-                    "participants": thread.participants,
-                    "actor": caller.name,
-                    "at": now,
-                }),
-            )
-            .await?;
-            self.audit(
-                &tx,
-                caller,
-                now,
-                op::CREATE_THREAD,
-                record("thread", thread_id),
-                THREAD_FIELDS,
-            )
-            .await?;
-            run(
-                &tx,
-                &message_statement(message_id, None),
-                json!({
-                    "project": message.project,
-                    "thread": thread_id,
-                    "actor": caller.name,
-                    "to": message.to,
-                    "kind": message.kind.as_str(),
-                    "body": message.body,
-                    "at": now,
-                }),
-            )
-            .await?;
-            self.audit(
-                &tx,
-                caller,
-                now,
-                op::POST,
-                record("message", message_id),
-                MESSAGE_FIELDS,
-            )
-            .await?;
-            Ok(message)
-        }
-        .await;
-        finish(tx, written).await
+        self.write(|db| async move {
+            let thread_id = self.ids.next('t');
+            let message_id = self.ids.next('m');
+            let now = now_ms();
+            let thread = thread_record(caller, &thread_id, new, now);
+            let message = Outgoing {
+                thread: &thread_id,
+                to: &new.to,
+                kind: new.kind,
+                body: &new.body,
+                reply_to: None,
+            }
+            .record(caller, &message_id, now);
+            let tx = db.begin().await?;
+            let written = async {
+                let sql = thread_statement(&thread_id, new.task.as_deref());
+                run(
+                    &tx,
+                    &sql,
+                    json!({
+                        "project": thread.project,
+                        "subject": thread.subject,
+                        "task": new.task,
+                        "participants": thread.participants,
+                        "actor": caller.name,
+                        "at": now,
+                    }),
+                )
+                .await?;
+                run(
+                    &tx,
+                    &message_statement(&message_id, None),
+                    json!({
+                        "project": message.project,
+                        "thread": thread_id,
+                        "actor": caller.name,
+                        "to": message.to,
+                        "kind": message.kind.as_str(),
+                        "body": message.body,
+                        "at": now,
+                    }),
+                )
+                .await?;
+                Ok(message)
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
     }
 
     async fn insert_post(
         &self,
-        db: &Surreal<Any>,
         caller: &Caller<'_>,
         post: &Post,
-        message_id: &str,
-    ) -> Result<Message, Refusal> {
-        let tx = db.clone().begin().await?;
-        let written = async {
-            let sql = format!(
-                "SELECT {THREAD_COLUMNS} FROM thread:{} WHERE {}",
-                post.thread,
-                visible()
-            );
-            let vars = json!({ "project": caller.project, "reader": caller.name });
-            let thread = match select(&tx, &sql, vars).await?.into_iter().next() {
-                Some(row) => from_row::<Thread>(row)?,
-                None => return Err(hidden("thread", &post.thread).into()),
-            };
-            let reply_found = match post.reply_to.as_deref() {
-                None => true,
-                Some(reply) => {
-                    let sql = format!(
-                        "SELECT VALUE id FROM message:{reply} WHERE project = $project AND thread = $thread"
-                    );
-                    let vars = json!({ "project": caller.project, "thread": thread.id });
-                    select(&tx, &sql, vars).await?.len() == 1
-                }
-            };
-            let adds = check_post(caller, &thread, reply_found, post)?;
-            let now = now_ms();
-            let message = Outgoing {
-                thread: &thread.id,
-                to: &post.to,
-                kind: post.kind,
-                body: &post.body,
-                reply_to: post.reply_to.as_deref(),
-            }
-            .record(caller, message_id, now);
-            run(
-                &tx,
-                &message_statement(message_id, post.reply_to.as_deref()),
-                json!({
-                    "project": message.project,
-                    "thread": thread.id,
-                    "actor": caller.name,
-                    "to": message.to,
-                    "kind": message.kind.as_str(),
-                    "body": message.body,
-                    "reply_to": message.reply_to,
-                    "at": now,
-                }),
-            )
-            .await?;
-            self.audit(
-                &tx,
-                caller,
-                now,
-                op::POST,
-                record("message", message_id),
-                MESSAGE_FIELDS,
-            )
-            .await?;
-            if let Some(to) = &adds {
+    ) -> Result<Posted, Refusal> {
+        self.write(|db| async move {
+            let message_id = self.ids.next('m');
+            let tx = db.begin().await?;
+            let written = async {
                 let sql = format!(
-                    "UPDATE thread:{} SET participants = array::distinct(array::append(participants, $to)), updated = $at",
-                    thread.id
+                    "SELECT {THREAD_COLUMNS} FROM thread:{} WHERE {}",
+                    post.thread,
+                    visible()
                 );
-                run(&tx, &sql, json!({ "to": to, "at": now })).await?;
-                self.audit(
+                let vars = json!({ "project": caller.project, "reader": caller.name });
+                let thread = match select(&tx, &sql, vars).await?.into_iter().next() {
+                    Some(row) => from_row::<Thread>(row)?,
+                    None => return Err(hidden("thread", &post.thread).into()),
+                };
+                let reply_found = match post.reply_to.as_deref() {
+                    None => true,
+                    Some(reply) => {
+                        let sql = format!(
+                            "SELECT VALUE id FROM message:{reply} WHERE project = $project AND thread = $thread"
+                        );
+                        let vars = json!({ "project": caller.project, "thread": thread.id });
+                        select(&tx, &sql, vars).await?.len() == 1
+                    }
+                };
+                let adds = check_post(caller, &thread, reply_found, post)?;
+                let now = now_ms();
+                let message = Outgoing {
+                    thread: &thread.id,
+                    to: &post.to,
+                    kind: post.kind,
+                    body: &post.body,
+                    reply_to: post.reply_to.as_deref(),
+                }
+                .record(caller, &message_id, now);
+                run(
                     &tx,
-                    caller,
-                    now,
-                    op::ADD_PARTICIPANT,
-                    record("thread", &thread.id),
-                    &["participants", "updated"],
+                    &message_statement(&message_id, post.reply_to.as_deref()),
+                    json!({
+                        "project": message.project,
+                        "thread": thread.id,
+                        "actor": caller.name,
+                        "to": message.to,
+                        "kind": message.kind.as_str(),
+                        "body": message.body,
+                        "reply_to": message.reply_to,
+                        "at": now,
+                    }),
                 )
                 .await?;
-            } else {
-                let sql = format!("UPDATE thread:{} SET updated = $at", thread.id);
-                run(&tx, &sql, json!({ "at": now })).await?;
+                if let Some(to) = &adds {
+                    let sql = format!(
+                        "UPDATE thread:{} SET participants = array::distinct(array::append(participants, $to)), updated = $at",
+                        thread.id
+                    );
+                    run(&tx, &sql, json!({ "to": to, "at": now })).await?;
+                } else {
+                    let sql = format!("UPDATE thread:{} SET updated = $at", thread.id);
+                    run(&tx, &sql, json!({ "at": now })).await?;
+                }
+                Ok(Posted { message, added: adds })
             }
-            Ok(message)
-        }
-        .await;
-        finish(tx, written).await
+            .await;
+            finish(tx, written).await
+        })
+        .await
     }
 
     async fn load_message(
@@ -456,13 +421,13 @@ impl SurrealMail {
     /// the cursor's unique index, so the caller retries.
     async fn move_cursor(
         &self,
-        db: &Surreal<Any>,
         caller: &Caller<'_>,
         thread: &str,
         through: i64,
     ) -> Result<(), Refusal> {
-        let tx = db.clone().begin().await?;
-        let written = async {
+        self.write(|db| async move {
+            let tx = db.begin().await?;
+            let written = async {
             let sql = format!(
                 "SELECT {THREAD_COLUMNS} FROM thread:{thread} WHERE {}",
                 visible()
@@ -478,16 +443,10 @@ impl SurrealMail {
                 return Ok(());
             }
             let existed = !seen.is_empty();
-            let (sql, changed): (&str, &[&str]) = if existed {
-                (
-                    "UPDATE cursor SET seen_at = $seen WHERE project = $project AND reader = $reader AND thread = $thread",
-                    &["seen_at"],
-                )
+            let sql = if existed {
+                "UPDATE cursor SET seen_at = $seen WHERE project = $project AND reader = $reader AND thread = $thread"
             } else {
-                (
-                    "CREATE cursor SET project = $project, reader = $reader, thread = $thread, seen_at = $seen",
-                    &["project", "reader", "thread", "seen_at"],
-                )
+                "CREATE cursor SET project = $project, reader = $reader, thread = $thread, seen_at = $seen"
             };
             run(
                 &tx,
@@ -500,70 +459,58 @@ impl SurrealMail {
                 }),
             )
             .await?;
-            self.audit(
-                &tx,
-                caller,
-                now_ms(),
-                op::MARK_SEEN,
-                format!("cursor:{}/{}", caller.name, thread),
-                changed,
-            )
-            .await?;
-            Ok(())
-        }
-        .await;
-        finish(tx, written).await
+                Ok(())
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
     }
 
     async fn close_thread(
         &self,
-        db: &Surreal<Any>,
         caller: &Caller<'_>,
         thread: &str,
     ) -> Result<Thread, Refusal> {
-        let tx = db.clone().begin().await?;
-        let written = async {
-            let sql = format!(
-                "SELECT {THREAD_COLUMNS} FROM thread:{thread} WHERE {}",
-                visible()
-            );
-            let vars = json!({ "project": caller.project, "reader": caller.name });
-            let current = match select(&tx, &sql, vars).await?.into_iter().next() {
-                Some(row) => from_row::<Thread>(row)?,
-                None => return Err(hidden("thread", thread).into()),
-            };
-            if caller.name != ORCHESTRATOR {
-                return Err(MailError::Forbidden(
-                    "only orch closes threads".into(),
-                )
-                .into());
+        self.write(|db| async move {
+            let tx = db.begin().await?;
+            let written = async {
+                let sql = format!(
+                    "SELECT {THREAD_COLUMNS} FROM thread:{thread} WHERE {}",
+                    visible()
+                );
+                let vars =
+                    json!({ "project": caller.project, "reader": caller.name });
+                let current =
+                    match select(&tx, &sql, vars).await?.into_iter().next() {
+                        Some(row) => from_row::<Thread>(row)?,
+                        None => return Err(hidden("thread", thread).into()),
+                    };
+                if caller.name != ORCHESTRATOR {
+                    return Err(MailError::Forbidden(
+                        "only orch closes threads".into(),
+                    )
+                    .into());
+                }
+                if current.status == ThreadStatus::Closed {
+                    return Ok(current);
+                }
+                let now = now_ms();
+                let sql = format!(
+                    "UPDATE thread:{} SET status = 'closed', updated = $at",
+                    current.id
+                );
+                run(&tx, &sql, json!({ "at": now })).await?;
+                Ok(Thread {
+                    status: ThreadStatus::Closed,
+                    updated: now,
+                    ..current
+                })
             }
-            if current.status == ThreadStatus::Closed {
-                return Ok(current);
-            }
-            let now = now_ms();
-            let sql = format!(
-                "UPDATE thread:{} SET status = 'closed', updated = $at",
-                current.id
-            );
-            run(&tx, &sql, json!({ "at": now })).await?;
-            self.audit(
-                &tx,
-                caller,
-                now,
-                op::CLOSE,
-                record("thread", &current.id),
-                &["status", "updated"],
-            )
-            .await?;
-            Ok(Thread {
-                status: ThreadStatus::Closed,
-                updated: now,
-                ..current
-            })
-        }
-        .await;
-        finish(tx, written).await
+            .await;
+            finish(tx, written).await
+        })
+        .await
     }
 }
 
@@ -575,15 +522,9 @@ impl MailRepo for SurrealMail {
     ) -> BoxFuture<'a, Result<Message, MailError>> {
         Box::pin(async move {
             check_new_thread(&caller, &new)?;
-            let db = self.db().await?;
             let mut taken = None;
             for _ in 0..ID_TRIES {
-                let thread_id = self.ids.next('t');
-                let message_id = self.ids.next('m');
-                match self
-                    .insert_thread(&db, &caller, &new, &thread_id, &message_id)
-                    .await
-                {
+                match self.insert_thread(&caller, &new).await {
                     Ok(message) => return Ok(message),
                     Err(error) if is_taken(&error) => taken = Some(error),
                     Err(error) => return Err(self.refused(error).await),
@@ -597,15 +538,13 @@ impl MailRepo for SurrealMail {
         &'a self,
         caller: Caller<'a>,
         post: Post,
-    ) -> BoxFuture<'a, Result<Message, MailError>> {
+    ) -> BoxFuture<'a, Result<Posted, MailError>> {
         Box::pin(async move {
             check_post_input(&caller, &post)?;
-            let db = self.db().await?;
             let mut taken = None;
             for _ in 0..ID_TRIES {
-                let message_id = self.ids.next('m');
-                match self.insert_post(&db, &caller, &post, &message_id).await {
-                    Ok(message) => return Ok(message),
+                match self.insert_post(&caller, &post).await {
+                    Ok(posted) => return Ok(posted),
                     Err(error) if is_taken(&error) => taken = Some(error),
                     Err(error) => return Err(self.refused(error).await),
                 }
@@ -667,10 +606,9 @@ impl MailRepo for SurrealMail {
         Box::pin(async move {
             check_thread_id(thread)?;
             check_name(caller.name, "the caller")?;
-            let db = self.db().await?;
             let mut taken = None;
             for _ in 0..ID_TRIES {
-                match self.move_cursor(&db, &caller, thread, through).await {
+                match self.move_cursor(&caller, thread, through).await {
                     Ok(()) => return Ok(()),
                     Err(error) if is_taken(&error) => taken = Some(error),
                     Err(error) => return Err(self.refused(error).await),
@@ -688,8 +626,7 @@ impl MailRepo for SurrealMail {
         Box::pin(async move {
             check_thread_id(thread)?;
             check_name(caller.name, "the caller")?;
-            let db = self.db().await?;
-            match self.close_thread(&db, &caller, thread).await {
+            match self.close_thread(&caller, thread).await {
                 Ok(thread) => Ok(thread),
                 Err(error) => Err(self.refused(error).await),
             }
@@ -762,7 +699,7 @@ fn unreadable(error: impl std::fmt::Display) -> MailError {
 /// Whether the store refused a record because the id is taken: a second
 /// record under an existing key, or a second cursor on the unique index.
 fn is_taken(refusal: &Refusal) -> bool {
-    let Refusal::Store(error) = refusal else {
+    let WriteError::Store(error) = refusal else {
         return false;
     };
     let text = error.to_string();
@@ -876,25 +813,25 @@ mod tests {
 
     #[test]
     fn a_taken_record_or_index_value_is_told_from_other_store_errors() {
-        let taken = Refusal::Store(surrealdb::Error::validation(
+        let taken = WriteError::Store(surrealdb::Error::validation(
             "Database record `thread:tabcde` already exists".into(),
             None,
         ));
-        let cursor = Refusal::Store(surrealdb::Error::validation(
+        let cursor = WriteError::Store(surrealdb::Error::validation(
             "Database index `cursor_by_reader_thread` already contains a conflicting value in another record".into(),
             None,
         ));
         for other in [
-            Refusal::Store(surrealdb::Error::validation(
+            WriteError::Store(surrealdb::Error::validation(
                 "parse error".into(),
                 None,
             )),
-            Refusal::Store(surrealdb::Error::validation(
+            WriteError::Store(surrealdb::Error::validation(
                 "Database index `thread_by_project` rebuild failed; already exists"
                     .into(),
                 None,
             )),
-            Refusal::Mail(MailError::Unconfigured),
+            WriteError::Refused(MailError::Unconfigured),
         ] {
             assert!(!is_taken(&other));
         }
@@ -902,11 +839,11 @@ mod tests {
         assert!(is_taken(&cursor));
     }
 
-    /// A round trip through the cloud: thread, message, cursor, and audit
-    /// rows. Runs only with `SURREALDB_HOST` set, in a throwaway namespace
+    /// A round trip through the cloud: thread, message, and cursor. Runs
+    /// only with `SURREALDB_HOST` set, in a throwaway namespace
     /// (`Database::throwaway`).
     #[tokio::test]
-    async fn cloud_round_trip_writes_thread_message_cursor_and_audit() {
+    async fn cloud_round_trip_writes_thread_message_and_cursor() {
         let Some((database, namespace)) = Database::throwaway("mail") else {
             eprintln!("skipping the cloud round trip: SURREALDB_HOST is unset");
             return;
@@ -963,6 +900,9 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(reply.added, None, "a reply to all participants adds none");
+        let reply = reply.message;
+        assert!(valid_mail_id('m', &reply.id), "{}", reply.id);
         assert!(mail.inbox(coder).await.unwrap().is_empty());
         let inbox = mail.inbox(orch).await.unwrap();
         assert_eq!(
@@ -987,36 +927,23 @@ mod tests {
             ThreadStatus::Closed
         );
 
+        // What the store holds: the thread, its two messages, one cursor.
         let mut response = db
-            .query("SELECT op, `record` FROM audit WHERE project = $project")
-            .bind(json!({ "project": "round-trip" }))
+            .query(
+                "SELECT count() FROM thread GROUP ALL; \
+                 SELECT count() FROM message GROUP ALL; \
+                 SELECT count() FROM cursor GROUP ALL",
+            )
             .await
             .unwrap()
             .check()
             .unwrap();
-        let audit: Vec<Value> = response.take(0).unwrap();
-        let mut rows: Vec<(String, String)> = audit
-            .iter()
-            .map(|row| {
-                (
-                    row["op"].as_str().unwrap().to_string(),
-                    row["record"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect();
-        rows.sort();
-        let mut expected: Vec<(String, String)> = [
-            ("create_thread", format!("thread:{}", first.thread)),
-            ("post", format!("message:{}", first.id)),
-            ("post", format!("message:{}", reply.id)),
-            ("mark_seen", format!("cursor:orch/{}", first.thread)),
-            ("close", format!("thread:{}", first.thread)),
-        ]
-        .into_iter()
-        .map(|(op, record)| (op.to_string(), record))
-        .collect();
-        expected.sort();
-        assert_eq!(rows, expected);
+        let mut counts = [0u64; 3];
+        for (index, count) in counts.iter_mut().enumerate() {
+            let rows: Vec<Value> = response.take(index).unwrap();
+            *count = rows[0]["count"].as_u64().unwrap();
+        }
+        assert_eq!(counts, [1, 2, 1]);
 
         if let Some(namespace) = namespace {
             let _ = db

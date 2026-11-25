@@ -1,0 +1,767 @@
+//! Tasks stored by the server: their records, history, links, and the
+//! request and response bodies shared by the CLI and server. This module
+//! defines only the wire contract; validation and storage live elsewhere.
+//!
+//! Task ids are four lowercase base32 characters. Text limits count
+//! characters, not bytes, and timestamps are milliseconds since the Unix
+//! epoch.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Longest task title, in characters.
+pub const MAX_TITLE: usize = 200;
+/// Longest task text field, in characters.
+pub const MAX_TEXT: usize = 20_000;
+/// Longest task comment, in characters.
+pub const MAX_COMMENT: usize = 4_000;
+
+/// Whether `id` has the shape of a task id: four lowercase base32
+/// characters, `a-z2-7`.
+pub fn valid_task_id(id: &str) -> bool {
+    id.len() == 4
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+}
+
+/// An enum was given a value outside its wire vocabulary.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid {field} '{value}'; expected one of: {allowed}")]
+pub struct ParseError {
+    field: &'static str,
+    value: String,
+    allowed: String,
+}
+
+macro_rules! enum_text {
+    ($enum:ident, $field:literal, { $($variant:ident => $value:literal),+ $(,)? }) => {
+        impl $enum {
+            /// Every accepted wire value, in display order.
+            pub const VALUES: &'static [&'static str] = &[$($value),+];
+
+            /// The value used in JSON and on the command line.
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $value),+
+                }
+            }
+        }
+
+        impl fmt::Display for $enum {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $enum {
+            type Err = ParseError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $($value => Ok(Self::$variant),)+
+                    _ => Err(ParseError {
+                        field: $field,
+                        value: value.to_owned(),
+                        allowed: Self::VALUES.join(", "),
+                    }),
+                }
+            }
+        }
+    };
+}
+
+/// What kind of work a task contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    Bug,
+    Feature,
+    Chore,
+    Research,
+    Maintenance,
+}
+
+enum_text!(Kind, "task kind", {
+    Bug => "bug",
+    Feature => "feature",
+    Chore => "chore",
+    Research => "research",
+    Maintenance => "maintenance",
+});
+
+/// Where a task is in its lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Status {
+    Draft,
+    Ready,
+    InProgress,
+    Approval,
+    Done,
+    Blocked,
+    Dropped,
+}
+
+enum_text!(Status, "task status", {
+    Draft => "draft",
+    Ready => "ready",
+    InProgress => "in-progress",
+    Approval => "approval",
+    Done => "done",
+    Blocked => "blocked",
+    Dropped => "dropped",
+});
+
+/// The active stage of work on a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    Implement,
+    Verify,
+    Review,
+    Fix,
+}
+
+enum_text!(Stage, "task stage", {
+    Implement => "implement",
+    Verify => "verify",
+    Review => "review",
+    Fix => "fix",
+});
+
+/// Scheduling priority; ordinary tasks default to [`P2`](Self::P2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Priority {
+    P0,
+    P1,
+    #[default]
+    P2,
+    P3,
+}
+
+enum_text!(Priority, "task priority", {
+    P0 => "p0",
+    P1 => "p1",
+    P2 => "p2",
+    P3 => "p3",
+});
+
+/// How much care a task's changes require; the default is
+/// [`Safe`](Self::Safe).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Risk {
+    #[default]
+    Safe,
+    NeedsApproval,
+    Destructive,
+}
+
+enum_text!(Risk, "task risk", {
+    Safe => "safe",
+    NeedsApproval => "needs-approval",
+    Destructive => "destructive",
+});
+
+/// How one task depends on another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinkKind {
+    Blocks,
+    Relates,
+    Duplicates,
+}
+
+enum_text!(LinkKind, "task link kind", {
+    Blocks => "blocks",
+    Relates => "relates",
+    Duplicates => "duplicates",
+});
+
+/// What a task history entry records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventKind {
+    Created,
+    Set,
+    Transition,
+    Comment,
+    Report,
+    Review,
+    Approval,
+    Remark,
+}
+
+enum_text!(EventKind, "task event kind", {
+    Created => "created",
+    Set => "set",
+    Transition => "transition",
+    Comment => "comment",
+    Report => "report",
+    Review => "review",
+    Approval => "approval",
+    Remark => "remark",
+});
+
+impl EventKind {
+    /// Whether this is a human-readable event accepted by the comment
+    /// route rather than a system-generated history event.
+    pub fn is_comment(&self) -> bool {
+        matches!(
+            self,
+            Self::Comment
+                | Self::Report
+                | Self::Review
+                | Self::Approval
+                | Self::Remark
+        )
+    }
+}
+
+/// A task as stored by the server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    /// Four lowercase base32 characters; see [`valid_task_id`].
+    pub id: String,
+    /// The trusted project's id.
+    pub project: String,
+    /// At most [`MAX_TITLE`] characters.
+    pub title: String,
+    pub kind: Kind,
+    pub status: Status,
+    /// The active stage, when the task has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+    pub priority: Priority,
+    pub risk: Risk,
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// The parent task's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Where the task came from, such as a spec path or issue reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Project-relative paths the task may change.
+    pub scope: Vec<String>,
+    /// At most [`MAX_TEXT`] characters.
+    pub goal: String,
+    /// At most [`MAX_TEXT`] characters.
+    pub plan: String,
+    /// At most [`MAX_TEXT`] characters.
+    pub acceptance: String,
+    /// At most [`MAX_TEXT`] characters.
+    pub review: String,
+    /// Closing summary; absent when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Milliseconds since the Unix epoch.
+    pub created: i64,
+    /// Milliseconds since the Unix epoch.
+    pub updated: i64,
+    /// Incremented on every mutation; mutations name the version they saw.
+    pub version: u64,
+}
+
+/// One entry in a task's append-only history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskEvent {
+    pub id: String,
+    /// The task's id.
+    pub task: String,
+    /// Milliseconds since the Unix epoch.
+    pub at: i64,
+    pub actor: String,
+    pub kind: EventKind,
+    /// At most [`MAX_COMMENT`] characters; empty for system events.
+    #[serde(default)]
+    pub body: String,
+    /// Event-specific structured details; absent when null.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
+}
+
+/// A directed relationship between two tasks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    /// The source task's id.
+    pub from: String,
+    /// The related task's id.
+    pub to: String,
+    pub kind: LinkKind,
+}
+
+/// `POST /v1/tasks`: create a task. The server assigns its id, project,
+/// initial status, timestamps, and version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewTask {
+    /// At most [`MAX_TITLE`] characters.
+    pub title: String,
+    pub kind: Kind,
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default)]
+    pub risk: Risk,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub scope: Vec<String>,
+    /// At most [`MAX_TEXT`] characters.
+    #[serde(default)]
+    pub goal: String,
+    /// At most [`MAX_TEXT`] characters.
+    #[serde(default)]
+    pub plan: String,
+    /// At most [`MAX_TEXT`] characters.
+    #[serde(default)]
+    pub acceptance: String,
+}
+
+/// `GET /v1/tasks`: filters are combined with AND. Omitted filters match
+/// every task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// Only tasks updated at or after this many milliseconds since the
+    /// Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_since: Option<i64>,
+}
+
+/// Fields editable through [`SetRequest`]. An absent field leaves the
+/// stored value unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Risk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// `POST /v1/tasks/{id}/set`: apply a patch if `version` is current.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetRequest {
+    pub version: u64,
+    pub patch: TaskPatch,
+}
+
+/// `POST /v1/tasks/{id}/move`: change status and optionally the active
+/// stage if `version` is current.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoveRequest {
+    pub version: u64,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+}
+
+/// `POST /v1/tasks/{id}/comment`: append a human-readable event. Only
+/// kinds for which [`EventKind::is_comment`] is true are accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommentRequest {
+    pub kind: EventKind,
+    /// At most [`MAX_COMMENT`] characters.
+    pub body: String,
+}
+
+/// `POST /v1/tasks/{id}/link`: add or remove a link if `version` is
+/// current.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkRequest {
+    pub version: u64,
+    pub to: String,
+    pub kind: LinkKind,
+    /// Remove the relationship instead of adding it.
+    #[serde(default)]
+    pub remove: bool,
+}
+
+/// `GET /v1/tasks`: the matching tasks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskList {
+    pub tasks: Vec<Task>,
+}
+
+/// `GET /v1/tasks/{id}/events`: the task's history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskEvents {
+    pub events: Vec<TaskEvent>,
+}
+
+/// `GET /v1/tasks/{id}`: the task and its directed links.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskView {
+    pub task: Task,
+    pub links: Vec<Link>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Debug;
+
+    use serde::de::DeserializeOwned;
+
+    use super::*;
+
+    fn task() -> Task {
+        Task {
+            id: "k7f3".into(),
+            project: "0123456789abcdef".into(),
+            title: "Shared task types".into(),
+            kind: Kind::Feature,
+            status: Status::InProgress,
+            stage: Some(Stage::Implement),
+            priority: Priority::P1,
+            risk: Risk::NeedsApproval,
+            labels: vec!["api".into(), "task-store".into()],
+            assignee: Some("worker-1".into()),
+            parent: Some("a2b3".into()),
+            source: Some("specs/tracks/task-store.md".into()),
+            scope: vec!["crates/api".into()],
+            goal: "One wire format".into(),
+            plan: "Add the types and tests.".into(),
+            acceptance: "Both crates compile.".into(),
+            review: "Pending.".into(),
+            summary: "Done.".into(),
+            created: 1_700_000_000_000,
+            updated: 1_700_000_000_001,
+            version: 3,
+        }
+    }
+
+    fn empty_patch() -> TaskPatch {
+        TaskPatch {
+            title: None,
+            kind: None,
+            priority: None,
+            risk: None,
+            labels: None,
+            assignee: None,
+            parent: None,
+            source: None,
+            scope: None,
+            goal: None,
+            plan: None,
+            acceptance: None,
+            review: None,
+            summary: None,
+        }
+    }
+
+    fn round_trip<T>(value: &T)
+    where
+        T: Debug + PartialEq + Serialize + DeserializeOwned,
+    {
+        let json = serde_json::to_value(value).unwrap();
+        assert_eq!(serde_json::from_value::<T>(json).unwrap(), *value);
+    }
+
+    fn check_enum<T>(values: &[(&str, T)])
+    where
+        T: Debug + PartialEq + FromStr + fmt::Display,
+        T::Err: Debug + fmt::Display,
+    {
+        for (text, expected) in values {
+            let parsed: T = text.parse().unwrap();
+            assert_eq!(&parsed, expected);
+            assert_eq!(parsed.to_string(), *text);
+        }
+
+        let error = "unknown".parse::<T>().unwrap_err().to_string();
+        for (text, _) in values {
+            assert!(error.contains(text), "{error}");
+        }
+    }
+
+    #[test]
+    fn task_round_trips_and_omits_an_empty_summary() {
+        round_trip(&task());
+
+        let mut bare = task();
+        bare.summary.clear();
+        bare.stage = None;
+        bare.assignee = None;
+        bare.parent = None;
+        bare.source = None;
+        let json = serde_json::to_value(&bare).unwrap();
+        for field in ["summary", "stage", "assignee", "parent", "source"] {
+            assert!(json.get(field).is_none(), "{json}");
+        }
+        round_trip(&bare);
+    }
+
+    #[test]
+    fn every_request_round_trips() {
+        round_trip(&NewTask {
+            title: "A task".into(),
+            kind: Kind::Bug,
+            priority: Priority::P0,
+            risk: Risk::Destructive,
+            labels: vec!["urgent".into()],
+            parent: Some("k7f3".into()),
+            source: Some("issue-42".into()),
+            scope: vec!["src".into()],
+            goal: "Fix it.".into(),
+            plan: "Reproduce first.".into(),
+            acceptance: "The test passes.".into(),
+        });
+        round_trip(&ListQuery {
+            status: Some(Status::Ready),
+            kind: Some(Kind::Chore),
+            priority: Some(Priority::P3),
+            label: Some("api".into()),
+            assignee: Some("worker-1".into()),
+            updated_since: Some(1_700_000_000_000),
+        });
+        round_trip(&TaskPatch {
+            title: Some("Renamed".into()),
+            kind: Some(Kind::Maintenance),
+            priority: Some(Priority::P2),
+            risk: Some(Risk::Safe),
+            labels: Some(vec!["new".into()]),
+            assignee: Some("worker-2".into()),
+            parent: Some("a2b3".into()),
+            source: Some("spec".into()),
+            scope: Some(vec!["crates/api".into()]),
+            goal: Some("New goal".into()),
+            plan: Some("New plan".into()),
+            acceptance: Some("New acceptance".into()),
+            review: Some("Reviewed".into()),
+            summary: Some("Closed".into()),
+        });
+        round_trip(&SetRequest {
+            version: 3,
+            patch: TaskPatch {
+                title: Some("Renamed".into()),
+                ..empty_patch()
+            },
+        });
+        round_trip(&MoveRequest {
+            version: 3,
+            status: Status::Approval,
+            stage: Some(Stage::Review),
+        });
+        round_trip(&CommentRequest {
+            kind: EventKind::Report,
+            body: "Ready for review.".into(),
+        });
+        round_trip(&LinkRequest {
+            version: 3,
+            to: "a2b3".into(),
+            kind: LinkKind::Blocks,
+            remove: false,
+        });
+    }
+
+    #[test]
+    fn events_links_and_responses_round_trip() {
+        let event = TaskEvent {
+            id: "event-1".into(),
+            task: "k7f3".into(),
+            at: 1_700_000_000_002,
+            actor: "worker-1".into(),
+            kind: EventKind::Transition,
+            body: String::new(),
+            data: serde_json::json!({"from": "ready", "to": "in-progress"}),
+        };
+        let link = Link {
+            from: "k7f3".into(),
+            to: "a2b3".into(),
+            kind: LinkKind::Relates,
+        };
+        round_trip(&event);
+        round_trip(&link);
+        round_trip(&TaskList {
+            tasks: vec![task()],
+        });
+        round_trip(&TaskEvents {
+            events: vec![event.clone()],
+        });
+        round_trip(&TaskView {
+            task: task(),
+            links: vec![link],
+        });
+    }
+
+    #[test]
+    fn enums_parse_and_display_round_trip() {
+        check_enum(&[
+            ("bug", Kind::Bug),
+            ("feature", Kind::Feature),
+            ("chore", Kind::Chore),
+            ("research", Kind::Research),
+            ("maintenance", Kind::Maintenance),
+        ]);
+        check_enum(&[
+            ("draft", Status::Draft),
+            ("ready", Status::Ready),
+            ("in-progress", Status::InProgress),
+            ("approval", Status::Approval),
+            ("done", Status::Done),
+            ("blocked", Status::Blocked),
+            ("dropped", Status::Dropped),
+        ]);
+        check_enum(&[
+            ("implement", Stage::Implement),
+            ("verify", Stage::Verify),
+            ("review", Stage::Review),
+            ("fix", Stage::Fix),
+        ]);
+        check_enum(&[
+            ("p0", Priority::P0),
+            ("p1", Priority::P1),
+            ("p2", Priority::P2),
+            ("p3", Priority::P3),
+        ]);
+        check_enum(&[
+            ("safe", Risk::Safe),
+            ("needs-approval", Risk::NeedsApproval),
+            ("destructive", Risk::Destructive),
+        ]);
+        check_enum(&[
+            ("blocks", LinkKind::Blocks),
+            ("relates", LinkKind::Relates),
+            ("duplicates", LinkKind::Duplicates),
+        ]);
+        check_enum(&[
+            ("created", EventKind::Created),
+            ("set", EventKind::Set),
+            ("transition", EventKind::Transition),
+            ("comment", EventKind::Comment),
+            ("report", EventKind::Report),
+            ("review", EventKind::Review),
+            ("approval", EventKind::Approval),
+            ("remark", EventKind::Remark),
+        ]);
+    }
+
+    #[test]
+    fn enum_wire_names_are_kebab_case() {
+        assert_eq!(
+            serde_json::to_value(Status::InProgress).unwrap(),
+            "in-progress"
+        );
+        assert_eq!(
+            serde_json::to_value(Risk::NeedsApproval).unwrap(),
+            "needs-approval"
+        );
+        assert_eq!(
+            serde_json::from_value::<Status>(serde_json::json!("in-progress"))
+                .unwrap(),
+            Status::InProgress
+        );
+        assert_eq!(
+            serde_json::from_value::<Risk>(serde_json::json!("needs-approval"))
+                .unwrap(),
+            Risk::NeedsApproval
+        );
+    }
+
+    #[test]
+    fn optional_request_fields_have_defaults() {
+        let new: NewTask =
+            serde_json::from_str(r#"{"title":"A task","kind":"bug"}"#).unwrap();
+        assert_eq!(new.priority, Priority::P2);
+        assert_eq!(new.risk, Risk::Safe);
+        assert!(new.labels.is_empty());
+        assert!(new.parent.is_none());
+        assert!(new.source.is_none());
+        assert!(new.scope.is_empty());
+        assert!(new.goal.is_empty());
+        assert!(new.plan.is_empty());
+        assert!(new.acceptance.is_empty());
+
+        let query: ListQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_value(query).unwrap(), serde_json::json!({}));
+        let patch: TaskPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_value(patch).unwrap(), serde_json::json!({}));
+        let link: LinkRequest =
+            serde_json::from_str(r#"{"version":1,"to":"a2b3","kind":"blocks"}"#)
+                .unwrap();
+        assert!(!link.remove);
+    }
+
+    #[test]
+    fn event_body_and_data_default_to_empty_and_null() {
+        let event: TaskEvent = serde_json::from_str(
+            r#"{"id":"event-1","task":"k7f3","at":1,"actor":"orch","kind":"created"}"#,
+        )
+        .unwrap();
+        assert!(event.body.is_empty());
+        assert!(event.data.is_null());
+        let json = serde_json::to_value(event).unwrap();
+        assert_eq!(json["body"], "");
+        assert!(json.get("data").is_none(), "{json}");
+    }
+
+    #[test]
+    fn comment_kinds_are_exactly_the_human_readable_events() {
+        for kind in [
+            EventKind::Comment,
+            EventKind::Report,
+            EventKind::Review,
+            EventKind::Approval,
+            EventKind::Remark,
+        ] {
+            assert!(kind.is_comment(), "{kind}");
+        }
+        for kind in [EventKind::Created, EventKind::Set, EventKind::Transition] {
+            assert!(!kind.is_comment(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn task_ids_are_four_lowercase_base32_characters() {
+        for id in ["k7f3", "a234", "zzzz", "2222", "7777"] {
+            assert!(valid_task_id(id), "{id}");
+        }
+        for id in [
+            "", "abc", "abcde", "K7f3", "k7f-", "k7f1", "k7f8", "k7f0", "éabc",
+        ] {
+            assert!(!valid_task_id(id), "{id}");
+        }
+    }
+}

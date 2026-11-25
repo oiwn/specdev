@@ -3,9 +3,12 @@
 <!-- BEGIN specdev -->
 ## specdev
 
-This project uses **specdev** (specification-driven development). Load the
-specdev skill when starting a session, continuing from specs, or picking up a
-task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
+This project uses **specdev** (specification-driven development). The
+specdev skill is for the orchestrator or a solo agent: load it when starting a
+session, continuing from specs, or picking up a task, and always read
+`specs/overview.md` and `specs/ctx.md` before coding. A worker prompted by an
+orchestrator follows only that prompt and the `crew` skill, and
+does not load the specdev skill.
 <!-- END specdev -->
 
 ## Project

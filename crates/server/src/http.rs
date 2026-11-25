@@ -6,25 +6,32 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use specdev_api::calllog;
+use specdev_api::task::{
+    CommentRequest, LinkRequest, ListQuery, MoveRequest, NewTask, SetRequest, Task,
+    TaskEvent, TaskEvents, TaskList,
+};
 use specdev_api::trust::{self, IdentityError, Project};
 use specdev_api::v1::{
     self, CloseRequest, DecideRequest, ErrorBody, ErrorDetail, Inbox, MessageView,
-    SendRequest, Sent, ThreadView, code,
+    Reindex, SendRequest, Sent, ThreadView, code,
 };
 use tokio::sync::Notify;
 
 use crate::code::CodeError;
 use crate::database::Database;
 use crate::decide::DecideError;
+use crate::events::{EventError, Reader};
 use crate::mail::{Caller, MailError, MailRepo, NewThread, Post};
 use crate::store::Store;
+use crate::task::{TaskError, TaskRepo, TaskView, task_from_view};
+use crate::telemetry::{self, Failure, Trace};
 use crate::worker::Inference;
 
 /// Request bodies above this are refused before parsing.
@@ -41,6 +48,10 @@ pub struct App {
     pub database: Database,
     /// The mailbox: the remote store, or plain maps in the socket tests.
     pub mail: Arc<dyn MailRepo>,
+    /// Stored tasks, their history, and links in the same remote store.
+    pub tasks: Arc<dyn TaskRepo>,
+    /// Telemetry: the background reader of the event logs, and the rebuild.
+    pub events: Arc<Reader>,
     pub started: Instant,
     /// Notified by `POST /v1/shutdown`; `serve` waits on it.
     pub shutdown: Arc<Notify>,
@@ -59,6 +70,14 @@ pub fn router(app: App) -> Router {
         .route(v1::MAIL_THREAD, get(mail_thread))
         .route(v1::MAIL_INBOX, get(mail_inbox))
         .route(v1::MAIL_CLOSE, post(mail_close))
+        .route(v1::TASKS, post(task_create).get(task_list))
+        .route(v1::TASK, get(task_get))
+        .route(v1::TASK_SET, post(task_set))
+        .route(v1::TASK_MOVE, post(task_move))
+        .route(v1::TASK_COMMENT, post(task_comment))
+        .route(v1::TASK_EVENTS, get(task_history))
+        .route(v1::TASK_LINK, post(task_link))
+        .route(v1::EVENTS_REINDEX, post(events_reindex))
         .route(v1::SHUTDOWN, post(shutdown))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -188,8 +207,9 @@ impl From<JsonRejection> for ApiError {
     }
 }
 
-impl From<MailError> for ApiError {
-    fn from(error: MailError) -> Self {
+impl ApiError {
+    /// The error the API answers a failed mail operation with.
+    fn mail(error: &MailError) -> Self {
         let message = error.to_string();
         match error {
             MailError::NotFound(_) => {
@@ -209,6 +229,62 @@ impl From<MailError> for ApiError {
             MailError::Store(_) => {
                 Self::new(StatusCode::BAD_GATEWAY, code::STORE, message)
             }
+        }
+    }
+}
+
+impl From<MailError> for ApiError {
+    fn from(error: MailError) -> Self {
+        Self::mail(&error)
+    }
+}
+
+/// A mail event records the error the client got: the same status and code.
+impl From<&MailError> for Failure {
+    fn from(error: &MailError) -> Self {
+        let error = ApiError::mail(error);
+        Self {
+            status: error.status.as_u16(),
+            code: error.code,
+        }
+    }
+}
+
+impl From<TaskError> for ApiError {
+    fn from(error: TaskError) -> Self {
+        let message = error.to_string();
+        let (status, code) = match error {
+            TaskError::NotFound(_) => (StatusCode::NOT_FOUND, code::NOT_FOUND),
+            TaskError::Invalid(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            }
+            TaskError::Conflict { .. } => (StatusCode::CONFLICT, code::CONFLICT),
+            TaskError::Unconfigured => {
+                (StatusCode::SERVICE_UNAVAILABLE, code::STORE_UNCONFIGURED)
+            }
+            TaskError::Store(_) => (StatusCode::BAD_GATEWAY, code::STORE),
+        };
+        Self::new(status, code, message)
+    }
+}
+
+impl From<EventError> for ApiError {
+    fn from(error: EventError) -> Self {
+        let message = error.to_string();
+        match error {
+            EventError::Unconfigured => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::STORE_UNCONFIGURED,
+                message,
+            ),
+            EventError::Store(_) => {
+                Self::new(StatusCode::BAD_GATEWAY, code::STORE, message)
+            }
+            EventError::Read { .. } => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code::INTERNAL,
+                message,
+            ),
         }
     }
 }
@@ -256,8 +332,183 @@ fn mail_caller(app: &App, headers: &HeaderMap) -> Result<Identity, ApiError> {
     })
 }
 
+/// The actor of a task request. Unlike mail, tasks may be worked by the
+/// operator: a missing agent header names `operator`.
+fn task_actor(headers: &HeaderMap) -> Result<String, ApiError> {
+    let actor = header_text(headers, specdev_api::AGENT_HEADER)
+        .unwrap_or_else(|| specdev_api::event::OPERATOR.to_string());
+    if !v1::valid_agent(&actor) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            code::BAD_REQUEST,
+            format!("specdev-agent must match [a-z0-9-]{{1,32}}; got {actor:?}"),
+        ));
+    }
+    Ok(actor)
+}
+
+/// The project and actor every task operation is scoped to.
+#[derive(Clone, Copy)]
+struct TaskCaller<'a> {
+    project: &'a str,
+    actor: &'a str,
+}
+
+fn task_identity(
+    app: &App,
+    headers: &HeaderMap,
+) -> Result<(Project, String), ApiError> {
+    Ok((known_project(app, headers)?, task_actor(headers)?))
+}
+
+/// `?fields=a,b` on a task read. Unknown query parameters are refused rather
+/// than silently changing what a projection means.
+fn fields_param(query: Option<&str>) -> Result<Option<Vec<String>>, ApiError> {
+    let mut fields = None;
+    for (name, value) in query_pairs(query)? {
+        if name != "fields" {
+            return Err(bad_query(format!(
+                "unknown query parameter `{name}`; a task read takes `fields` only"
+            )));
+        }
+        if fields.is_some() {
+            return Err(bad_query("`fields` is given more than once"));
+        }
+        fields = Some(value.split(',').map(str::to_string).collect());
+    }
+    Ok(fields)
+}
+
+/// Parse the closed list-filter vocabulary without another dependency. A
+/// malformed query is a bad request; a value outside an enum or number is an
+/// invalid request, like the same value in a JSON body.
+fn list_query(query: Option<&str>) -> Result<ListQuery, ApiError> {
+    let mut parsed = ListQuery {
+        status: None,
+        kind: None,
+        priority: None,
+        label: None,
+        assignee: None,
+        updated_since: None,
+    };
+    for (name, value) in query_pairs(query)? {
+        match name.as_str() {
+            "status" => {
+                set_query(&mut parsed.status, parse_query(&name, &value)?, &name)?
+            }
+            "kind" => {
+                set_query(&mut parsed.kind, parse_query(&name, &value)?, &name)?
+            }
+            "priority" => {
+                set_query(&mut parsed.priority, parse_query(&name, &value)?, &name)?
+            }
+            "label" => set_query(&mut parsed.label, value, &name)?,
+            "assignee" => set_query(&mut parsed.assignee, value, &name)?,
+            "updated_since" => set_query(
+                &mut parsed.updated_since,
+                parse_query(&name, &value)?,
+                &name,
+            )?,
+            _ => {
+                return Err(bad_query(format!(
+                    "unknown query parameter `{name}`; task list takes status, kind, priority, label, assignee, or updated_since"
+                )));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn set_query<T>(
+    slot: &mut Option<T>,
+    value: T,
+    name: &str,
+) -> Result<(), ApiError> {
+    if slot.replace(value).is_some() {
+        return Err(bad_query(format!("`{name}` is given more than once")));
+    }
+    Ok(())
+}
+
+fn parse_query<T>(name: &str, value: &str) -> Result<T, ApiError>
+where
+    T: std::str::FromStr,
+    <T as std::str::FromStr>::Err: std::fmt::Display,
+{
+    value.parse().map_err(|error| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code::INVALID,
+            format!("invalid query parameter `{name}`: {error}"),
+        )
+    })
+}
+
+fn bad_query(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, code::BAD_REQUEST, message)
+}
+
+/// Query pairs, form-decoded (`+` is a space and `%XX` is a byte). Values are
+/// still validated by the repository; decoding only keeps the HTTP boundary
+/// from turning an encoded valid name into a different invalid one.
+fn query_pairs(query: Option<&str>) -> Result<Vec<(String, String)>, ApiError> {
+    let mut pairs = Vec::new();
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+    {
+        let (name, value) = pair.split_once('=').ok_or_else(|| {
+            bad_query(format!("the query `{pair}` is not `name=value`"))
+        })?;
+        pairs.push((query_decode(name)?, query_decode(value)?));
+    }
+    Ok(pairs)
+}
+
+fn query_decode(value: &str) -> Result<String, ApiError> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'+' => {
+                decoded.push(b' ');
+                at += 1;
+            }
+            b'%' => {
+                let high =
+                    bytes.get(at + 1).and_then(|byte| hex(*byte)).ok_or_else(
+                        || bad_query("a query escape is not two hex digits"),
+                    )?;
+                let low =
+                    bytes.get(at + 2).and_then(|byte| hex(*byte)).ok_or_else(
+                        || bad_query("a query escape is not two hex digits"),
+                    )?;
+                decoded.push(high * 16 + low);
+                at += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded)
+        .map_err(|_| bad_query("a query value is not UTF-8 after decoding"))
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// The inbox's `wait` query parameter, in whole seconds: `?wait=<secs>`,
-/// or none. Parsed by hand: the inbox is the only route with a query.
+/// or none. Parsed by hand, like the task routes' queries.
 fn wait_param(query: Option<&str>) -> Result<u64, ApiError> {
     let bad = |message: String| {
         ApiError::new(StatusCode::BAD_REQUEST, code::BAD_REQUEST, message)
@@ -396,11 +647,12 @@ async fn shutdown(State(app): State<App>) -> Json<v1::Shutdown> {
 async fn mail_send(
     State(app): State<App>,
     headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
     body: Result<Json<SendRequest>, JsonRejection>,
 ) -> Result<Json<Sent>, ApiError> {
     let caller = mail_caller(&app, &headers)?;
     let Json(request) = body?;
-    Ok(Json(send(&app, caller.caller(), request).await?))
+    Ok(Json(send(&app, &trace, caller.caller(), request).await?))
 }
 
 /// `GET /v1/mail/message/{id}`: the message, then seen for the reader.
@@ -408,9 +660,10 @@ async fn mail_message(
     State(app): State<App>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
 ) -> Result<Json<MessageView>, ApiError> {
     let who = mail_caller(&app, &headers)?;
-    Ok(Json(show(&app, who.caller(), &id).await?))
+    Ok(Json(show(&app, &trace, who.caller(), &id).await?))
 }
 
 /// `GET /v1/mail/thread/{id}`: the thread with what was unseen, then the
@@ -419,9 +672,10 @@ async fn mail_thread(
     State(app): State<App>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
 ) -> Result<Json<ThreadView>, ApiError> {
     let who = mail_caller(&app, &headers)?;
-    Ok(Json(read_thread(&app, who.caller(), &id).await?))
+    Ok(Json(read_thread(&app, &trace, who.caller(), &id).await?))
 }
 
 /// `GET /v1/mail/inbox`: open threads with unseen messages. With the query
@@ -449,19 +703,22 @@ async fn mail_inbox(
 async fn mail_close(
     State(app): State<App>,
     headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
     body: Result<Json<CloseRequest>, JsonRejection>,
 ) -> Result<Json<v1::Thread>, ApiError> {
     let who = mail_caller(&app, &headers)?;
     let Json(request) = body?;
     Ok(Json(
-        close_thread(&app, who.caller(), &request.thread).await?,
+        close_thread(&app, &trace, who.caller(), &request.thread).await?,
     ))
 }
 
 /// What `POST /v1/mail/send` does, once the caller is known. A message into
-/// an existing thread carries no subject or task.
+/// an existing thread carries no subject or task. Each operation leaves one
+/// event, built from what was asked and what came back.
 async fn send(
     app: &App,
+    trace: &Trace,
     caller: Caller<'_>,
     request: SendRequest,
 ) -> Result<Sent, ApiError> {
@@ -474,31 +731,33 @@ async fn send(
                 )
                 .into());
             }
-            app.mail
-                .post(
-                    caller,
-                    Post {
-                        thread,
-                        to: request.to,
-                        kind: request.kind,
-                        body: request.body,
-                        reply_to: request.reply_to,
-                    },
-                )
+            let post = Post {
+                thread,
+                to: request.to,
+                kind: request.kind,
+                body: request.body,
+                reply_to: request.reply_to,
+            };
+            // The repository takes its own copy.
+            trace
+                .recorded(app.mail.post(caller, post.clone()), |result| {
+                    telemetry::posted(&post, result)
+                })
                 .await?
+                .message
         }
         None => {
-            app.mail
-                .create_thread(
-                    caller,
-                    NewThread {
-                        to: request.to,
-                        subject: request.subject,
-                        task: request.task,
-                        kind: request.kind,
-                        body: request.body,
-                    },
-                )
+            let new = NewThread {
+                to: request.to,
+                subject: request.subject,
+                task: request.task,
+                kind: request.kind,
+                body: request.body,
+            };
+            trace
+                .recorded(app.mail.create_thread(caller, new.clone()), |result| {
+                    telemetry::created(&new, result)
+                })
                 .await?
         }
     };
@@ -511,12 +770,16 @@ async fn send(
 /// What `GET /v1/mail/message/{id}` does: the message, then seen.
 async fn show(
     app: &App,
+    trace: &Trace,
     caller: Caller<'_>,
     id: &str,
 ) -> Result<MessageView, ApiError> {
     let view = app.mail.message(caller, id).await?;
-    app.mail
-        .mark_seen(caller, &view.message.thread, view.message.created)
+    let (thread, through) = (&view.message.thread, view.message.created);
+    trace
+        .recorded(app.mail.mark_seen(caller, thread, through), |_| {
+            telemetry::seen(thread, through)
+        })
         .await?;
     Ok(view)
 }
@@ -525,12 +788,17 @@ async fn show(
 /// then the whole thread seen.
 async fn read_thread(
     app: &App,
+    trace: &Trace,
     caller: Caller<'_>,
     id: &str,
 ) -> Result<ThreadView, ApiError> {
     let view = app.mail.thread(caller, id).await?;
-    if let Some(last) = view.messages.last() {
-        app.mail.mark_seen(caller, id, last.created).await?;
+    if let Some(through) = view.messages.last().map(|message| message.created) {
+        trace
+            .recorded(app.mail.mark_seen(caller, id, through), |_| {
+                telemetry::seen(id, through)
+            })
+            .await?;
     }
     Ok(view)
 }
@@ -562,10 +830,267 @@ async fn poll_inbox(
 /// What `POST /v1/mail/close` does.
 async fn close_thread(
     app: &App,
+    trace: &Trace,
     caller: Caller<'_>,
     thread: &str,
 ) -> Result<v1::Thread, ApiError> {
-    Ok(app.mail.close(caller, thread).await?)
+    Ok(trace
+        .recorded(app.mail.close(caller, thread), |_| {
+            telemetry::closed(thread)
+        })
+        .await?)
+}
+
+/// `POST /v1/tasks`: create a draft in the trusted project.
+async fn task_create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+    body: Result<Json<NewTask>, JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    let caller = TaskCaller {
+        project: &project.id,
+        actor: &actor,
+    };
+    Ok(Json(create_task(&app, &trace, caller, request).await?))
+}
+
+/// `GET /v1/tasks`: tasks matching all supplied filters.
+async fn task_list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<TaskList>, ApiError> {
+    let (project, _) = task_identity(&app, &headers)?;
+    let query = list_query(uri.query())?;
+    Ok(Json(TaskList {
+        tasks: list_tasks(&app, &project.id, query).await?,
+    }))
+}
+
+/// `GET /v1/tasks/{id}`: the task and its links, optionally projected.
+async fn task_get(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<TaskView>, ApiError> {
+    let (project, _) = task_identity(&app, &headers)?;
+    let fields = fields_param(uri.query())?;
+    Ok(Json(
+        get_task(&app, &project.id, &id, fields.as_deref()).await?,
+    ))
+}
+
+/// `POST /v1/tasks/{id}/set`: patch fields at the supplied version.
+async fn task_set(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+    body: Result<Json<SetRequest>, JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    let caller = TaskCaller {
+        project: &project.id,
+        actor: &actor,
+    };
+    Ok(Json(set_fields(&app, &trace, caller, &id, request).await?))
+}
+
+/// `POST /v1/tasks/{id}/move`: change status and stage at the supplied
+/// version.
+async fn task_move(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+    body: Result<Json<MoveRequest>, JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    let caller = TaskCaller {
+        project: &project.id,
+        actor: &actor,
+    };
+    Ok(Json(transition(&app, &trace, caller, &id, request).await?))
+}
+
+/// `POST /v1/tasks/{id}/comment`: append a human-readable history entry.
+async fn task_comment(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+    body: Result<Json<CommentRequest>, JsonRejection>,
+) -> Result<Json<TaskEvent>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    let caller = TaskCaller {
+        project: &project.id,
+        actor: &actor,
+    };
+    Ok(Json(add_comment(&app, &trace, caller, &id, request).await?))
+}
+
+/// `GET /v1/tasks/{id}/events`: the task's history, oldest first.
+async fn task_history(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<TaskEvents>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    Ok(Json(TaskEvents {
+        events: history(&app, &project.id, &actor, &id).await?,
+    }))
+}
+
+/// `POST /v1/tasks/{id}/link`: add or remove a directed link. The repository
+/// returns the updated source task, not a view.
+async fn task_link(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+    body: Result<Json<LinkRequest>, JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    let caller = TaskCaller {
+        project: &project.id,
+        actor: &actor,
+    };
+    Ok(Json(change_link(&app, &trace, caller, &id, request).await?))
+}
+
+/// Create a task and record what was asked, with its id only on success.
+async fn create_task(
+    app: &App,
+    trace: &Trace,
+    caller: TaskCaller<'_>,
+    request: NewTask,
+) -> Result<Task, ApiError> {
+    Ok(trace
+        .recorded(
+            app.tasks
+                .create(caller.project, caller.actor, request.clone()),
+            |result| telemetry::task_created(&request, result),
+        )
+        .await?)
+}
+
+async fn list_tasks(
+    app: &App,
+    project: &str,
+    query: ListQuery,
+) -> Result<Vec<Task>, ApiError> {
+    Ok(app.tasks.list(project, query).await?)
+}
+
+async fn get_task(
+    app: &App,
+    project: &str,
+    id: &str,
+    fields: Option<&[String]>,
+) -> Result<TaskView, ApiError> {
+    Ok(app.tasks.get(project, id, fields).await?)
+}
+
+async fn set_fields(
+    app: &App,
+    trace: &Trace,
+    caller: TaskCaller<'_>,
+    id: &str,
+    request: SetRequest,
+) -> Result<Task, ApiError> {
+    Ok(trace
+        .recorded(
+            app.tasks.update_fields(
+                caller.project,
+                caller.actor,
+                id,
+                request.clone(),
+            ),
+            |result| telemetry::task_set(id, &request, result),
+        )
+        .await?)
+}
+
+/// Read the origin for telemetry, then perform the versioned move. The mutex
+/// only carries that origin from the read to the event builder; it keeps the
+/// operation future `Send` without making the read a second recorded write.
+async fn transition(
+    app: &App,
+    trace: &Trace,
+    caller: TaskCaller<'_>,
+    id: &str,
+    request: MoveRequest,
+) -> Result<Task, ApiError> {
+    let before = std::sync::Mutex::new(None);
+    let operation = async {
+        let view = app.tasks.get(caller.project, id, None).await?;
+        *before.lock().unwrap() = Some(task_from_view(view)?);
+        app.tasks
+            .transition(caller.project, caller.actor, id, request.clone())
+            .await
+    };
+    Ok(trace
+        .recorded(operation, |result| {
+            let before = before.lock().unwrap();
+            telemetry::task_transition(id, before.as_ref(), &request, result)
+        })
+        .await?)
+}
+
+async fn add_comment(
+    app: &App,
+    trace: &Trace,
+    caller: TaskCaller<'_>,
+    id: &str,
+    request: CommentRequest,
+) -> Result<TaskEvent, ApiError> {
+    Ok(trace
+        .recorded(
+            app.tasks
+                .comment(caller.project, caller.actor, id, request.clone()),
+            |result| telemetry::task_comment(id, &request, result),
+        )
+        .await?)
+}
+
+async fn history(
+    app: &App,
+    project: &str,
+    actor: &str,
+    id: &str,
+) -> Result<Vec<TaskEvent>, ApiError> {
+    Ok(app.tasks.events(project, actor, id).await?)
+}
+
+async fn change_link(
+    app: &App,
+    trace: &Trace,
+    caller: TaskCaller<'_>,
+    id: &str,
+    request: LinkRequest,
+) -> Result<Task, ApiError> {
+    Ok(trace
+        .recorded(
+            app.tasks
+                .link(caller.project, caller.actor, id, request.clone()),
+            |result| telemetry::task_link(id, &request, result),
+        )
+        .await?)
+}
+
+/// `POST /v1/events/reindex`: rebuild the event table from the JSONL
+/// files. Anyone who can reach the user-only socket may ask: the table is
+/// a copy of the files, and rebuilding it changes no result.
+async fn events_reindex(State(app): State<App>) -> Result<Json<Reindex>, ApiError> {
+    Ok(Json(app.events.reindex().await?))
 }
 
 async fn not_found() -> ApiError {
@@ -584,19 +1109,22 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 /// One tracing line per request: method, path, status, and time; bodies and
-/// the root header stay out of it. The full request (body included) goes to
-/// the user-only call log instead (`specdev_api::calllog`).
+/// the root header stay out of it. One `server.request` event goes to the
+/// log files (`specdev_api::calllog`) with the request's size, never its
+/// body. The trace every event of the request shares rides in the request's
+/// extensions, for the mail routes to write through.
 async fn log(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let started = Instant::now();
-    let ts_ms = calllog::now_ms();
     let logging = calllog::enabled();
-    let root = header_text(request.headers(), specdev_api::ROOT_HEADER);
-    let session = header_text(request.headers(), calllog::SESSION_HEADER)
-        .or_else(|| root.clone());
+    let trace = if logging {
+        Trace::start(request.headers())
+    } else {
+        Trace::silent()
+    };
+    let mark = trace.mark();
 
-    let (request, body) = if logging {
+    let (mut request, body_bytes) = if logging {
         let (parts, body) = request.into_parts();
         let Ok(bytes) = axum::body::to_bytes(body, BODY_LIMIT).await else {
             return ApiError::new(
@@ -606,12 +1134,12 @@ async fn log(request: Request, next: Next) -> Response {
             )
             .into_response();
         };
-        let text = (!bytes.is_empty())
-            .then(|| String::from_utf8_lossy(&bytes).into_owned());
-        (Request::from_parts(parts, Body::from(bytes)), text)
+        let size = (!bytes.is_empty()).then(|| bytes.len());
+        (Request::from_parts(parts, Body::from(bytes)), size)
     } else {
         (request, None)
     };
+    request.extensions_mut().insert(trace.clone());
 
     let mut response = next.run(request).await;
     let status = response.status();
@@ -619,56 +1147,62 @@ async fn log(request: Request, next: Next) -> Response {
         %method,
         path,
         status = status.as_u16(),
-        ms = started.elapsed().as_millis() as u64,
+        ms = mark.elapsed(),
         "request"
     );
     if !logging {
         return response;
     }
-    let mut error = None;
+    // The code of a failure, off the response the client gets unchanged.
+    let mut error_code = None;
     if status.is_client_error() || status.is_server_error() {
         let (parts, body) = response.into_parts();
         let bytes = axum::body::to_bytes(body, usize::MAX)
             .await
             .unwrap_or_default();
-        error = Some(match serde_json::from_slice::<ErrorBody>(&bytes) {
-            Ok(ErrorBody { error }) => error.message,
-            Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
-        });
+        error_code = serde_json::from_slice::<ErrorBody>(&bytes)
+            .ok()
+            .map(|ErrorBody { error }| error.code);
         response = Response::from_parts(parts, Body::from(bytes));
     }
-    let record = calllog::ServerCall {
-        source: "server",
-        ts_ms,
-        ms: started.elapsed().as_millis() as u64,
-        version: env!("CARGO_PKG_VERSION").into(),
-        session,
-        root,
-        method: method.to_string(),
-        path,
-        status: status.as_u16(),
-        request: body,
-        error,
-    };
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = calllog::append(&record) {
-            tracing::warn!(%error, "call log not written");
-        }
-    });
+    trace.request(
+        mark,
+        method.as_str(),
+        &path,
+        status.as_u16(),
+        body_bytes,
+        error_code.as_deref(),
+    );
     response
 }
 
 #[cfg(test)]
 mod tests {
     use axum::http::HeaderValue;
+    use serde_json::json;
+    use specdev_api::event::{Kind as TelemetryKind, Outcome};
+    use specdev_api::task::{
+        CommentRequest, EventKind, Kind, LinkKind, LinkRequest, ListQuery,
+        MoveRequest, NewTask, Priority, Risk, SetRequest, Stage, Status, TaskPatch,
+    };
     use specdev_api::v1::{MessageKind, ThreadStatus};
     use surrealdb::Surreal;
     use surrealdb::engine::any::Any;
 
     use super::*;
+    use crate::events::SurrealEvents;
     use crate::mail::SurrealMail;
+    use crate::task::SurrealTasks;
     use crate::testkit::scenario;
     use crate::worker::Config;
+
+    /// A reader over no files, for routes that need none.
+    fn no_events() -> Arc<Reader> {
+        Arc::new(Reader::new(
+            Arc::new(SurrealEvents::new(Database::unconfigured())),
+            std::path::PathBuf::new(),
+        ))
+    }
 
     /// A named agent of the test project.
     fn who(name: &'static str) -> Caller<'static> {
@@ -676,6 +1210,11 @@ mod tests {
             project: "project",
             name,
         }
+    }
+
+    /// A trace that writes nowhere, for calls that only look at the result.
+    fn quiet() -> Trace {
+        Trace::silent()
     }
 
     /// A request that starts a thread.
@@ -691,6 +1230,66 @@ mod tests {
         }
     }
 
+    fn task_who(name: &'static str) -> TaskCaller<'static> {
+        TaskCaller {
+            project: "project",
+            actor: name,
+        }
+    }
+
+    fn task_new(title: &str, label: &str) -> NewTask {
+        NewTask {
+            title: title.into(),
+            kind: Kind::Feature,
+            priority: Priority::P2,
+            risk: Risk::Safe,
+            labels: vec![label.into()],
+            parent: None,
+            source: None,
+            scope: vec!["crates/server".into()],
+            goal: String::new(),
+            plan: String::new(),
+            acceptance: String::new(),
+        }
+    }
+
+    fn task_query() -> ListQuery {
+        ListQuery {
+            status: None,
+            kind: None,
+            priority: None,
+            label: None,
+            assignee: None,
+            updated_since: None,
+        }
+    }
+
+    fn empty_patch() -> TaskPatch {
+        TaskPatch {
+            title: None,
+            kind: None,
+            priority: None,
+            risk: None,
+            labels: None,
+            assignee: None,
+            parent: None,
+            source: None,
+            scope: None,
+            goal: None,
+            plan: None,
+            acceptance: None,
+            review: None,
+            summary: None,
+        }
+    }
+
+    fn assert_unconfigured(error: ApiError) {
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::SERVICE_UNAVAILABLE, code::STORE_UNCONFIGURED)
+        );
+    }
+
     async fn app(mail: Arc<dyn MailRepo>) -> App {
         let (inference, _worker) = Inference::spawn(Config {
             capacity: 8,
@@ -702,16 +1301,25 @@ mod tests {
             store: Store::default(),
             database: Database::unconfigured(),
             mail,
+            tasks: Arc::new(SurrealTasks::new(Database::unconfigured())),
+            events: no_events(),
             started: Instant::now(),
             shutdown: Arc::new(Notify::new()),
         }
     }
 
-    /// An app whose mailbox is a fresh SurrealDB in memory.
+    /// An app whose mailbox and task repository share a fresh SurrealDB in
+    /// memory with both schemas applied.
     async fn memory_app() -> App {
-        let db: Surreal<Any> =
-            crate::testkit::memory_db(crate::testkit::MAIL_SCHEMA).await;
-        app(Arc::new(SurrealMail::on(db))).await
+        let schema = format!(
+            "{}\n{}",
+            crate::testkit::MAIL_SCHEMA,
+            crate::testkit::TASK_SCHEMA
+        );
+        let db: Surreal<Any> = crate::testkit::memory_db(&schema).await;
+        let mut app = app(Arc::new(SurrealMail::on(db.clone()))).await;
+        app.tasks = Arc::new(SurrealTasks::on(db));
+        app
     }
 
     #[test]
@@ -735,6 +1343,123 @@ mod tests {
             (StatusCode::BAD_REQUEST, code::BAD_REQUEST)
         );
         assert!(invalid.message.contains("[a-z0-9-]"), "{}", invalid.message);
+    }
+
+    #[test]
+    fn the_task_actor_defaults_to_operator_and_is_validated_when_present() {
+        let headers = HeaderMap::new();
+        assert_eq!(task_actor(&headers).unwrap(), "operator");
+
+        let mut headers = headers;
+        headers.insert(
+            specdev_api::AGENT_HEADER,
+            HeaderValue::from_static("worker-1"),
+        );
+        assert_eq!(task_actor(&headers).unwrap(), "worker-1");
+
+        headers.insert(
+            specdev_api::AGENT_HEADER,
+            HeaderValue::from_static("Worker 1"),
+        );
+        let error = task_actor(&headers).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::BAD_REQUEST, code::BAD_REQUEST)
+        );
+    }
+
+    #[test]
+    fn task_queries_decode_filters_and_refuse_bad_shapes() {
+        let query = list_query(Some(
+            "status=in-progress&kind=feature&priority=p1&label=api&assignee=worker%2D1&updated_since=42",
+        ))
+        .unwrap();
+        assert_eq!(query.status, Some(Status::InProgress));
+        assert_eq!(query.kind, Some(Kind::Feature));
+        assert_eq!(query.priority, Some(Priority::P1));
+        assert_eq!(query.label.as_deref(), Some("api"));
+        assert_eq!(query.assignee.as_deref(), Some("worker-1"));
+        assert_eq!(query.updated_since, Some(42));
+        assert_eq!(list_query(None).unwrap(), task_query());
+        assert_eq!(list_query(Some("")).unwrap(), task_query());
+
+        for bad in ["status", "status=draft&status=ready", "last=3", "label=%GG"] {
+            let error = list_query(Some(bad)).unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::BAD_REQUEST, code::BAD_REQUEST),
+                "{bad}"
+            );
+        }
+        for bad in [
+            "status=nope",
+            "kind=nope",
+            "priority=p9",
+            "updated_since=no",
+        ] {
+            let error = list_query(Some(bad)).unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID),
+                "{bad}"
+            );
+        }
+
+        assert_eq!(fields_param(None).unwrap(), None);
+        assert_eq!(fields_param(Some("")).unwrap(), None);
+        assert_eq!(
+            fields_param(Some("fields=id%2Ctitle")).unwrap(),
+            Some(vec!["id".to_string(), "title".to_string()])
+        );
+        for bad in ["fields", "fields=id&fields=title", "other=id"] {
+            let error = fields_param(Some(bad)).unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::BAD_REQUEST, code::BAD_REQUEST),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_failures_map_to_statuses_codes_and_the_current_version() {
+        for (error, status, expected) in [
+            (
+                TaskError::NotFound("a234".into()),
+                StatusCode::NOT_FOUND,
+                code::NOT_FOUND,
+            ),
+            (
+                TaskError::Invalid("x".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code::INVALID,
+            ),
+            (
+                TaskError::Conflict { current: 7 },
+                StatusCode::CONFLICT,
+                code::CONFLICT,
+            ),
+            (
+                TaskError::Unconfigured,
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::STORE_UNCONFIGURED,
+            ),
+            (
+                TaskError::Store("x".into()),
+                StatusCode::BAD_GATEWAY,
+                code::STORE,
+            ),
+        ] {
+            let api: ApiError = error.into();
+            assert_eq!((api.status, api.code), (status, expected));
+            if expected == code::CONFLICT {
+                assert!(
+                    api.message.contains("current version 7"),
+                    "{}",
+                    api.message
+                );
+            }
+        }
     }
 
     #[test]
@@ -798,10 +1523,390 @@ mod tests {
     }
 
     #[test]
+    fn the_task_flow_runs_through_the_repository_and_records_every_write() {
+        scenario(async {
+            let app = memory_app().await;
+            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let trace = Trace::captured(
+                "worker-1",
+                "rm4k7f3a2q9",
+                Some(specdev_api::event::Project {
+                    id: "0123456789abcdef".into(),
+                    name: "project".into(),
+                }),
+                kept.clone(),
+            );
+            let caller = task_who("worker-1");
+
+            let created = create_task(
+                &app,
+                &trace,
+                caller,
+                task_new("Private task title", "api"),
+            )
+            .await
+            .unwrap();
+            assert!(specdev_api::task::valid_task_id(&created.id));
+            assert_eq!(created.project, "project");
+            assert_eq!((created.status, created.version), (Status::Draft, 1));
+
+            let view = get_task(&app, caller.project, &created.id, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                view.task,
+                serde_json::to_value(&created)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            );
+            assert!(view.links.is_empty());
+
+            let other =
+                create_task(&app, &trace, caller, task_new("Other task", "cli"))
+                    .await
+                    .unwrap();
+            let listed = list_tasks(
+                &app,
+                caller.project,
+                ListQuery {
+                    label: Some("api".into()),
+                    ..task_query()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0], created);
+
+            let patch = TaskPatch {
+                title: Some("Renamed".into()),
+                labels: Some(vec!["api".into(), "server".into()]),
+                assignee: Some("worker-2".into()),
+                ..empty_patch()
+            };
+            let set = set_fields(
+                &app,
+                &trace,
+                caller,
+                &created.id,
+                SetRequest {
+                    version: created.version,
+                    patch: patch.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(set.version, 2);
+            assert_eq!(set.title, "Renamed");
+            assert_eq!(set.labels, ["api", "server"]);
+            assert_eq!(set.assignee.as_deref(), Some("worker-2"));
+
+            let stale = set_fields(
+                &app,
+                &trace,
+                caller,
+                &created.id,
+                SetRequest {
+                    version: created.version,
+                    patch,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (stale.status, stale.code),
+                (StatusCode::CONFLICT, code::CONFLICT)
+            );
+            assert!(
+                stale.message.contains("current version 2"),
+                "{}",
+                stale.message
+            );
+
+            let moved = transition(
+                &app,
+                &trace,
+                caller,
+                &created.id,
+                MoveRequest {
+                    version: set.version,
+                    status: Status::InProgress,
+                    stage: Some(Stage::Implement),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(moved.version, 3);
+            assert_eq!(moved.status, Status::InProgress);
+            assert_eq!(moved.stage, Some(Stage::Implement));
+
+            let comment = add_comment(
+                &app,
+                &trace,
+                caller,
+                &created.id,
+                CommentRequest {
+                    kind: EventKind::Report,
+                    body: "a private report".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(comment.task, created.id);
+            assert_eq!(comment.kind, EventKind::Report);
+            let after_comment = get_task(&app, caller.project, &created.id, None)
+                .await
+                .unwrap();
+            assert_eq!(after_comment.task["version"], 3);
+
+            let events = history(&app, caller.project, caller.actor, &created.id)
+                .await
+                .unwrap();
+            let kinds: Vec<EventKind> =
+                events.iter().map(|event| event.kind).collect();
+            assert_eq!(
+                kinds,
+                [
+                    EventKind::Created,
+                    EventKind::Set,
+                    EventKind::Transition,
+                    EventKind::Report,
+                ]
+            );
+            assert_eq!(events[3].body, "a private report");
+
+            let linked = change_link(
+                &app,
+                &trace,
+                caller,
+                &created.id,
+                LinkRequest {
+                    version: moved.version,
+                    to: other.id.clone(),
+                    kind: LinkKind::Relates,
+                    remove: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(linked.version, 4);
+            let linked_view = get_task(&app, caller.project, &created.id, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                linked_view.links,
+                [specdev_api::task::Link {
+                    from: created.id.clone(),
+                    to: other.id,
+                    kind: LinkKind::Relates,
+                }]
+            );
+
+            let fields = vec!["id".to_string(), "title".to_string()];
+            let projected =
+                get_task(&app, caller.project, &created.id, Some(&fields))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                projected.task,
+                json!({"id": created.id, "title": "Renamed"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            );
+            assert_eq!(projected.links, linked_view.links);
+            let invalid = get_task(
+                &app,
+                caller.project,
+                &created.id,
+                Some(&["short".into()]),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (invalid.status, invalid.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+
+            let events = kept.lock().unwrap();
+            let endings: Vec<_> = events
+                .iter()
+                .map(|event| {
+                    (event.kind, event.outcome, event.error_code.as_deref())
+                })
+                .collect();
+            assert_eq!(
+                endings,
+                [
+                    (TelemetryKind::TaskCreate, Outcome::Ok, None),
+                    (TelemetryKind::TaskCreate, Outcome::Ok, None),
+                    (TelemetryKind::TaskSet, Outcome::Ok, None),
+                    (
+                        TelemetryKind::TaskSet,
+                        Outcome::Refused,
+                        Some(code::CONFLICT)
+                    ),
+                    (TelemetryKind::TaskTransition, Outcome::Ok, None),
+                    (TelemetryKind::TaskComment, Outcome::Ok, None),
+                    (TelemetryKind::TaskLink, Outcome::Ok, None),
+                ]
+            );
+            for event in events.iter() {
+                assert_eq!(
+                    (event.actor.as_str(), event.request.as_str()),
+                    ("worker-1", "rm4k7f3a2q9")
+                );
+                assert_eq!(
+                    serde_json::to_value(&event.project).unwrap(),
+                    json!({"id": "0123456789abcdef", "name": "project"})
+                );
+                let line = serde_json::to_string(event).unwrap();
+                assert!(
+                    !line.contains("Private task title")
+                        && !line.contains("a private report"),
+                    "{line}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn without_a_store_every_task_route_says_so_and_writes_record_errors() {
+        scenario(async {
+            let app =
+                app(Arc::new(SurrealMail::new(Database::unconfigured()))).await;
+            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let trace =
+                Trace::captured("worker-1", "rm4k7f3a2q9", None, kept.clone());
+            let caller = task_who("worker-1");
+
+            assert_unconfigured(
+                get_task(&app, caller.project, "a234", None)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_unconfigured(
+                list_tasks(&app, caller.project, task_query())
+                    .await
+                    .unwrap_err(),
+            );
+            assert_unconfigured(
+                history(&app, caller.project, caller.actor, "a234")
+                    .await
+                    .unwrap_err(),
+            );
+
+            assert_unconfigured(
+                create_task(
+                    &app,
+                    &trace,
+                    caller,
+                    task_new("Private task title", "api"),
+                )
+                .await
+                .unwrap_err(),
+            );
+            assert_unconfigured(
+                set_fields(
+                    &app,
+                    &trace,
+                    caller,
+                    "a234",
+                    SetRequest {
+                        version: 1,
+                        patch: TaskPatch {
+                            title: Some("Renamed".into()),
+                            ..empty_patch()
+                        },
+                    },
+                )
+                .await
+                .unwrap_err(),
+            );
+            assert_unconfigured(
+                transition(
+                    &app,
+                    &trace,
+                    caller,
+                    "a234",
+                    MoveRequest {
+                        version: 1,
+                        status: Status::InProgress,
+                        stage: Some(Stage::Implement),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            );
+            assert_unconfigured(
+                add_comment(
+                    &app,
+                    &trace,
+                    caller,
+                    "a234",
+                    CommentRequest {
+                        kind: EventKind::Report,
+                        body: "a private report".into(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            );
+            assert_unconfigured(
+                change_link(
+                    &app,
+                    &trace,
+                    caller,
+                    "a234",
+                    LinkRequest {
+                        version: 1,
+                        to: "b234".into(),
+                        kind: LinkKind::Relates,
+                        remove: false,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            );
+
+            let events = kept.lock().unwrap();
+            let kinds: Vec<TelemetryKind> =
+                events.iter().map(|event| event.kind).collect();
+            assert_eq!(
+                kinds,
+                [
+                    TelemetryKind::TaskCreate,
+                    TelemetryKind::TaskSet,
+                    TelemetryKind::TaskTransition,
+                    TelemetryKind::TaskComment,
+                    TelemetryKind::TaskLink,
+                ]
+            );
+            for event in events.iter() {
+                assert_eq!(event.outcome, Outcome::Error);
+                assert_eq!(
+                    event.error_code.as_deref(),
+                    Some(code::STORE_UNCONFIGURED)
+                );
+                let line = serde_json::to_string(event).unwrap();
+                assert!(
+                    !line.contains("Private task title")
+                        && !line.contains("a private report"),
+                    "{line}"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn the_mail_flow_runs_through_the_repository() {
         scenario(async {
             let app = memory_app().await;
-            let sent = send(&app, who("orch"), prompt("go")).await.unwrap();
+            let sent = send(&app, &quiet(), who("orch"), prompt("go"))
+                .await
+                .unwrap();
             assert_eq!((sent.id.len(), sent.thread.len()), (6, 6));
             assert_eq!(
                 (sent.id.as_bytes()[0], sent.thread.as_bytes()[0]),
@@ -811,6 +1916,7 @@ mod tests {
             // A reply into the thread, to its sender.
             let reply = send(
                 &app,
+                &quiet(),
                 who("coder"),
                 SendRequest {
                     to: "orch".into(),
@@ -829,6 +1935,7 @@ mod tests {
             // A message into a thread takes no subject or task.
             let error = send(
                 &app,
+                &quiet(),
                 who("coder"),
                 SendRequest {
                     thread: Some(sent.thread.clone()),
@@ -857,14 +1964,16 @@ mod tests {
                     .len(),
                 1
             );
-            let shown = show(&app, who("coder"), &sent.id).await.unwrap();
+            let shown = show(&app, &quiet(), who("coder"), &sent.id).await.unwrap();
             assert_eq!((shown.count, shown.thread.subject.as_str()), (2, "Unit 2"));
             assert_eq!(shown.message.id, sent.id);
             let inbox = poll_inbox(&app, who("coder"), 0).await.unwrap();
             assert!(inbox.threads.is_empty(), "the only message was orch's");
 
             // Reading a thread moves its cursor.
-            let view = read_thread(&app, who("orch"), &sent.thread).await.unwrap();
+            let view = read_thread(&app, &quiet(), who("orch"), &sent.thread)
+                .await
+                .unwrap();
             assert_eq!(view.unseen, [reply.id.as_str()]);
             assert!(
                 poll_inbox(&app, who("orch"), 0)
@@ -876,28 +1985,29 @@ mod tests {
 
             // Rights: hidden, then forbidden, then closed.
             assert_eq!(
-                show(&app, who("stranger"), &sent.id)
+                show(&app, &quiet(), who("stranger"), &sent.id)
                     .await
                     .unwrap_err()
                     .status,
                 StatusCode::NOT_FOUND
             );
             assert_eq!(
-                read_thread(&app, who("stranger"), &sent.thread)
+                read_thread(&app, &quiet(), who("stranger"), &sent.thread)
                     .await
                     .unwrap_err()
                     .status,
                 StatusCode::NOT_FOUND
             );
             assert_eq!(
-                close_thread(&app, who("coder"), &sent.thread)
+                close_thread(&app, &quiet(), who("coder"), &sent.thread)
                     .await
                     .unwrap_err()
                     .status,
                 StatusCode::FORBIDDEN
             );
-            let closed =
-                close_thread(&app, who("orch"), &sent.thread).await.unwrap();
+            let closed = close_thread(&app, &quiet(), who("orch"), &sent.thread)
+                .await
+                .unwrap();
             assert_eq!(closed.status, ThreadStatus::Closed);
             assert_eq!(closed.participants, ["orch", "coder"]);
         });
@@ -923,7 +2033,9 @@ mod tests {
             });
             tokio::time::sleep(Duration::from_millis(1_300)).await;
             assert!(!poll.is_finished(), "nothing new yet");
-            send(&app, who("orch"), prompt("wake up")).await.unwrap();
+            send(&app, &quiet(), who("orch"), prompt("wake up"))
+                .await
+                .unwrap();
             let inbox = poll.await.unwrap();
             let waited = started.elapsed();
             assert_eq!(inbox.threads.len(), 1);
@@ -944,24 +2056,252 @@ mod tests {
     }
 
     #[test]
+    fn every_mail_operation_leaves_one_event_with_what_was_asked() {
+        use specdev_api::event::{Kind, Outcome};
+        scenario(async {
+            let app = memory_app().await;
+            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let trace = |actor: &str| {
+                Trace::captured(
+                    actor,
+                    "rm4k7f3a2q9",
+                    Some(specdev_api::event::Project {
+                        id: "0123456789abcdef".into(),
+                        name: "project".into(),
+                    }),
+                    kept.clone(),
+                )
+            };
+            // A message into `thread`.
+            let into = |thread: &str, to: &str, body: &str, kind: MessageKind| {
+                SendRequest {
+                    to: to.into(),
+                    body: body.into(),
+                    kind,
+                    thread: Some(thread.into()),
+                    subject: String::new(),
+                    task: None,
+                    reply_to: None,
+                }
+            };
+
+            let sent = send(
+                &app,
+                &trace("orch"),
+                who("orch"),
+                prompt("implement unit 2"),
+            )
+            .await
+            .unwrap();
+            let shown = show(&app, &trace("coder"), who("coder"), &sent.id)
+                .await
+                .unwrap();
+            let reply = send(
+                &app,
+                &trace("coder"),
+                who("coder"),
+                SendRequest {
+                    reply_to: Some(sent.id.clone()),
+                    ..into(&sent.thread, "orch", "done", MessageKind::Report)
+                },
+            )
+            .await
+            .unwrap();
+            let question = send(
+                &app,
+                &trace("coder"),
+                who("coder"),
+                into(
+                    &sent.thread,
+                    "tester",
+                    "which tests?",
+                    MessageKind::Question,
+                ),
+            )
+            .await
+            .unwrap();
+            let read = read_thread(&app, &trace("orch"), who("orch"), &sent.thread)
+                .await
+                .unwrap();
+            close_thread(&app, &trace("orch"), who("orch"), &sent.thread)
+                .await
+                .unwrap();
+
+            // Refused: a participant may not close; text that is no id is
+            // no thread; a body over the cap is counted, not kept.
+            close_thread(&app, &trace("coder"), who("coder"), &sent.thread)
+                .await
+                .unwrap_err();
+            send(
+                &app,
+                &trace("orch"),
+                who("orch"),
+                into("a private thread", "coder", "x", MessageKind::Note),
+            )
+            .await
+            .unwrap_err();
+            let mut long = prompt(&"é".repeat(2_001));
+            long.subject = "a private subject".into();
+            send(&app, &trace("orch"), who("orch"), long)
+                .await
+                .unwrap_err();
+
+            // One event per operation, in order: what was asked, then how
+            // it ended.
+            let thread = sent.thread.as_str();
+            let last = read.messages.last().map(|message| message.created).unwrap();
+            let expected = vec![
+                (
+                    Kind::MailCreateThread,
+                    format!(
+                        "orch creates {thread} with {} for coder (prompt, 16 chars)",
+                        sent.id
+                    ),
+                    serde_json::json!({
+                        "thread": thread, "message": sent.id, "kind": "prompt",
+                        "body_chars": 16, "to": "coder", "subject_chars": 6,
+                    }),
+                ),
+                (
+                    Kind::MailMarkSeen,
+                    format!(
+                        "coder marks {thread} seen up to {}",
+                        shown.message.created
+                    ),
+                    serde_json::json!({"thread": thread, "through": shown.message.created}),
+                ),
+                (
+                    Kind::MailPost,
+                    format!(
+                        "coder posts {} for orch in {thread} (report, 4 chars) answering {}",
+                        reply.id, sent.id
+                    ),
+                    serde_json::json!({
+                        "thread": thread, "message": reply.id, "kind": "report",
+                        "body_chars": 4, "to": "orch", "reply_to": sent.id, "added": [],
+                    }),
+                ),
+                (
+                    Kind::MailPost,
+                    format!(
+                        "coder posts {} for tester in {thread} (question, 12 chars); adds tester",
+                        question.id
+                    ),
+                    serde_json::json!({
+                        "thread": thread, "message": question.id, "kind": "question",
+                        "body_chars": 12, "to": "tester", "added": ["tester"],
+                    }),
+                ),
+                (
+                    Kind::MailMarkSeen,
+                    format!("orch marks {thread} seen up to {last}"),
+                    serde_json::json!({"thread": thread, "through": last}),
+                ),
+                (
+                    Kind::MailClose,
+                    format!("orch closes {thread}"),
+                    serde_json::json!({"thread": thread}),
+                ),
+                (
+                    Kind::MailClose,
+                    format!("coder closes {thread} → forbidden"),
+                    serde_json::json!({"thread": thread}),
+                ),
+                (
+                    Kind::MailPost,
+                    "orch posts a message for coder (note, 1 char) → not_found".into(),
+                    serde_json::json!({
+                        "thread": "", "message": "", "kind": "note",
+                        "body_chars": 1, "to": "coder", "added": [],
+                    }),
+                ),
+                (
+                    Kind::MailCreateThread,
+                    "orch creates a thread for coder (prompt, 2001 chars) → invalid_request"
+                        .into(),
+                    serde_json::json!({
+                        "thread": "", "message": "", "kind": "prompt",
+                        "body_chars": 2001, "to": "coder", "subject_chars": 17,
+                    }),
+                ),
+            ];
+            let events = kept.lock().unwrap();
+            let actual: Vec<(Kind, String, serde_json::Value)> = events
+                .iter()
+                .map(|event| {
+                    (
+                        event.kind,
+                        event.summary.clone(),
+                        serde_json::to_value(&event.data).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected);
+
+            let endings: Vec<(Outcome, Option<String>, String)> = events
+                .iter()
+                .map(|event| {
+                    (event.outcome, event.error_code.clone(), event.actor.clone())
+                })
+                .collect();
+            assert_eq!(
+                endings,
+                [
+                    (Outcome::Ok, None, "orch".into()),
+                    (Outcome::Ok, None, "coder".into()),
+                    (Outcome::Ok, None, "coder".into()),
+                    (Outcome::Ok, None, "coder".into()),
+                    (Outcome::Ok, None, "orch".into()),
+                    (Outcome::Ok, None, "orch".into()),
+                    (Outcome::Refused, Some("forbidden".into()), "coder".into()),
+                    (Outcome::Refused, Some("not_found".into()), "orch".into()),
+                    (
+                        Outcome::Refused,
+                        Some("invalid_request".into()),
+                        "orch".into()
+                    ),
+                ]
+            );
+            let project =
+                serde_json::json!({"id": "0123456789abcdef", "name": "project"});
+            for event in events.iter() {
+                assert_eq!(
+                    (event.request.as_str(), event.session.as_str()),
+                    ("rm4k7f3a2q9", event.actor.as_str())
+                );
+                assert_eq!(serde_json::to_value(&event.project).unwrap(), project);
+                // No body, subject, or text that was no id reaches a line.
+                let line = serde_json::to_string(event).unwrap();
+                assert!(
+                    !line.contains("a private") && !line.contains("implement unit"),
+                    "{line}"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn without_a_store_every_mail_route_says_so() {
         scenario(async {
             let app =
                 app(Arc::new(SurrealMail::new(Database::unconfigured()))).await;
             let unconfigured = StatusCode::SERVICE_UNAVAILABLE;
             assert_eq!(
-                send(&app, who("orch"), prompt("go"))
+                send(&app, &quiet(), who("orch"), prompt("go"))
                     .await
                     .unwrap_err()
                     .status,
                 unconfigured
             );
             assert_eq!(
-                show(&app, who("orch"), "mabcde").await.unwrap_err().status,
+                show(&app, &quiet(), who("orch"), "mabcde")
+                    .await
+                    .unwrap_err()
+                    .status,
                 unconfigured
             );
             assert_eq!(
-                read_thread(&app, who("orch"), "tabcde")
+                read_thread(&app, &quiet(), who("orch"), "tabcde")
                     .await
                     .unwrap_err()
                     .status,
@@ -972,19 +2312,120 @@ mod tests {
                 unconfigured
             );
             assert_eq!(
-                close_thread(&app, who("orch"), "tabcde")
+                close_thread(&app, &quiet(), who("orch"), "tabcde")
                     .await
                     .unwrap_err()
                     .status,
                 unconfigured
             );
             assert_eq!(
-                send(&app, who("orch"), prompt("go"))
+                send(&app, &quiet(), who("orch"), prompt("go"))
                     .await
                     .unwrap_err()
                     .code,
                 code::STORE_UNCONFIGURED
             );
+        });
+    }
+
+    #[test]
+    fn events_failures_map_to_statuses_and_codes() {
+        let unconfigured: ApiError = EventError::Unconfigured.into();
+        assert_eq!(
+            (unconfigured.status, unconfigured.code),
+            (StatusCode::SERVICE_UNAVAILABLE, code::STORE_UNCONFIGURED)
+        );
+        assert_eq!(unconfigured.message, EventError::Unconfigured.to_string());
+        for (error, status, expected) in [
+            (
+                EventError::Store("x".into()),
+                StatusCode::BAD_GATEWAY,
+                code::STORE,
+            ),
+            (
+                EventError::Read {
+                    path: "/logs/calls-2026-11.jsonl".into(),
+                    source: std::io::Error::other("denied"),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code::INTERNAL,
+            ),
+        ] {
+            let api: ApiError = error.into();
+            assert_eq!((api.status, api.code), (status, expected));
+        }
+    }
+
+    /// The body the CLI's `events reindex` parses (`src/events.rs`).
+    #[test]
+    fn a_rebuild_is_reported_in_the_wire_shape_the_cli_reads() {
+        let report = Reindex {
+            files: 2,
+            events: 3,
+            skipped: 1944,
+            failed: 0,
+            ms: 340,
+        };
+        assert_eq!(
+            serde_json::to_value(report).unwrap(),
+            serde_json::json!({
+                "files": 2, "events": 3, "skipped": 1944, "failed": 0, "ms": 340
+            })
+        );
+    }
+
+    #[test]
+    fn reindex_without_a_store_says_so() {
+        scenario(async {
+            let app =
+                app(Arc::new(SurrealMail::new(Database::unconfigured()))).await;
+            let error = events_reindex(State(app)).await.unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::SERVICE_UNAVAILABLE, code::STORE_UNCONFIGURED)
+            );
+        });
+    }
+
+    #[test]
+    fn reindex_rebuilds_the_table_from_the_files_through_the_route() {
+        scenario(async {
+            let db = crate::testkit::memory_db(crate::testkit::EVENT_SCHEMA).await;
+            let dir = tempfile::TempDir::new().unwrap();
+            let event =
+                |id: &str| format!(r#"{{"id":"{id}","v":1,"kind":"cli.call"}}"#);
+            std::fs::write(
+                dir.path().join("calls-2026-11.jsonl"),
+                format!("{}\nnot an event\n{}\n", event("1"), event("2")),
+            )
+            .unwrap();
+            let mut app = app(Arc::new(SurrealMail::on(db.clone()))).await;
+            app.events = Arc::new(Reader::new(
+                Arc::new(SurrealEvents::on(db.clone())),
+                dir.path(),
+            ));
+
+            let counts = |report: &Reindex| {
+                (report.files, report.events, report.skipped, report.failed)
+            };
+            let Json(report) = events_reindex(State(app.clone())).await.unwrap();
+            assert_eq!(counts(&report), (1, 2, 1, 0));
+            // A rebuild starts from the files, so a stale record goes.
+            db.query("CREATE event:stale SET v = 1")
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let Json(report) = events_reindex(State(app)).await.unwrap();
+            assert_eq!(counts(&report), (1, 2, 1, 0));
+            let mut response = db
+                .query("SELECT count() FROM event GROUP ALL")
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let rows: Vec<serde_json::Value> = response.take(0).unwrap();
+            assert_eq!(rows[0]["count"], 2);
         });
     }
 }

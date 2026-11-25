@@ -1,10 +1,14 @@
-//! The file list: specs, open tasks with their status, tracks, and the
-//! read-only archive — rebuilt whenever a directory changes, so files an
-//! agent creates or archives show up without a restart.
+//! The file list: specs, open tasks with their status, tracks, cached stored
+//! tasks, and the read-only archive. Markdown is rebuilt whenever a directory
+//! changes; stored tasks come from the local snapshot and refresh separately.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use specdev_api::task::Task;
+
+use crate::issue::cache::{Cache, TaskClient};
 use crate::task::TaskStore;
 use crate::track;
 
@@ -24,6 +28,9 @@ pub struct Entry {
 pub enum Group {
     Tracks,
     Tasks,
+    Issues,
+    /// Header-only spelling for a stale snapshot; rows stay in `Issues`.
+    IssuesStale,
     Specs,
     Done,
 }
@@ -33,6 +40,8 @@ impl Group {
         match self {
             Self::Specs => "specs",
             Self::Tasks => "tasks",
+            Self::Issues => "issues",
+            Self::IssuesStale => "issues (stale)",
             Self::Tracks => "tracks",
             Self::Done => "done",
         }
@@ -44,6 +53,8 @@ impl Group {
 pub struct Browser {
     pub entries: Vec<Entry>,
     stamps: Vec<(PathBuf, (u128, u64))>,
+    /// `None` only for synthetic browsers in component tests.
+    issues: Option<Arc<Cache>>,
 }
 
 /// One row of the browser pane: a group header or a file.
@@ -60,6 +71,7 @@ impl Browser {
         Self {
             entries,
             stamps: Vec::new(),
+            issues: None,
         }
     }
 
@@ -68,12 +80,15 @@ impl Browser {
     pub fn flat(&self, show_done: bool) -> Vec<FlatItem> {
         let mut out = Vec::new();
         let mut last: Option<Group> = None;
+        let issues_stale = self.issues.as_ref().is_some_and(|cache| cache.stale);
         for entry in &self.entries {
             if last != Some(entry.group) {
-                out.push(FlatItem {
-                    group: entry.group,
-                    entry: None,
-                });
+                let group = if entry.group == Group::Issues && issues_stale {
+                    Group::IssuesStale
+                } else {
+                    entry.group
+                };
+                out.push(FlatItem { group, entry: None });
                 last = Some(entry.group);
             }
             if entry.group == Group::Done && !show_done {
@@ -88,6 +103,24 @@ impl Browser {
     }
 
     pub fn load(root: &Path) -> Self {
+        let project = crate::calllog::project(root);
+        Self::with_cache(root, Cache::load(project))
+    }
+
+    /// A browser around a particular snapshot (the TUI tests use a temp one).
+    pub(crate) fn with_cache(root: &Path, issues: Cache) -> Self {
+        let mut browser = Self {
+            entries: Vec::new(),
+            stamps: Vec::new(),
+            issues: Some(Arc::new(issues)),
+        };
+        browser.reload_files(root);
+        browser
+    }
+
+    /// Re-read only the Markdown groups, keeping the stored-task snapshot and
+    /// its freshness marker across ordinary directory reloads.
+    pub(crate) fn reload_files(&mut self, root: &Path) {
         let mut entries = Vec::new();
         let specs = root.join("specs");
         let mut stamp_dirs = vec![
@@ -118,13 +151,63 @@ impl Browser {
                 entries.push(entry(&path, Group::Tracks, None));
             }
         }
+        entries.extend(self.issue_entries());
         // Stable: files keep their order inside each group.
         entries.sort_by_key(|e| e.group);
-        let stamps = stamp_dirs
+        self.entries = entries;
+        self.stamps = stamp_dirs
             .drain(..)
             .filter_map(|d| fs::metadata(&d).ok().map(|m| (d, dir_stamp(&m))))
             .collect();
-        Self { entries, stamps }
+    }
+
+    /// Refresh stored tasks without surfacing a dialog: a failed request leaves
+    /// the rows in place and the cache marks the group stale.
+    pub(crate) fn refresh_issues(&mut self, client: &(impl TaskClient + ?Sized)) {
+        if let Some(cache) = &mut self.issues {
+            let _ = Arc::make_mut(cache).refresh(client);
+        }
+        self.entries.retain(|entry| entry.group != Group::Issues);
+        self.entries.extend(self.issue_entries());
+        self.entries.sort_by_key(|entry| entry.group);
+    }
+
+    pub(crate) fn mark_issues_stale(&mut self) {
+        if let Some(cache) = &mut self.issues {
+            Arc::make_mut(cache).stale = true;
+        }
+    }
+
+    /// The stored task behind a synthetic `issue:<id>` selection.
+    pub(crate) fn issue(&self, path: &Path) -> Option<&Task> {
+        let id = path.to_str()?.strip_prefix(ISSUE_KEY_PREFIX)?;
+        self.issues
+            .as_ref()?
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+    }
+
+    fn issue_entries(&self) -> Vec<Entry> {
+        self.issues
+            .as_ref()
+            .map(|cache| {
+                cache
+                    .tasks
+                    .iter()
+                    .map(|task| Entry {
+                        path: issue_path(&task.id),
+                        label: format!("{} {}", task.id, task.title),
+                        group: Group::Issues,
+                        status: Some(match task.stage {
+                            Some(stage) => format!("{}/{}", task.status, stage),
+                            None => task.status.to_string(),
+                        }),
+                        read_only: true,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// True when any watched directory changed since this list was built.
@@ -137,6 +220,12 @@ impl Browser {
     }
 }
 
+pub(crate) const ISSUE_KEY_PREFIX: &str = "issue:";
+
+pub(crate) fn issue_path(id: &str) -> PathBuf {
+    PathBuf::from(format!("{ISSUE_KEY_PREFIX}{id}"))
+}
+
 fn entry(
     path: &Path,
     group: Group,
@@ -147,7 +236,7 @@ fn entry(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     let status = position.map(|p| p.to_string());
-    let read_only = group == Group::Done;
+    let read_only = matches!(group, Group::Done | Group::Issues);
     Entry {
         path: path.to_path_buf(),
         label,

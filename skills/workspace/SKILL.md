@@ -22,8 +22,8 @@ description: >
         (label: "crew", focus: true, layout: Split(Right, 0.5,
             Agent(name: "orch", kind: "claude", env: { "SPECDEV_SESSION": "orch" }),
             Split(Down, 0.5,
-                Agent(name: "coder", kind: "opencode", env: { "SPECDEV_SESSION": "coder" }),
-                Agent(name: "tester", kind: "opencode", env: { "SPECDEV_SESSION": "tester" }),
+                Agent(name: "worker-1", kind: "opencode", env: { "SPECDEV_SESSION": "worker-1", "SPECDEV_AGENT": "worker-1" }),
+                Agent(name: "worker-2", kind: "opencode", env: { "SPECDEV_SESSION": "worker-2", "SPECDEV_AGENT": "worker-2" }),
             ),
         )),
         (label: "shell", layout: Shell),
@@ -55,7 +55,7 @@ description: >
 
 - `environment` reaches every pane in the file; an `Agent`'s or leaf's `env` adds to it and wins on conflicts. herdr's own `HERDR_*` variables always win.
 - **Panes or tabs opened by hand in herdr don't get it**; neither does a session built from another `.ws.ron`. If an editor falls back to `pico` or `nano`, `EDITOR` is missing there.
-- **Crew convention:** give each agent `SPECDEV_SESSION: "<its name>"`, so it knows its role (see the `crew` skill).
+- **Crew convention:** give each agent `SPECDEV_SESSION: "<its name>"`, so the call log tells its `specdev` calls apart. The name and role it works under come with each prompt instead (see the `crew` skill).
 
 ## Gotchas
 

@@ -2973,7 +2973,7 @@ fn call_log(home: &Path) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn call_log_records_whole_calls_with_prose_and_timing() {
+fn call_log_writes_one_envelope_per_call() {
     let tmp = init_tmp();
     let home = TempDir::new().unwrap();
     run_logged(tmp.path(), home.path(), &["task", "new", "x"], &[]);
@@ -2986,18 +2986,56 @@ fn call_log_records_whole_calls_with_prose_and_timing() {
     assert_eq!(code, 0, "{err}");
     let log = call_log(home.path());
     assert_eq!(log.len(), 2, "{log:?}");
-    let project = tmp.path().canonicalize().unwrap().display().to_string();
-    assert_eq!(log[0]["source"], "cli");
-    assert_eq!(log[0]["argv"], serde_json::json!(["task", "new", "x"]));
+    let project = tmp.path().canonicalize().unwrap();
+    let event = &log[0];
+    assert_eq!(event["v"], 1, "{event}");
+    assert_eq!(event["source"], "cli");
+    assert_eq!(event["kind"], "cli.call");
+    assert_eq!(event["outcome"], "ok");
+    assert!(event.get("error_code").is_none(), "{event}");
+    assert_eq!(event["actor"], "operator");
     assert_eq!(
-        log[0]["session"],
-        project.as_str(),
+        event["session"],
+        project.to_str().unwrap(),
         "falls back to the root"
     );
-    assert_eq!(log[0]["exit"], 0);
-    assert!(log[0]["ms"].is_u64() && log[0]["ts_ms"].is_u64());
-    assert!(log[0].get("error").is_none());
-    assert_eq!(log[1]["argv"][4], "why it waits", "prose kept");
+    assert_eq!(
+        event["data"]["argv"],
+        serde_json::json!(["task", "new", "x"])
+    );
+    assert_eq!(event["data"]["exit"], 0);
+    assert_eq!(event["data"]["cwd"], project.to_str().unwrap());
+    assert!(event["ms"].is_u64());
+    assert_eq!(event["summary"], "task new x");
+
+    // Nothing is trusted: the directory is its own project.
+    let id = event["project"]["id"].as_str().unwrap();
+    assert_eq!(id.len(), 16, "{event}");
+    assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(
+        event["project"]["name"],
+        project.file_name().unwrap().to_str().unwrap()
+    );
+
+    // Ids order by time, and `at` is the id's time to the millisecond.
+    let first = event["id"].as_str().unwrap();
+    let second = log[1]["id"].as_str().unwrap();
+    assert!(first.split_once('-').is_some_and(|(ms, _)| ms.len() == 13));
+    assert!(first < second, "{first} {second}");
+    let at = chrono::DateTime::parse_from_rfc3339(event["at"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(at.timestamp_millis(), first[..13].parse::<i64>().unwrap());
+    let drift =
+        (chrono::Utc::now().timestamp_millis() - at.timestamp_millis()).abs();
+    assert!(drift < 300_000, "{at}");
+
+    // Each call has its own request id: `r` and ten characters.
+    let request =
+        |event: &serde_json::Value| event["request"].as_str().unwrap().to_string();
+    assert!(request(event).starts_with('r') && request(event).len() == 11);
+    assert_ne!(request(event), request(&log[1]));
+
+    assert_eq!(log[1]["data"]["argv"][4], "why it waits", "prose kept");
     assert_eq!(log[1]["session"], "abc");
 
     let path = fs::read_dir(home.path().join("logs"))
@@ -3029,13 +3067,25 @@ fn call_log_records_refusals_and_bad_flags() {
     assert_eq!(bad, 2);
     let log = call_log(home.path());
     assert_eq!(log.len(), 3, "{log:?}");
-    assert_eq!(log[1]["exit"], 1);
-    let refusal = log[1]["error"].as_str().unwrap();
-    assert!(err.contains(refusal), "{refusal} / {err}");
-    assert_eq!(log[1]["kind"], "usage");
-    assert_eq!(log[2]["kind"], "clap");
-    assert_eq!(log[2]["exit"], 2);
-    assert!(log[2]["error"].as_str().unwrap().contains("--nope"));
+    let refusal = &log[1];
+    assert_eq!(refusal["outcome"], "refused");
+    assert_eq!(refusal["error_code"], "usage");
+    assert_eq!(refusal["data"]["exit"], 1);
+    let text = err.trim().strip_prefix("error: ").unwrap();
+    assert_eq!(
+        refusal["summary"],
+        format!("task advance x → {text}"),
+        "the refusal text is the readable line"
+    );
+    assert_eq!(log[2]["outcome"], "refused");
+    assert_eq!(log[2]["error_code"], "clap");
+    assert_eq!(log[2]["data"]["exit"], 2);
+    let summary = log[2]["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("task new --nope → ") && summary.contains("'--nope'"),
+        "{summary}"
+    );
+    assert!(!summary.contains('\n'), "one line");
 }
 
 #[test]
@@ -3068,7 +3118,7 @@ fn call_log_opt_outs_and_write_failures() {
 }
 
 #[test]
-fn call_log_keeps_decide_stdin_and_sends_the_session() {
+fn call_log_logs_stdin_as_its_length_and_sends_the_session() {
     let tmp = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
     let answer = r#"{"answers":{"q":{"probabilities":{"false":0.2,"true":0.8},"top":"true","confidence":0.6}}}"#;
@@ -3099,9 +3149,167 @@ fn call_log_keeps_decide_stdin_and_sends_the_session() {
     assert!(output.status.success());
     let sent = server.join().unwrap().remove(0);
     assert!(sent.contains("specdev-session: s1\r\n"), "{sent}");
+    assert!(sent.contains("\r\nspecdev-request: r"), "{sent}");
     let log = call_log(home.path());
     assert_eq!(log.len(), 1, "{log:?}");
-    assert_eq!(log[0]["stdin"], request);
+    let event = &log[0];
+    assert_eq!(event["data"]["stdin_chars"], request.chars().count());
+    assert_eq!(event["summary"], "decide");
+    assert!(
+        !event.to_string().contains("questions"),
+        "the request text stays out: {event}"
+    );
+}
+
+#[test]
+fn call_log_keeps_message_bodies_out() {
+    let tmp = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let sent = r#"{"id":"mxyz01","thread":"tabcde"}"#.to_string();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", sent.clone()),
+            ("200 OK", sent.clone()),
+            ("200 OK", sent),
+        ],
+    );
+    let send = |args: &[&str], stdin: &str, env: &[(&str, &str)]| {
+        let (_, err, code) = msg_with_env(tmp.path(), &socket, args, stdin, env);
+        assert_eq!(code, 0, "{err}");
+    };
+    let home = home.path().to_str().unwrap();
+    send(
+        &[
+            "msg",
+            "send",
+            "--as",
+            "coder",
+            "--to",
+            "orch",
+            "--subject",
+            "s",
+            "--body",
+            "secret words",
+        ],
+        "",
+        &[("SPECDEV_CALL_LOG", "1"), ("SPECDEV_HOME", home)],
+    );
+    send(
+        &[
+            "msg",
+            "send",
+            "--as",
+            "coder",
+            "--to=orch",
+            "--subject=s",
+            "--body=secret words",
+        ],
+        "",
+        &[("SPECDEV_CALL_LOG", "1"), ("SPECDEV_HOME", home)],
+    );
+    send(
+        &["msg", "send", "--to", "orch", "--subject", "s"],
+        "secret words\n",
+        &[
+            ("SPECDEV_CALL_LOG", "1"),
+            ("SPECDEV_HOME", home),
+            ("SPECDEV_AGENT", "coder"),
+        ],
+    );
+    // A name that isn't an agent name is not kept as the actor.
+    let (_, _, code) = msg_with_env(
+        tmp.path(),
+        &socket,
+        &["msg", "inbox", "--as", "Coder"],
+        "",
+        &[("SPECDEV_CALL_LOG", "1"), ("SPECDEV_HOME", home)],
+    );
+    assert_eq!(code, 1);
+    server.join().unwrap();
+
+    let log = call_log(Path::new(home));
+    assert_eq!(log.len(), 4, "{log:?}");
+    for event in &log {
+        assert!(!event.to_string().contains("secret"), "{event}");
+    }
+    assert_eq!(
+        log[0]["data"]["argv"],
+        serde_json::json!([
+            "msg",
+            "send",
+            "--as",
+            "coder",
+            "--to",
+            "orch",
+            "--subject",
+            "s",
+            "--body",
+            "<12 chars>",
+        ])
+    );
+    assert_eq!(log[0]["actor"], "coder", "--as names the actor");
+    assert_eq!(
+        log[0]["summary"],
+        "msg send --as coder --to orch --subject s --body <12 chars>"
+    );
+    assert_eq!(
+        log[1]["data"]["argv"],
+        serde_json::json!([
+            "msg",
+            "send",
+            "--as",
+            "coder",
+            "--to=orch",
+            "--subject=s",
+            "--body=<12 chars>",
+        ])
+    );
+    assert_eq!(
+        log[2]["data"]["argv"],
+        serde_json::json!(["msg", "send", "--to", "orch", "--subject", "s"])
+    );
+    assert_eq!(log[2]["data"]["stdin_chars"], 13);
+    assert_eq!(log[2]["actor"], "coder", "SPECDEV_AGENT names the actor");
+    assert_eq!(log[3]["actor"], "operator");
+}
+
+#[test]
+fn call_log_names_the_trusted_project_of_a_subdirectory() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir(tmp.path().join(".git")).unwrap();
+    fs::create_dir(tmp.path().join("sub")).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let sub = root.join("sub");
+    let home = TempDir::new().unwrap();
+    let version = format!("specdev {}\n", env!("CARGO_PKG_VERSION"));
+    let project = |cwd: &Path| {
+        let before = call_log(home.path()).len();
+        let (out, err, code) = run_logged(cwd, home.path(), &["--version"], &[]);
+        assert_eq!((code, out.as_str()), (0, version.as_str()), "{err}");
+        let log = call_log(home.path());
+        assert_eq!(log.len(), before + 1, "{log:?}");
+        assert_eq!(log[before]["outcome"], "ok");
+        log[before]["project"].clone()
+    };
+
+    // Nothing trusted: each directory is its own project.
+    let at_root = project(&root);
+    let at_sub = project(&sub);
+    assert_ne!(at_root["id"], at_sub["id"]);
+    assert_eq!(at_root["name"], root.file_name().unwrap().to_str().unwrap());
+
+    // Trusted: a subdirectory belongs to the root's project, as the server
+    // resolves it.
+    fs::write(
+        home.path().join("trusted.toml"),
+        format!(
+            "[[root]]\npath = \"{}\"\nadded = \"2026-11-25\"\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(project(&sub), at_root);
 }
 
 /// Run `specdev msg` against `socket` with more environment (the agent's
@@ -3389,6 +3597,78 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
 }
 
 #[test]
+fn events_reindex_posts_and_prints_what_the_server_read() {
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let report =
+        json!({"files": 2, "events": 3, "skipped": 1944, "failed": 0, "ms": 340});
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", report.to_string()), // text
+            ("200 OK", report.to_string()), // json
+        ],
+    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["events", "reindex"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "reindexed 3 events from 2 files in 340 ms; 1944 skipped, 0 failed"
+    );
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["events", "reindex", "--format", "json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        report
+    );
+
+    // One `POST` of nothing to the route the server defines.
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(
+            request.starts_with("POST /v1/events/reindex HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.ends_with("null"),
+            "the route takes no body: {request}"
+        );
+    }
+
+    // A store that is missing is reported with its code. (A second fake
+    // server needs its own directory: the first one's socket file stays.)
+    let missing = r#"{"error":{"code":"store_unconfigured","message":"the task store is unconfigured: set SURREALDB_HOST"}}"#;
+    let other = TempDir::new().unwrap();
+    let (socket, server) = fake_server(
+        other.path(),
+        vec![("503 Service Unavailable", missing.into())],
+    );
+    let (out, err, code) =
+        run_with_socket(other.path(), &socket, &["events", "reindex"], "");
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(
+        err.contains("the task store is unconfigured: set SURREALDB_HOST (store_unconfigured)"),
+        "{err}"
+    );
+    server.join().unwrap();
+
+    // No server at all: the command that starts one.
+    let (out, err, code) = run(tmp.path(), &["events", "reindex"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("specdev-server is not running"), "{err}");
+    assert!(err.contains("specdev service start"), "{err}");
+}
+
+#[test]
 fn track_new_list_show_checkpoint() {
     let project = init_tmp();
     let dir = project.path();
@@ -3596,5 +3876,872 @@ mod ws {
         let (out, err, code) = run(tmp.path(), &["ws", "down"]);
         assert_eq!(code, 0, "{err}");
         assert!(out.contains("stopped; nothing to close"), "{out}");
+    }
+}
+
+fn issue_task() -> serde_json::Value {
+    serde_json::json!({
+        "id": "k7f3",
+        "project": "p",
+        "title": "Ship task commands",
+        "kind": "feature",
+        "status": "in-progress",
+        "stage": "implement",
+        "priority": "p1",
+        "risk": "needs-approval",
+        "labels": ["api", "task-store"],
+        "assignee": "worker-2",
+        "parent": "a2b3",
+        "source": "specs/tracks/task-store.md",
+        "scope": ["src", "crates/api"],
+        "goal": "Create and read stored tasks.",
+        "plan": "Call the task routes.",
+        "acceptance": "The CLI tests pass.",
+        "review": "Pending.",
+        "summary": "Done.",
+        "created": 1,
+        "updated": 2,
+        "version": 3,
+    })
+}
+
+#[test]
+fn issue_new_posts_the_task_and_names_the_caller() {
+    let tmp = TempDir::new().unwrap();
+    let task = issue_task();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", task.to_string()),
+            ("200 OK", task.to_string()),
+            ("200 OK", task.to_string()),
+        ],
+    );
+    let goal = "Create and read stored tasks.\nKeep the long text intact.\n";
+    let (out, err, code) = msg_with_env(
+        tmp.path(),
+        &socket,
+        &[
+            "issue",
+            "new",
+            "Ship task commands",
+            "--as",
+            "worker-2",
+            "--kind",
+            "feature",
+            "--priority",
+            "p1",
+            "--risk",
+            "needs-approval",
+            "--label",
+            "api",
+            "--label",
+            "task-store",
+            "--parent",
+            "a2b3",
+            "--source",
+            "specs/tracks/task-store.md",
+            "--scope",
+            "src",
+            "--scope",
+            "crates/api",
+            "--goal",
+            goal,
+            "--plan",
+            "Call the task routes.",
+            "--acceptance",
+            "The CLI tests pass.",
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 created: Ship task commands", "")
+    );
+
+    let (out, err, code) = msg_with_env(
+        tmp.path(),
+        &socket,
+        &[
+            "issue",
+            "new",
+            "Ship task commands",
+            "--kind",
+            "feature",
+            "--format",
+            "json",
+        ],
+        "",
+        &[("SPECDEV_AGENT", "worker-1")],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        task
+    );
+
+    // A human needs no agent setup: issue calls default to `operator`.
+    let (out, err, code) = msg_with_env(
+        tmp.path(),
+        &socket,
+        &["issue", "new", "Ship task commands", "--kind", "feature"],
+        "",
+        &[("SPECDEV_AGENT", "")],
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 created: Ship task commands", "")
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    let request = |index: usize| {
+        let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().to_string(),
+            head.contains("\r\nspecdev-agent: worker-2\r\n"),
+            head.contains("\r\nspecdev-agent: worker-1\r\n"),
+            head.contains("\r\nspecdev-agent: operator\r\n"),
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        )
+    };
+    let (line, worker2, worker1, operator, body) = request(0);
+    assert_eq!(line, "POST /v1/tasks HTTP/1.1");
+    assert!(worker2 && !worker1 && !operator);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "title": "Ship task commands",
+            "kind": "feature",
+            "priority": "p1",
+            "risk": "needs-approval",
+            "labels": ["api", "task-store"],
+            "parent": "a2b3",
+            "source": "specs/tracks/task-store.md",
+            "scope": ["src", "crates/api"],
+            "goal": goal,
+            "plan": "Call the task routes.",
+            "acceptance": "The CLI tests pass.",
+        })
+    );
+    let (line, worker2, worker1, operator, body) = request(1);
+    assert_eq!(line, "POST /v1/tasks HTTP/1.1");
+    assert!(worker1 && !worker2 && !operator);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "title": "Ship task commands",
+            "kind": "feature",
+            "priority": "p2",
+            "risk": "safe",
+            "labels": [],
+            "scope": [],
+            "goal": "",
+            "plan": "",
+            "acceptance": "",
+        })
+    );
+    let (line, worker2, worker1, operator, _) = request(2);
+    assert_eq!(line, "POST /v1/tasks HTTP/1.1");
+    assert!(operator && !worker2 && !worker1);
+}
+
+#[test]
+fn issue_show_prints_fields_and_passes_json_through() {
+    let tmp = TempDir::new().unwrap();
+    let task = issue_task();
+    let view = serde_json::json!({
+        "task": task,
+        "links": [
+            {"from": "k7f3", "to": "a2b3", "kind": "relates"},
+            {"from": "k7f3", "to": "c4d5", "kind": "blocks"},
+        ],
+    });
+    let fields = serde_json::json!({
+        "task": {
+            "title": "Ship task commands",
+            "goal": "Create and read stored tasks.",
+            "labels": ["api", "task-store"],
+            "version": 3,
+        },
+        "links": [],
+    });
+    let missing =
+        r#"{"error":{"code":"not_found","message":"task zzzz not found"}}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", view.to_string()),
+            ("200 OK", view.to_string()),
+            ("200 OK", fields.to_string()),
+            ("200 OK", fields.to_string()),
+            ("404 Not Found", missing.into()),
+        ],
+    );
+    let run = |args: &[&str]| msg_with_env(tmp.path(), &socket, args, "", &[]);
+
+    let (out, err, code) = run(&["issue", "show", "k7f3"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "k7f3 [in-progress/implement] p1 feature \"Ship task commands\"\n\
+         labels: api, task-store  assignee: worker-2  parent: a2b3  version: 3\n\
+         ## goal\nCreate and read stored tasks.\n\
+         ## plan\nCall the task routes.\n\
+         ## acceptance\nThe CLI tests pass.\n\
+         ## review\nPending.\n\
+         ## summary\nDone.\n\
+         relates a2b3\nblocks c4d5"
+    );
+
+    let (out, err, code) = run(&["issue", "show", "k7f3", "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        view
+    );
+
+    let (out, err, code) = run(&[
+        "issue", "show", "k7f3", "--field", "title", "--field", "goal", "--field",
+        "labels", "--field", "version",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "Ship task commands\nCreate and read stored tasks.\napi, task-store\n3"
+    );
+
+    let (out, err, code) = run(&[
+        "issue", "show", "k7f3", "--field", "title", "--field", "goal", "--field",
+        "labels", "--field", "version", "--format", "json",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        fields
+    );
+
+    let (out, err, code) = run(&["issue", "show", "zzzz"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert_eq!(
+        err,
+        "error: specdev-server: task zzzz not found (not_found)\n"
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    let request = |index: usize| {
+        requests[index]
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .0
+            .to_string()
+    };
+    assert!(request(0).starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
+    assert!(request(1).starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
+    assert!(request(2).starts_with(
+        "GET /v1/tasks/k7f3?fields=title,goal,labels,version HTTP/1.1\r\n"
+    ));
+    assert!(request(3).starts_with(
+        "GET /v1/tasks/k7f3?fields=title,goal,labels,version HTTP/1.1\r\n"
+    ));
+    assert!(request(4).starts_with("GET /v1/tasks/zzzz HTTP/1.1\r\n"));
+    for head in (0..5).map(request) {
+        assert!(head.contains("\r\nspecdev-agent: operator\r\n"), "{head}");
+    }
+}
+
+#[test]
+fn issue_list_sends_filters_and_prints_one_line_per_task() {
+    let tmp = TempDir::new().unwrap();
+    let task = issue_task();
+    let mut ready = task.clone();
+    ready["id"] = serde_json::json!("a2b3");
+    ready["title"] = serde_json::json!("Verify the routes");
+    ready["status"] = serde_json::json!("ready");
+    ready["stage"] = serde_json::Value::Null;
+    ready["priority"] = serde_json::json!("p3");
+    ready["kind"] = serde_json::json!("chore");
+    let list = serde_json::json!({"tasks": [task, ready]});
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", list.to_string()),
+            ("200 OK", list.to_string()),
+            ("200 OK", r#"{"tasks":[]}"#.into()),
+        ],
+    );
+    let run = |args: &[&str]| {
+        msg_with_env(
+            tmp.path(),
+            &socket,
+            args,
+            "",
+            &[("SPECDEV_AGENT", "worker-2")],
+        )
+    };
+    let filters = [
+        "issue",
+        "list",
+        "--status",
+        "in-progress",
+        "--kind",
+        "feature",
+        "--priority",
+        "p1",
+        "--label",
+        "task-store",
+        "--assignee",
+        "worker-2",
+    ];
+
+    let (out, err, code) = run(&filters);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "k7f3  in-progress  p1  feature  Ship task commands\n\
+         a2b3  ready  p3  chore  Verify the routes"
+    );
+
+    let mut json_args = filters.to_vec();
+    json_args.extend(["--format", "json"]);
+    let (out, err, code) = run(&json_args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        list
+    );
+
+    let (out, err, code) = run(&["issue", "list"]);
+    assert_eq!((code, out.trim(), err.as_str()), (0, "no tasks", ""));
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    let query = "status=in-progress&kind=feature&priority=p1&label=task-store&assignee=worker-2";
+    for request in requests.iter().take(2) {
+        assert!(
+            request.starts_with(&format!("GET /v1/tasks?{query} HTTP/1.1\r\n")),
+            "{request}"
+        );
+    }
+    assert!(requests[2].starts_with("GET /v1/tasks HTTP/1.1\r\n"));
+    for request in &requests {
+        assert!(
+            request.contains("\r\nspecdev-agent: worker-2\r\n"),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn issue_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
+    let tmp = TempDir::new().unwrap();
+    let mut changed = issue_task();
+    changed["title"] = serde_json::json!("Ship stored-task writes");
+    changed["plan"] = serde_json::json!("Use the versioned set route.");
+    changed["version"] = serde_json::json!(4);
+    let mut relisted = changed.clone();
+    relisted["labels"] = serde_json::json!(["cli", "store"]);
+    relisted["scope"] = serde_json::json!(["src/issue.rs", "tests/cli.rs"]);
+    relisted["version"] = serde_json::json!(5);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", changed.to_string()),
+            ("200 OK", relisted.to_string()),
+        ],
+    );
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "issue",
+            "set",
+            "k7f3",
+            "--version",
+            "3",
+            "--title",
+            "Ship stored-task writes",
+            "--plan",
+            "Use the versioned set route.",
+        ],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v4: set title, plan", "")
+    );
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "issue",
+            "set",
+            "k7f3",
+            "--version",
+            "4",
+            "--label",
+            "cli",
+            "--label",
+            "store",
+            "--scope",
+            "src/issue.rs",
+            "--scope",
+            "tests/cli.rs",
+        ],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v5: set labels, scope", "")
+    );
+
+    // No field is a usage refusal, not an attempted connection.
+    let (out, err, code) =
+        run(tmp.path(), &["issue", "set", "k7f3", "--version", "3"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("issue set needs at least one field"), "{err}");
+    assert!(!err.contains("not running"), "{err}");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let request = |index: usize| {
+        let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().to_string(),
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        )
+    };
+    let (line, body) = request(0);
+    assert_eq!(line, "POST /v1/tasks/k7f3/set HTTP/1.1");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "version": 3,
+            "patch": {
+                "title": "Ship stored-task writes",
+                "plan": "Use the versioned set route.",
+            },
+        })
+    );
+    let (line, body) = request(1);
+    assert_eq!(line, "POST /v1/tasks/k7f3/set HTTP/1.1");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "version": 4,
+            "patch": {
+                "labels": ["cli", "store"],
+                "scope": ["src/issue.rs", "tests/cli.rs"],
+            },
+        })
+    );
+}
+
+#[test]
+fn issue_move_posts_status_and_stage_and_uses_an_old_status_when_given() {
+    let tmp = TempDir::new().unwrap();
+    let mut moved = issue_task();
+    moved["version"] = serde_json::json!(5);
+    let mut ready = moved.clone();
+    ready["status"] = serde_json::json!("ready");
+    ready["stage"] = serde_json::Value::Null;
+    ready["version"] = serde_json::json!(6);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            (
+                "200 OK",
+                serde_json::json!({"task": moved, "from": "ready"}).to_string(),
+            ),
+            ("200 OK", ready.to_string()),
+        ],
+    );
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "issue",
+            "move",
+            "k7f3",
+            "in-progress/implement",
+            "--version",
+            "4",
+        ],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v5: ready -> in-progress/implement", "")
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["issue", "move", "k7f3", "ready", "--version", "5"],
+        "",
+    );
+    assert_eq!((code, out.trim(), err.as_str()), (0, "k7f3 v6: ready", ""));
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let request = |index: usize| {
+        let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().to_string(),
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        )
+    };
+    let (line, body) = request(0);
+    assert_eq!(line, "POST /v1/tasks/k7f3/move HTTP/1.1");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "version": 4,
+            "status": "in-progress",
+            "stage": "implement",
+        })
+    );
+    let (line, body) = request(1);
+    assert_eq!(line, "POST /v1/tasks/k7f3/move HTTP/1.1");
+    assert_eq!(body, serde_json::json!({"version": 5, "status": "ready"}));
+}
+
+#[test]
+fn issue_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
+    let tmp = TempDir::new().unwrap();
+    let task = issue_task();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![("200 OK", task.to_string()), ("200 OK", task.to_string())],
+    );
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "issue",
+            "comment",
+            "k7f3",
+            "--kind",
+            "report",
+            "--body",
+            "Ready for review.",
+        ],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3: report added", "")
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["issue", "comment", "k7f3"],
+        "Implemented the route.\nKept the tests green.\n",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3: comment added", "")
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let request = |index: usize| {
+        let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().to_string(),
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        )
+    };
+    let (line, body) = request(0);
+    assert_eq!(line, "POST /v1/tasks/k7f3/comment HTTP/1.1");
+    assert_eq!(
+        body,
+        serde_json::json!({"kind": "report", "body": "Ready for review."})
+    );
+    let (line, body) = request(1);
+    assert_eq!(line, "POST /v1/tasks/k7f3/comment HTTP/1.1");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "kind": "comment",
+            "body": "Implemented the route.\nKept the tests green.",
+        })
+    );
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &tmp.path().join("no-server.sock"),
+        &["issue", "comment", "k7f3", "--body", ""],
+        "",
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(err, "error: comment body must not be empty\n");
+    let too_long = "é".repeat(specdev_api::task::MAX_COMMENT + 1);
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &tmp.path().join("no-server.sock"),
+        &["issue", "comment", "k7f3", "--body", &too_long],
+        "",
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("maximum is 4000"), "{err}");
+    assert!(!err.contains("not running"), "{err}");
+}
+
+#[test]
+fn issue_link_adds_and_removes_the_requested_relationship() {
+    let tmp = TempDir::new().unwrap();
+    let task = issue_task();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![("200 OK", task.to_string()), ("200 OK", task.to_string())],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["issue", "link", "k7f3", "blocks", "m2q9", "--version", "3"],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 blocks m2q9", "")
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "issue",
+            "link",
+            "k7f3",
+            "relates",
+            "a2b3",
+            "--version",
+            "4",
+            "--remove",
+        ],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 no longer relates a2b3", "")
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let request = |index: usize| {
+        let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().to_string(),
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        )
+    };
+    let (line, body) = request(0);
+    assert_eq!(line, "POST /v1/tasks/k7f3/link HTTP/1.1");
+    assert_eq!(
+        body,
+        serde_json::json!({"version": 3, "to": "m2q9", "kind": "blocks", "remove": false})
+    );
+    let (line, body) = request(1);
+    assert_eq!(line, "POST /v1/tasks/k7f3/link HTTP/1.1");
+    assert_eq!(
+        body,
+        serde_json::json!({"version": 4, "to": "a2b3", "kind": "relates", "remove": true})
+    );
+}
+
+fn issue_event(
+    id: &str,
+    at: i64,
+    actor: &str,
+    kind: &str,
+    body: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "task": "k7f3",
+        "at": at,
+        "actor": actor,
+        "kind": kind,
+        "body": body,
+    })
+}
+
+fn issue_clock(at: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%H:%M")
+        .to_string()
+}
+
+#[test]
+fn issue_log_prints_one_compact_line_per_event() {
+    let tmp = TempDir::new().unwrap();
+    let at = 1_700_000_000_000;
+    let long = "x".repeat(81);
+    let events = serde_json::json!({
+        "events": [
+            issue_event("e1", at, "orch", "created", ""),
+            issue_event("e2", at + 60_000, "worker-1", "report", "Implemented the route.\nMore detail."),
+            issue_event("e3", at + 120_000, "orch", "transition", ""),
+            issue_event("e4", at + 180_000, "worker-2", "remark", &long),
+        ],
+    });
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", events.to_string()),
+            ("200 OK", events.to_string()),
+        ],
+    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["issue", "log", "k7f3"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        format!(
+            "{} orch created\n{} worker-1 report  Implemented the route.…\n{} orch transition\n{} worker-2 remark  {}…",
+            issue_clock(at),
+            issue_clock(at + 60_000),
+            issue_clock(at + 120_000),
+            issue_clock(at + 180_000),
+            "x".repeat(80),
+        )
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["issue", "log", "k7f3", "--format", "json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        events
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(
+            request.starts_with("GET /v1/tasks/k7f3/events HTTP/1.1\r\n"),
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn issue_brief_prints_the_working_fields_and_last_comments() {
+    let tmp = TempDir::new().unwrap();
+    let task = issue_task();
+    let view = serde_json::json!({
+        "task": task,
+        "links": [
+            {"from": "k7f3", "to": "a2b3", "kind": "relates"},
+            {"from": "k7f3", "to": "c4d5", "kind": "blocks"},
+        ],
+    });
+    let at = 1_700_000_000_000;
+    let events = serde_json::json!({
+        "events": [
+            issue_event("e1", at, "orch", "created", ""),
+            issue_event("e2", at + 60_000, "worker-1", "report", "Old report."),
+            issue_event("e3", at + 120_000, "worker-1", "review", "Looks good.\nOne concern."),
+            issue_event("e4", at + 180_000, "worker-2", "remark", "Use the API types."),
+            issue_event("e5", at + 240_000, "orch", "approval", "Approved."),
+        ],
+    });
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", view.to_string()),
+            ("200 OK", events.to_string()),
+            ("200 OK", view.to_string()),
+            ("200 OK", events.to_string()),
+        ],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["issue", "brief", "k7f3", "--last", "2"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        format!(
+            "k7f3 [in-progress/implement] p1 feature \"Ship task commands\"\n\
+             labels: api, task-store  assignee: worker-2  parent: a2b3  version: 3\n\
+             ## goal\nCreate and read stored tasks.\n\
+             ## plan\nCall the task routes.\n\
+             ## acceptance\nThe CLI tests pass.\n\
+             scope: src, crates/api\n\
+             relates a2b3\nblocks c4d5\n\
+             ## comments\n{} worker-2 remark\nUse the API types.\n\n{} orch approval\nApproved.",
+            issue_clock(at + 180_000),
+            issue_clock(at + 240_000),
+        )
+    );
+    assert!(!out.contains("Old report."), "{out}");
+    assert!(!out.contains("One concern."), "{out}");
+    assert!(
+        !out.contains("Pending."),
+        "review is not part of a brief: {out}"
+    );
+    assert!(
+        !out.contains("Done."),
+        "summary is not part of a brief: {out}"
+    );
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["issue", "brief", "k7f3", "--last", "2", "--format", "json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        serde_json::json!({"task": view["task"], "links": view["links"], "events": events["events"]})
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (index, request) in requests.iter().enumerate() {
+        let expected = if index % 2 == 0 {
+            "GET /v1/tasks/k7f3 HTTP/1.1\r\n"
+        } else {
+            "GET /v1/tasks/k7f3/events HTTP/1.1\r\n"
+        };
+        assert!(request.starts_with(expected), "{request}");
+    }
+}
+
+#[test]
+fn issue_version_conflicts_print_one_recovery_line_and_exit_nonzero() {
+    for args in [
+        vec!["issue", "set", "k7f3", "--version", "3", "--title", "new"],
+        vec!["issue", "move", "k7f3", "ready", "--version", "3"],
+        vec!["issue", "link", "k7f3", "blocks", "m2q9", "--version", "3"],
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let conflict = r#"{"error":{"code":"conflict","message":"task k7f3 is at version 5; reload it and retry"}}"#;
+        let (socket, server) =
+            fake_server(tmp.path(), vec![("409 Conflict", conflict.into())]);
+        let (out, err, code) = run_with_socket(tmp.path(), &socket, &args, "");
+        assert_eq!((code, out.as_str()), (1, ""), "{args:?}: {err}");
+        assert_eq!(
+            err, "k7f3: stale version 3, current is 5; re-read with issue show\n",
+            "{args:?}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "{args:?}");
     }
 }

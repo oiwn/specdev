@@ -33,6 +33,7 @@
 use std::io::{BufWriter, Stdout};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use tuirealm::application::Application;
 use tuirealm::component::AppComponent;
@@ -55,7 +56,7 @@ use tuirealm::ratatui::{Frame, Terminal};
 use super::browser::{Browser, Group};
 use super::composer::ComposerPane;
 use super::confirm::ConfirmPopup;
-use super::doc::{Doc, remark_text};
+use super::doc::{Doc, FileKind, remark_text};
 use super::files::FilesPane;
 use super::help::HelpPopup;
 use super::theme::Theme;
@@ -63,8 +64,15 @@ use super::view::DocView;
 use super::{POLL, Pending, short, stamp};
 use crate::Error;
 use crate::config::Config;
+use crate::issue::cache::TaskClient;
 use crate::lock::{ProjectLock, write_atomic};
 use crate::md::DocKind;
+use crate::service::Client;
+
+/// Stored tasks refresh on the reload tick, never in a tight loop.
+const ISSUE_REFRESH: Duration = Duration::from_secs(10);
+/// The refresh runs on the UI thread, so a silent server gets a short deadline.
+const ISSUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Id {
@@ -170,6 +178,8 @@ pub struct Model {
     /// The question the confirm popup is asking: one slot, so a delete and a
     /// quit prompt can never be open at once.
     pending: Option<Pending>,
+    /// Last stored-task refresh; `None` means startup still owes one.
+    last_issue_refresh: Option<Instant>,
 }
 
 impl Model {
@@ -177,6 +187,20 @@ impl Model {
     /// the files pane focused; `run` drives it, and the behavior tests drive
     /// it headless.
     pub fn new(root: &Path) -> Result<Self, Error> {
+        Self::new_with_browser(root, Browser::load(root))
+    }
+
+    /// Start behavior tests on a specific cache without touching the socket or
+    /// the operator's home directory.
+    #[cfg(test)]
+    pub(crate) fn with_browser(
+        root: &Path,
+        browser: Browser,
+    ) -> Result<Self, Error> {
+        Self::new_with_browser(root, browser)
+    }
+
+    fn new_with_browser(root: &Path, browser: Browser) -> Result<Self, Error> {
         if !root.join("specs").is_dir() {
             return Err(Error::Usage(
                 "No specs/ directory found. Run `specdev init` first.".to_string(),
@@ -188,7 +212,7 @@ impl Model {
             app: Self::application(&theme),
             root: root.to_path_buf(),
             theme,
-            browser: Browser::load(root),
+            browser,
             doc: None,
             notice: String::new(),
             confirm_delete: config.tui.confirm_delete,
@@ -198,6 +222,7 @@ impl Model {
             target: None,
             draft: None,
             pending: None,
+            last_issue_refresh: None,
         };
         // The first file is visible without a keypress, like every later move.
         model.sync_files();
@@ -468,7 +493,12 @@ impl Model {
             .file_stem()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        match Doc::open(path) {
+        let issue = self.browser.issue(path).map(Doc::from_issue);
+        let opened = match issue {
+            Some(doc) => Ok(doc),
+            None => Doc::open(path),
+        };
+        match opened {
             Ok(doc) => {
                 self.notice.clear();
                 self.doc = Some(doc);
@@ -723,6 +753,9 @@ impl Model {
         let Some(doc) = &self.doc else {
             return Ok(());
         };
+        if doc.kind == FileKind::Issue {
+            return Err(Error::Usage("stored tasks are read-only".to_string()));
+        }
         let _lock = ProjectLock::acquire(&self.root)?;
         write_atomic(&doc.path, content)
     }
@@ -767,18 +800,88 @@ impl Model {
     /// when a watched directory changed. True when anything was reloaded,
     /// so the event loop knows the screen needs a new frame.
     pub fn tick(&mut self) -> bool {
+        self.tick_with(None)
+    }
+
+    /// The same reload tick with an in-memory client (behavior tests).
+    #[cfg(test)]
+    pub(crate) fn tick_with_client(&mut self, client: &impl TaskClient) -> bool {
+        self.tick_with(Some(client))
+    }
+
+    fn tick_with(&mut self, client: Option<&dyn TaskClient>) -> bool {
         let mut changed = self.reload_doc(false);
         if self.browser.stale() {
             self.refresh_browser();
             changed = true;
         }
+        // Startup refreshes explicitly; ticks wait for the first interval.
+        if self
+            .last_issue_refresh
+            .is_some_and(|_| self.issue_refresh_due())
+        {
+            changed |= match client {
+                Some(client) => self.refresh_issues_with(client),
+                None => self.refresh_issues(),
+            };
+        }
         changed
     }
 
-    /// Read the file list again and push it to the files pane.
+    /// Read the Markdown list again without discarding the stored-task cache.
     pub fn refresh_browser(&mut self) {
-        self.browser = Browser::load(&self.root);
+        self.browser.reload_files(&self.root);
         self.sync_files();
+    }
+
+    /// One startup/tick refresh with the ordinary short-timeout socket client.
+    fn refresh_issues(&mut self) -> bool {
+        if !self.issue_refresh_due() {
+            return false;
+        }
+        self.last_issue_refresh = Some(Instant::now());
+        match Client::from_env() {
+            Ok(client) => {
+                self.refresh_issues_with(&client.with_timeout(ISSUE_TIMEOUT))
+            }
+            Err(_) => {
+                self.browser.mark_issues_stale();
+                self.sync_files();
+                true
+            }
+        }
+    }
+
+    /// Refresh with a supplied client; errors only change the stale marker.
+    pub(crate) fn refresh_issues_with(
+        &mut self,
+        client: &(impl TaskClient + ?Sized),
+    ) -> bool {
+        self.last_issue_refresh = Some(Instant::now());
+        self.browser.refresh_issues(client);
+        self.refresh_open_issue();
+        self.sync_files();
+        true
+    }
+
+    fn issue_refresh_due(&self) -> bool {
+        self.last_issue_refresh
+            .as_ref()
+            .is_none_or(|at| at.elapsed() >= ISSUE_REFRESH)
+    }
+
+    /// Keep an open issue in step with a refresh without moving its cursor.
+    fn refresh_open_issue(&mut self) {
+        let updated = self
+            .doc
+            .as_ref()
+            .filter(|doc| doc.kind == FileKind::Issue)
+            .and_then(|doc| self.browser.issue(&doc.path))
+            .map(Doc::from_issue);
+        if let Some(doc) = updated {
+            self.doc = Some(doc);
+            self.push_doc(false);
+        }
     }
 
     /// Reload the open file when its stamp changed, or on `force` after the
@@ -787,6 +890,9 @@ impl Model {
         let Some(doc) = &self.doc else {
             return false;
         };
+        if doc.kind == FileKind::Issue {
+            return false;
+        }
         let changed = std::fs::metadata(&doc.path)
             .map(|m| stamp(&m) != doc.stamp)
             .unwrap_or(true);
@@ -865,6 +971,7 @@ impl Model {
     /// through `handle`. An idle loop writes nothing to the terminal.
     pub fn event_loop(&mut self, terminal: &mut Term) -> Result<(), Error> {
         let mut dirty = true;
+        self.refresh_issues();
         loop {
             if dirty {
                 draw_frame(terminal, |f| self.draw(f))?;
