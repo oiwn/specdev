@@ -44,13 +44,14 @@ task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
 ## Working rules
 
 - Edit files with patch/edit tools, not ad-hoc scripts (python, sed) — edits must be reviewable.
+- Deleting a file (`git rm`) or rewriting it whole with the write tool is fine; sed/python scripts are not.
 - Don't rename the `specs/ctx.md` task title, archive it, or edit `CHANGELOG.md` without explicit user intent.
 - If an edit is limited to named files, record follow-ups in `specs/ctx.md` instead of touching other files.
 - When actual workflows reveal useful insights about specdev, TinyJev, code stats, or memory, discuss the candidate insight and evidence with the operator first. After agreement, record it in `specs/ideas.md` with the workflow, observed result, limitations, and possible follow-up. Keep hypotheses distinct from measured facts; recording an idea does not authorize a new rule, task, or implementation.
 
 ## Gotchas
 
-- The bundled skills live in `skills/<name>/` in the layout they install to (`skills/specdev/SKILL.md` plus `skills/specdev/references/`) and are embedded via `include_str!` (`src/skill.rs`). The root package is the CLI, so they are inside it; no symlinks. Changes reach users only after `cargo install --path .` and `specdev skill install`; until then `specdev skill check` reports the installed skill as stale.
+- The bundled skills live in `skills/<name>/` in the layout they install to (`skills/specdev/SKILL.md` plus `skills/specdev/references/`) and are embedded via `include_str!` (`src/skill.rs`). The root package is the CLI, so they are inside it; no symlinks. Changes reach users only after `cargo install --path .` and `specdev skill install` (or `specdev skill update`, where the skills are installed already); until then `specdev skill check` reports the installed skill as stale, and `specdev check` warns `skill-stale` in a project that has the local skill.
 - The `<!-- BEGIN/END specdev -->` block above is managed by `specdev init`; don't edit it by hand.
 - All Markdown analysis goes through `src/md.rs` (comrak, code-block aware). Don't add line-based heading or checkbox scanning elsewhere.
 - Task files are rewritten only through `Task::render()`: frontmatter and `## Log` are regenerated, the body between them is kept byte-for-byte.

@@ -87,7 +87,8 @@ pub enum Msg {
     FocusFiles,
     /// `d` in the files pane: show or hide done tasks.
     ToggleDone,
-    /// Open the composer on a target: block, and item in item mode.
+    /// Open the composer on a target: block, and item in item mode. A
+    /// `^^^`/`&&&` marker block composes for the block it belongs to.
     Compose {
         block: usize,
         item: Option<usize>,
@@ -140,7 +141,8 @@ pub enum Msg {
 /// decided here; the component only holds the text being typed.
 #[derive(Debug, Clone)]
 pub struct Target {
-    /// The block commented, and the list item in item mode.
+    /// The block commented, and the list item in item mode. On a marker
+    /// block, the content block that marker belongs to.
     pub block: usize,
     pub item: Option<usize>,
     /// Source lines the comment belongs to: the item's, or the block's.
@@ -488,9 +490,17 @@ impl Model {
     }
 
     /// `c`: a new remark on the target. One open remark per target:
-    /// commenting again rewords it.
+    /// commenting again rewords it. A `^^^`/`&&&` marker block is part of
+    /// the block it belongs to: Enter or `c` on an answer follows up on
+    /// that block's dialogue, and the remark lands after its last marker.
     fn start_compose(&mut self, block: usize, item: Option<usize>) -> Option<Msg> {
         let doc = self.doc.as_ref()?;
+        // A marker block composes for the content block it belongs to, as a
+        // whole; any other block is its own target.
+        let (block, item) = match doc.attached_to(block) {
+            Some(owner) if owner != block => (owner, None),
+            _ => (block, item),
+        };
         let vb = doc.blocks.get(block)?;
         if doc.open_remark(block, item).is_some() {
             return Some(Msg::Edit { block, item });
@@ -531,17 +541,11 @@ impl Model {
             _ => remark_text(&original).to_string(),
         };
         // Quote what the remark is about: the item, else the selected block
-        // or, on a marker, the nearest block above that isn't one.
+        // or, on a marker, the block above it that isn't one.
         let quote = match item {
             Some(_) => doc.target_quote(block, item),
-            None => (0..=block)
-                .rev()
-                .find(|&b| {
-                    !matches!(
-                        doc.blocks[b].md.kind,
-                        DocKind::Paragraph { marker: Some(_) }
-                    )
-                })
+            None => doc
+                .attached_to(block)
                 .map(|b| doc.quote(b))
                 .unwrap_or_default(),
         };
@@ -1709,6 +1713,33 @@ mod tests {
             project.read("specs/ctx.md"),
             "para\n\n^^^ someone else\n\nnext\n\nmore\n"
         );
+    }
+
+    #[test]
+    fn a_follow_up_from_an_answer_is_aimed_at_the_block_above() {
+        let (project, mut model) =
+            on("para\n\n^^^ asked\n\n&&& answered\n\nnext\n");
+        key(&mut model, KeyCode::Right);
+        key(&mut model, KeyCode::Down);
+        key(&mut model, KeyCode::Down);
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(focus(&model), Some(Id::Composer));
+        let target = model.target.as_ref().unwrap();
+        assert_eq!(
+            (target.block, target.item, target.span.clone()),
+            (0, None, 1..=1)
+        );
+        // The paragraph changes on disk meanwhile: the follow-up is
+        // cancelled, since it must not land under a dialogue about other
+        // text (the reload notice covers the cancellation, as ever).
+        let changed = "para one\npara two\n\n^^^ asked\n\n&&& answered\n\nnext\n";
+        project.write("specs/ctx.md", changed);
+        assert!(model.tick());
+        assert!(model.target.is_none());
+        assert!(!model.app.mounted(&Id::Composer));
+        assert_eq!(focus(&model), Some(Id::View));
+        assert_eq!(model.notice, "file changed on disk — reloaded");
+        assert_eq!(project.read("specs/ctx.md"), changed);
     }
 
     #[test]

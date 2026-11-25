@@ -11,6 +11,37 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-25 — task store
+
+- server connects to SurrealDB Cloud (v4, wss); specdev service health reports server and store; service cargo feature removed
+- agent mailbox: specdev msg send/reply/show/thread/inbox --wait/close over threads in SurrealDB; schema in database/schema/mail.surql; tests on in-memory SurrealDB (dev-only)
+- Track `task-store`
+
+## 2026-11-24 — release bugs
+
+- server-backed e2e tests are gated on the service feature; cargo test --no-default-features passes
+- Track `release-bugs`
+
+## 2026-11-24 — release 0.5.2
+
+- skill install --local and skill update add a marked exceptions block to .agents/.gitignore when git would ignore the installed specdev skills; skill-stale points at skill update
+- Track `release-0-5-2`
+
+## 2026-11-24 — release bugs
+
+- tui: Enter or c on a ^^^/&&& block follows up on the block above, and the new remark lands after the last answer (confirmed live)
+- Track `release-bugs`
+
+## 2026-11-24 — release 0.5.2
+
+- specdev skill update refreshes specdev's bundled skills in every installed scope and skips the rest; skill check hints it
+- Track `release-0-5-2`
+
+## 2026-11-24 — tui realm refactor
+
+- The TUI runs on tui-realm components with the same behaviour, `mod.rs` is gone, and 0045's new screens have a component model to land in.
+- Task `0048-tui-realm-refactor`; source: operator 2026-11-20: use tui-realm for the TUI, refactor in a separate task
+
 ## 2026-11-24 — release bugs
 
 - tui draws each frame once, buffered and as a synchronized update, and only when something changed; no blink on first load (confirmed live)

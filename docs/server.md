@@ -1,14 +1,15 @@
 # Local server
 
-`specdev-server` is optional and independent of the CLI's spec workflow. It serves the `specdev` CLI over HTTP + JSON on a Unix socket that only your user can open: Rust code stats, parsed with syn and cached per file, and decisions from the hosted Jev model on OpenRouter, with the API key held only by the server.
+`specdev-server` is optional and independent of the CLI's spec workflow. It serves the `specdev` CLI over HTTP + JSON on a Unix socket that only your user can open: Rust code stats, parsed with syn and cached per file, decisions from the hosted Jev model on OpenRouter with the API key held only by the server, the agents' mailbox in the remote SurrealDB task store, and health for that store.
 
 ## Install and start
 
 ```sh
 cargo install specdev-server      # or, from a checkout: cargo install --path crates/server
-printf 'OPENROUTER_API_KEY=...\n' > .env   # in the directory you start the server from
+printf 'OPENROUTER_API_KEY=...\n' > .env   # or ~/.specdev/.env for every project
 specdev service start
 specdev service status
+specdev service health
 specdev service stop
 ```
 
@@ -18,13 +19,57 @@ To run it in the foreground instead, use `specdev-server serve` and stop it with
 
 There is no local model and nothing to download. Code stats and every other route work without a key; only `decide` needs one.
 
+## Environment files
+
+`serve` loads `.env` from its working directory first, then `~/.specdev/.env` (`SPECDEV_HOME` moves the latter). Existing environment variables win over both files, and the working-directory file wins over the home file. Missing files are fine. This lets one server serve several projects while keeping shared credentials in one place.
+
 ## Decider and key
 
-`serve` loads `.env` from its working directory at startup (the directory `specdev service start` ran in), then reads `OPENROUTER_API_KEY`. A variable already in the environment wins over `.env`. The key stays in the server process: the CLI never sees it, and every decision goes through the socket.
+The server reads `OPENROUTER_API_KEY` after loading those files. The key stays in the server process: the CLI never sees it, and every decision goes through the socket.
 
 With no key, `/v1/status` reports `decider.configured: false` and `decide` returns `decider_unconfigured`; the rest of the server works. Set the key and restart to enable decisions. The model is pinned to `typesafe/jev-1.14`; the `-latest` alias is not used.
 
 Decision support is **experimental**. Results are probabilities and confidence, advisory only: they never approve, block, or change a task, and we are still finding the places where decisions fit into the workflow.
+
+## Task store
+
+The store is a remote SurrealDB v4 instance reached over `wss://`; there is no embedded engine. The server reads `SURREALDB_HOST`, `SURREALDB_NAMESPACE`, `SURREALDB_NAME`, `SURREALDB_USER`, and `SURREALDB_PASSWORD` from the environment files above. `SURREALDB_AUTH_LEVEL` selects `root` (the default), `namespace`, or `database` sign-in. The namespace and database are selected after sign-in.
+
+The connection is lazy: startup does not contact SurrealDB, and the first store operation connects. A failed connection, sign-in, selection, or probe drops the client so the next operation retries. Missing settings report `unconfigured`; they never stop the server. The server never applies schema changes; those are applied separately with SurrealKit.
+
+### Schema
+
+The schema lives in `database/schema/*.surql` at the repository root, SurrealKit's default layout, and is applied with the SurrealKit CLI. Run it from the repository root: it reads the same `SURREALDB_*` settings, from `.env` in the current directory or from the environment.
+
+```sh
+surrealkit sync --dry-run   # what would change
+surrealkit sync             # apply database/schema/*.surql
+```
+
+Sync makes the database match the files and deletes every definition that is missing from them, so the namespace and database must be specdev's alone; check with `--dry-run` first. The server does not need a restart afterwards: it only sends queries.
+
+`GET /v1/health` performs a real health and version round trip. `specdev service health` prints the server and store on separate lines and exits non-zero unless the store is connected.
+
+## Mailbox
+
+Threads are the mailboxes: the orchestrator starts a thread with a worker (or posts into one), a worker reads the message and its thread and replies, and the orchestrator's inbox lists the threads with news. Messages live in the store, so nothing depends on a file an agent is editing or on a report on disk. The CLI side is `specdev msg` (see [commands](commands.md#mailbox)).
+
+- **Who is calling:** the `specdev-agent` header carries the agent's name (`[a-z0-9-]{1,32}`); the CLI sends it from `--as` or `SPECDEV_AGENT`. A missing or invalid name is a 400. This is coordination, not security: anyone who can reach the socket may use any name.
+- **Rights:** `orch` reads and writes every thread of the project and is the only one who closes threads. Any other name reads and writes only the threads it participates in; for anything else it gets `404 not_found`, as if the thread didn't exist.
+- **Records:** a `thread` (id `t…`, subject, optional task reference, participants, open or closed) holds `message`s (id `m…`, sender, a recipient or everyone, kind `prompt | report | question | answer | note`, a body of at most 2,000 characters, an optional `reply_to`). Ids are six characters. A `cursor` per reader and thread remembers what was read, so a new instance with the same name carries on from it.
+- **Audit:** every write (a thread created, a message posted, a participant added, a cursor moved, a thread closed) adds one `audit` row in the same transaction, with the time, the actor, the operation, the record, and the fields it changed.
+- **Delivery is pull-only:** `GET /v1/mail/inbox?wait=<secs>` is a long poll. The server asks the store again every second until something new arrives or the wait ends (at most 3,600 seconds); a shutdown ends it at once. `SPECDEV_SERVER_TIMEOUT_SECONDS` bounds `decide` only, never this route.
+
+```sh
+curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" -H "specdev-agent: orch" \
+  -H 'content-type: application/json' \
+  -d '{"to":"coder","subject":"Unit 2","task":"task-store/2","body":"implement unit 2"}' \
+  http://localhost/v1/mail/send
+curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" -H "specdev-agent: coder" \
+  "http://localhost/v1/mail/inbox?wait=30"
+```
+
+Without store settings the mail routes answer `503 store_unconfigured`; when the store cannot be reached they answer `502 store`.
 
 ## Socket
 
@@ -45,27 +90,34 @@ The header must be an absolute path without `.` or `..` parts and is never rewri
 Every error is an HTTP status plus `{"error": {"code": "...", "message": "..."}}`:
 
 - 400 `bad_request`: malformed JSON, header, or path.
-- 403 `untrusted`: the header names no trusted project.
-- 404 `not_found`: unknown route; the CLI and server versions may not match.
-- 422 `invalid_request`: the body breaks a limit or rule.
+- 403 `untrusted`: the header names no trusted project. 403 `forbidden`: the agent sees the thread but may not close it (`close` is for `orch`).
+- 404 `not_found`: unknown route; the CLI and server versions may not match. Also a mail thread or message that doesn't exist or that the caller may not see.
+- 422 `invalid_request`: the body breaks a limit or rule (a message over 2,000 characters, a closed thread).
 - 500 `internal`: a code refresh or the decision worker failed.
-- 502 `upstream`: OpenRouter refused or failed the call; the message has its status and body snippet.
-- 503 `busy` (with `Retry-After`): the decide queue is full. 503 `decider_unconfigured`: the server has no `OPENROUTER_API_KEY`.
+- 502 `upstream`: OpenRouter refused or failed the call; the message has its status and body snippet. 502 `store`: the remote task store refused or failed a mail request.
+- 503 `busy` (with `Retry-After`): the decide queue is full. 503 `decider_unconfigured`: the server has no `OPENROUTER_API_KEY`. 503 `store_unconfigured`: no `SURREALDB_*` settings, so there is no store for the mail routes.
 - 504 `deadline`: the request waited past the server deadline.
 
 Routes:
 
 - `GET /v1/status`: version, API generation, the decider (pinned model, whether it is configured, calls, last duration, last and total cost in USD, the last error), the pre-0.3 local-model shape for older CLIs, the decide queue, and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive while a call runs.
+- `GET /v1/health`: server version and uptime, plus the store state: `connected` with the SurrealDB version and round-trip milliseconds, `unconfigured`, or `error` with a message. Always answers 200; the CLI derives its exit status from the component states.
 - `GET /v1/project`: the resolved project (id, name, root); needs the root header.
 - `POST /v1/project/reset`: drops the project's cache, which rebuilds on the next request; needs the root header and returns the project.
 - `POST /v1/code/stats`: `{"paths": ["src", "build.rs"]}`; needs the root header. Paths are files or directories relative to the header's directory and must stay inside the project (no absolute paths, no `..`, no symlink escapes; a missing path is a 400). Directories are walked for `.rs` files, skipping `target/`, dot-directories, and symlinks. Returns `{"files": [{"path", "functions": [{"name", "line", "complexity", "nesting", "length"}], "parse_error"}]}`: raw metrics, no thresholds. A file that doesn't parse is a finding with `parse_error`, not a failure.
 - `POST /v1/shutdown`: stops the server gracefully; requests in flight finish first.
 - `POST /v1/decide`: a state string plus up to 8 boolean, choice, or score questions; returns per question `type`, probabilities, `top`, confidence, `legend` when the model supplies one, and a `score` for numeric options. The server maps `boolean` to the model's `noul`; answers stay probabilities, never generated text. Results are advisory; they do not authorize actions or change task state. Limits: 64 KiB body, 16 KiB state, 4 KiB instructions per question, 2 to 16 criteria.
+- `POST /v1/mail/send` `{"to", "body", "kind"?, "thread"?, "subject"?, "task"?, "reply_to"?}`: needs the root and agent headers. Without `thread` it starts a thread (`subject` required, `task` optional) whose first message this is; with `thread` it posts into that thread and takes no `subject` or `task`. `to` is a name that joins the participants, or an empty string for everyone. Returns `{"id", "thread"}`.
+- `GET /v1/mail/message/{id}`: the message, its thread, and the thread's message count; marks the message seen for the reader.
+- `GET /v1/mail/thread/{id}`: the thread, its messages oldest first, and the ids the reader had not seen; marks the thread seen.
+- `GET /v1/mail/inbox?wait=<secs>`: `{"threads": [{"thread", "unseen", "latest"}]}`, newest activity first; a long poll with `wait`.
+- `POST /v1/mail/close` `{"thread"}`: closes the thread (`orch` only) and returns it.
 
 Check it by hand with curl:
 
 ```sh
 curl --unix-socket ~/.specdev/specdev-server.sock http://localhost/v1/status
+curl --unix-socket ~/.specdev/specdev-server.sock http://localhost/v1/health
 curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" http://localhost/v1/project
 curl --unix-socket ~/.specdev/specdev-server.sock -H 'content-type: application/json' \
   -d '{"state":"tests pass","questions":{"ready":{"type":"boolean","instructions":"Is it ready?"}}}' \
@@ -84,13 +136,18 @@ Metrics: cyclomatic complexity is 1 per function plus each `if`, `while`, `for`,
 
 Each request is its own connection, and the server handles many at once. One worker thread runs decisions, one call at a time, behind a bounded queue; the queue is also the rate guard for OpenRouter. Queue overflow is a retryable 503; expired or abandoned queued work is skipped. A running upstream call finishes normally and can delay shutdown.
 
-An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. OpenRouter failures (bad key, rate limit, timeout, malformed reply) are a 502 `upstream` with the upstream status and a short body snippet; they do not stop the server. Every successful call logs `usage.cost` at `info`, and the running total is on `/v1/status`.
+An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. That deadline is the decide request's; the inbox long poll is bounded by its own `wait` and by shutdown. OpenRouter failures (bad key, rate limit, timeout, malformed reply) are a 502 `upstream` with the upstream status and a short body snippet; they do not stop the server. Every successful call logs `usage.cost` at `info`, and the running total is on `/v1/status`.
 
 ## Settings
 
-- `OPENROUTER_API_KEY`: hosted Jev key. `.env` in the server's working directory is loaded at startup; a variable already in the environment wins.
+- `OPENROUTER_API_KEY`: hosted Jev key. `.env` in the server's working directory and `~/.specdev/.env` are loaded at startup; a variable already in the environment wins.
+- `SURREALDB_HOST`: remote SurrealDB `ws://` or `wss://` endpoint.
+- `SURREALDB_NAMESPACE`, `SURREALDB_NAME`: namespace and database selected after sign-in.
+- `SURREALDB_USER`, `SURREALDB_PASSWORD`: sign-in credentials, held only by the server.
+- `SURREALDB_AUTH_LEVEL`: `root` (default), `namespace`, or `database`.
 - `SPECDEV_SERVER_SOCKET`: socket path, default `$SPECDEV_HOME/specdev-server.sock`.
 - `SPECDEV_SERVER_BIN` (read by the CLI): the server binary `specdev service start` runs.
+- `SPECDEV_AGENT` (read by the CLI): the agent's name for `specdev msg`, when `--as` is not given.
 - `SPECDEV_SERVER_QUEUE_CAPACITY`: waiting decide requests, default `8` (1 to 1024).
 - `SPECDEV_SERVER_TIMEOUT_SECONDS`: decide deadline, default `30` (1 to 3600); also the upstream HTTP timeout.
 - `SPECDEV_SERVER_LOG`: stderr log filter, default `info`. Takes a level (`debug`) or a `target=level` list. `RUST_LOG` is ignored.
@@ -102,4 +159,4 @@ The separate call log, `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (user-only), get
 
 ## From the CLI
 
-The `specdev` CLI (default `service` feature) is the client: `specdev service start|stop` run and stop the server; `specdev service status` shows the server, decider, queue, the current project, and the cache; `specdev stats` reports code stats with hotspots flagged against the project's thresholds; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon. `specdev status` shows in one line whether the server is up. See [commands](commands.md#server-commands).
+The `specdev` CLI is always built with the service client: `specdev service start|stop` run and stop the server; `specdev service status` shows the server, decider, queue, the current project, and the cache; `specdev service health` checks the server and remote store; `specdev stats` reports code stats with hotspots flagged against the project's thresholds; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon; `specdev msg` reads and writes the mailbox; `specdev status` shows in one line whether the server is up. See [commands](commands.md#server-commands).

@@ -21,7 +21,7 @@ specdev init
 specdev skill install --local
 ```
 
-`init` creates missing spec files and project configuration, and adds a skill pointer to `AGENTS.md`. Existing files are preserved. The local skill installs into `.agents/skills/`; omit `--local` to install globally instead.
+`init` creates missing spec files and project configuration, and adds a skill pointer to `AGENTS.md`. Existing files are preserved. The local skill installs into `.agents/skills/`; omit `--local` to install globally instead. After upgrading the CLI, `specdev skill update` brings the installed skills to its version, and `specdev check` warns when the local skill is stale.
 
 ## Give your agent a starting point
 

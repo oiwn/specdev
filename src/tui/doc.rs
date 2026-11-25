@@ -151,10 +151,12 @@ impl Doc {
         }
     }
 
-    /// Insert `^^^ <text>` after the target's last source line and return
-    /// the new file content. A list item gets an indented continuation line
-    /// right under it (the list stays tight); a block gets a blank-padded
-    /// line after it. Refuses read-only targets without touching anything.
+    /// Insert `^^^ <text>` as the last line of the target's dialogue and
+    /// return the new file content. A list item gets an indented continuation
+    /// line under its own lines, markers included (the list stays tight); a
+    /// block gets a blank-padded line after itself, or after its last marker
+    /// when a `^^^`/`&&&` run follows it, so a follow-up lands below the
+    /// latest answer. Refuses read-only targets without touching anything.
     pub fn insert_remark(
         &self,
         block: usize,
@@ -180,7 +182,13 @@ impl Doc {
                     false,
                 )
             }
-            None => (format!("^^^ {text}"), *vb.md.lines.end(), true),
+            None => {
+                let after = self
+                    .remarks_of(block, None)
+                    .last()
+                    .map_or(*vb.md.lines.end(), |&(line, _)| line);
+                (format!("^^^ {text}"), after, true)
+            }
         };
         self.edit_at(after, |lines, at| {
             insert_lines(lines.iter().map(String::as_str), at, &line, pad)
@@ -223,6 +231,22 @@ impl Doc {
                 .collect(),
             (None, _) => Vec::new(),
         }
+    }
+
+    /// The block a remark aimed at `block` attaches to: the block itself,
+    /// or on a `^^^`/`&&&` marker block the content block it belongs to,
+    /// the nearest block above that isn't a marker. That block's rules
+    /// decide, so a marker under a read-only block is read-only too.
+    /// `None` when markers run up to the top of the file: there is no
+    /// content to attach to.
+    pub fn attached_to(&self, block: usize) -> Option<usize> {
+        self.blocks.get(block)?;
+        (0..=block).rev().find(|&b| {
+            !matches!(
+                self.blocks[b].md.kind,
+                DocKind::Paragraph { marker: Some(_) }
+            )
+        })
     }
 
     /// The `^^^` line an edit or delete at the cursor targets: the target's
@@ -710,6 +734,95 @@ Some paragraph.
         let doc = Doc::from_content(Path::new("specs/ctx.md"), answered).unwrap();
         assert_eq!(doc.open_remark(0, None), None);
         assert_eq!(doc.remark_line(0, None), Some(3));
+    }
+
+    #[test]
+    fn a_marker_block_attaches_to_the_block_above_it() {
+        let doc = Doc::from_content(
+            Path::new("specs/ctx.md"),
+            "# T\n\npara\n\n^^^ q\n\n&&& a\n\n- one\n\n^^^ on the list\n",
+        )
+        .unwrap();
+        // A content block is its own target. Every marker of the dialogue
+        // below a block attaches to it, and so does the one after the list.
+        let attached: Vec<_> =
+            (0..doc.blocks.len()).map(|b| doc.attached_to(b)).collect();
+        assert_eq!(
+            attached,
+            vec![Some(0), Some(1), Some(1), Some(1), Some(4), Some(4)]
+        );
+        assert_eq!(doc.attached_to(doc.blocks.len()), None);
+        // Markers down to the top of the file have no content to attach to.
+        let top = Doc::from_content(
+            Path::new("specs/ctx.md"),
+            "^^^ q\n\n&&& a\n\npara\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (top.attached_to(0), top.attached_to(1), top.attached_to(2)),
+            (None, None, Some(2))
+        );
+        // Under a block that may not carry remarks, a marker attaches to it
+        // all the same: that block's rule decides.
+        let task = task_file(&TASK.replace("# Task: x\n", "^^^ q\n\n# Task: x\n"));
+        assert_eq!(task.attached_to(1), Some(0));
+        assert!(!task.blocks[0].commentable);
+    }
+
+    #[test]
+    fn a_follow_up_lands_after_the_last_marker() {
+        // A block's dialogue sits below it as marker blocks: the follow-up
+        // goes under the last of them, never between the block and its
+        // first remark.
+        let spec = |content: &str| {
+            Doc::from_content(Path::new("specs/ctx.md"), content).unwrap()
+        };
+        // As reported: two remarks and an answer under a paragraph, a
+        // heading after them.
+        let doc = spec("para\n\n^^^ one\n\n^^^ two\n\n&&& a\n\n### Next\n");
+        assert_eq!(
+            doc.insert_remark(0, None, "follow-up").unwrap(),
+            "para\n\n^^^ one\n\n^^^ two\n\n&&& a\n\n^^^ follow-up\n\n### Next\n"
+        );
+        // Rounds written tight, then a paragraph.
+        let doc = spec("para\n\n^^^ q\n&&& a\n\n^^^ q2\n&&& a2\n\nnext\n");
+        assert_eq!(
+            doc.insert_remark(0, None, "follow-up").unwrap(),
+            "para\n\n^^^ q\n&&& a\n\n^^^ q2\n&&& a2\n\n^^^ follow-up\n\nnext\n"
+        );
+        // A dialogue that ends the file. Read back, the follow-up is the
+        // block's open remark, and scan counts it so.
+        let doc = spec("para\n\n^^^ q\n\n&&& a\n");
+        let out = doc.insert_remark(0, None, "follow-up").unwrap();
+        assert_eq!(out, "para\n\n^^^ q\n\n&&& a\n\n^^^ follow-up\n");
+        assert_eq!(spec(&out).open_remark(0, None), Some(7));
+        assert_eq!(crate::scan::count_markers(&out), (1, 1));
+
+        // Task files: through Task::render, frontmatter and Log untouched.
+        let dialogue = "Some paragraph.\n\n^^^ q\n\n&&& a\n";
+        let content = TASK.replace("Some paragraph.\n", dialogue);
+        let doc = task_file(&content);
+        let paragraph = doc
+            .blocks
+            .iter()
+            .position(|b| b.md.lines == (14..=14))
+            .unwrap();
+        let out = doc.insert_remark(paragraph, None, "follow-up").unwrap();
+        assert_eq!(
+            out,
+            TASK.replace(
+                "Some paragraph.\n",
+                &format!("{dialogue}\n^^^ follow-up\n")
+            )
+        );
+        let before = Task::parse(Path::new("x.md"), &content).unwrap();
+        let after = Task::parse(Path::new("x.md"), &out).unwrap();
+        assert_eq!((after.front, after.log), (before.front, before.log));
+        // The marker blocks themselves still take no remark.
+        assert_eq!(
+            doc.insert_remark(paragraph + 2, None, "x"),
+            Err(READ_ONLY_MARKER.to_string())
+        );
     }
 
     #[test]

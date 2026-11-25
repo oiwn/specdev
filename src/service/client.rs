@@ -32,6 +32,8 @@ pub struct Client {
     socket: PathBuf,
     root: PathBuf,
     timeout: Duration,
+    /// The caller's agent name, sent as `specdev-agent` (the mail routes).
+    agent: Option<String>,
 }
 
 impl Client {
@@ -42,6 +44,7 @@ impl Client {
             socket: specdev_api::paths::socket_path(),
             root: crate::trust::project_root()?,
             timeout: DEFAULT_TIMEOUT,
+            agent: None,
         })
     }
 
@@ -52,6 +55,19 @@ impl Client {
     /// The same client with a different read and write timeout.
     pub fn with_timeout(self, timeout: Duration) -> Self {
         Self { timeout, ..self }
+    }
+
+    /// The same client calling as the named agent.
+    pub fn with_agent(self, agent: String) -> Self {
+        Self {
+            agent: Some(agent),
+            ..self
+        }
+    }
+
+    /// The agent this client calls as, when set.
+    pub fn agent(&self) -> &str {
+        self.agent.as_deref().unwrap_or_default()
     }
 
     /// Whether something accepts connections on the socket.
@@ -141,6 +157,10 @@ impl Client {
         );
         if method == "POST" {
             request.push_str("Content-Type: application/json\r\n");
+        }
+        if let Some(agent) = &self.agent {
+            request
+                .push_str(&format!("{}: {agent}\r\n", specdev_api::AGENT_HEADER));
         }
         request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
         stream

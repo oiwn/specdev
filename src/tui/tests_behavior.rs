@@ -881,6 +881,127 @@ fn c_on_an_open_remark_reopens_it_instead_of_stacking() {
 }
 
 #[test]
+fn enter_on_an_answer_follows_up_after_it() {
+    let original = "para\n\n^^^ asked\n\n&&& answered\n\nnext\n";
+    let mut h = Harness::on(original);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    assert_eq!(h.framed(), "&&& answered");
+    // The answer belongs to the paragraph above it: the composer opens on
+    // that paragraph, for a new remark, since the last one is answered.
+    h.key(KeyCode::Enter);
+    assert!(h.shows_box("comment"));
+    assert!(h.screen().contains("│ para"));
+    assert_eq!(h.typed(), "");
+    assert_eq!(h.bar(), "Enter add · Esc keeps the draft");
+    h.type_text("follow-up");
+    h.key(KeyCode::Enter);
+    // Below the answer, the last line of the dialogue.
+    assert_eq!(
+        h.read("specs/ctx.md"),
+        "para\n\n^^^ asked\n\n&&& answered\n\n^^^ follow-up\n\nnext\n"
+    );
+    assert!(!h.composing());
+    assert_eq!(h.bar(), bar("remark added: follow-up", BLOCK_HINT));
+    assert_eq!(h.framed(), "&&& answered", "the cursor keeps its block");
+    // Enter on the answer again: the follow-up is the paragraph's open
+    // remark now, so it rewords that one, as Enter on the paragraph does.
+    h.key(KeyCode::Enter);
+    assert!(h.shows_box("edit remark"));
+    assert_eq!(h.typed(), "follow-up");
+    h.key(KeyCode::Esc);
+}
+
+#[test]
+fn c_on_the_paragraph_follows_up_after_the_answer_too() {
+    let original = "para\n\n^^^ asked\n\n&&& answered\n\nnext\n";
+    let followed =
+        "para\n\n^^^ asked\n\n&&& answered\n\n^^^ and one more\n\nnext\n";
+    let mut h = Harness::on(original);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    // `c` on the answer opens the composer like Enter does.
+    h.ch('c');
+    assert!(h.shows_box("comment"));
+    h.type_text("and one more");
+    h.key(KeyCode::Esc);
+    assert_eq!(h.read("specs/ctx.md"), original);
+    // The draft belongs to the paragraph, whichever of the two kept it:
+    // `c` on the paragraph reopens it.
+    h.key(KeyCode::Up);
+    h.key(KeyCode::Up);
+    assert_eq!(h.framed(), "para");
+    h.ch('c');
+    assert!(h.shows_box("comment"));
+    assert_eq!(h.typed(), "and one more");
+    // Submitted from the paragraph, the follow-up still lands below the
+    // answer, not between the paragraph and its first remark.
+    h.key(KeyCode::Enter);
+    assert_eq!(h.read("specs/ctx.md"), followed);
+    assert_eq!(h.bar(), bar("remark added: and one more", BLOCK_HINT));
+    assert_eq!(h.framed(), "para", "the cursor keeps its block");
+    assert!(h.screen().contains("^^^ and one more"));
+}
+
+#[test]
+fn enter_on_an_answered_remark_follows_up_after_the_answer() {
+    let mut h = Harness::on("para\n\n^^^ asked\n&&& answered\n\nnext\n");
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    assert_eq!(h.framed(), "^^^ asked");
+    // A remark is part of its paragraph's dialogue too: once answered,
+    // Enter on it adds a follow-up below the answer, instead of reopening
+    // the answered question.
+    h.key(KeyCode::Enter);
+    assert!(h.shows_box("comment"));
+    assert!(h.screen().contains("│ para"));
+    assert_eq!(h.typed(), "");
+    h.type_text("thanks");
+    h.key(KeyCode::Enter);
+    assert_eq!(
+        h.read("specs/ctx.md"),
+        "para\n\n^^^ asked\n&&& answered\n\n^^^ thanks\n\nnext\n"
+    );
+    assert_eq!(h.framed(), "^^^ asked", "the cursor keeps its block");
+    // Unanswered, a remark is its paragraph's open one: Enter on it rewords
+    // that remark.
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    assert_eq!(h.framed(), "^^^ thanks");
+    h.key(KeyCode::Enter);
+    assert!(h.shows_box("edit remark"));
+    assert_eq!(h.typed(), "thanks");
+    h.type_text(" a lot");
+    h.key(KeyCode::Enter);
+    assert_eq!(
+        h.read("specs/ctx.md"),
+        "para\n\n^^^ asked\n&&& answered\n\n^^^ thanks a lot\n\nnext\n"
+    );
+    assert_eq!(h.bar(), bar("remark updated: thanks a lot", BLOCK_HINT));
+}
+
+#[test]
+fn c_on_an_answered_item_follows_up_under_it() {
+    let mut h = Harness::on("- one\n  ^^^ asked\n  &&& answered\n- two\n");
+    h.key(KeyCode::Right);
+    h.ch('>');
+    h.ch('c');
+    // An item's dialogue is part of its own lines: the follow-up goes under
+    // the answer, and the list stays tight.
+    assert!(h.shows_box("comment on item"));
+    assert_eq!(h.typed(), "");
+    h.type_text("ok");
+    h.key(KeyCode::Enter);
+    assert_eq!(
+        h.read("specs/ctx.md"),
+        "- one\n  ^^^ asked\n  &&& answered\n  ^^^ ok\n- two\n"
+    );
+    assert_eq!(h.bar(), bar("remark added: ok", ITEM_HINT));
+}
+
+#[test]
 fn help_opens_on_question_and_any_key_closes_it() {
     let mut h = Harness::on(MIX);
     h.ch('?');
@@ -996,11 +1117,21 @@ fn read_only_targets_refuse_with_a_notice_and_stay_unwritten() {
         bar("remarks inside code blocks are ignored by scan", BLOCK_HINT)
     );
 
-    // A marker line is not content: an answer can't be commented, and has
-    // no remark to edit.
+    // An answer has no remark of its own to edit. (Commenting on it follows
+    // up on the block above: `enter_on_an_answer_follows_up_after_it`.)
     let mut h = Harness::on("para\n\n^^^ note\n\n&&& answer\n\nnext\n");
     h.key(KeyCode::Right);
     h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    assert_eq!(h.framed(), "&&& answer");
+    h.ch('e');
+    assert!(!h.composing());
+    assert_eq!(h.bar(), bar("no ^^^ remark here to edit", BLOCK_HINT));
+
+    // A marker with no block above it has nothing to attach to, and one
+    // under a block that can't carry remarks goes by that block's rule.
+    let mut h = Harness::on("^^^ note\n\n&&& answer\n\npara\n");
+    h.key(KeyCode::Right);
     h.key(KeyCode::Down);
     assert_eq!(h.framed(), "&&& answer");
     h.ch('c');
@@ -1009,9 +1140,20 @@ fn read_only_targets_refuse_with_a_notice_and_stay_unwritten() {
         h.bar(),
         bar("remarks attach to content, not to markers", BLOCK_HINT)
     );
-    h.ch('e');
+    let under_code =
+        "```rust\nlet a = 1;\n```\n\n^^^ asked\n\n&&& answered\n\nnext\n";
+    let mut h = Harness::on(under_code);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    assert_eq!(h.framed(), "&&& answered");
+    h.ch('c');
     assert!(!h.composing());
-    assert_eq!(h.bar(), bar("no ^^^ remark here to edit", BLOCK_HINT));
+    assert_eq!(
+        h.bar(),
+        bar("remarks inside code blocks are ignored by scan", BLOCK_HINT)
+    );
+    assert_eq!(h.read("specs/ctx.md"), under_code);
 
     // An archived task is read-only through and through.
     let mut h = Harness::start(grouped());

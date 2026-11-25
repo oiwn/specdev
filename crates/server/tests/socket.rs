@@ -24,6 +24,12 @@ fn command(home: &Path) -> Command {
         // The server loads `.env` from its working directory; keep it in the
         // temporary home so a developer's `.env` and key never reach a test.
         .env_remove("OPENROUTER_API_KEY")
+        .env_remove("SURREALDB_HOST")
+        .env_remove("SURREALDB_NAMESPACE")
+        .env_remove("SURREALDB_NAME")
+        .env_remove("SURREALDB_USER")
+        .env_remove("SURREALDB_PASSWORD")
+        .env_remove("SURREALDB_AUTH_LEVEL")
         .current_dir(home);
     command
 }
@@ -184,6 +190,169 @@ fn status_decide_errors_and_clean_shutdown_without_a_key() {
     let socket = server.socket.clone();
     server.terminate();
     assert!(!socket.exists(), "shutdown removes the socket");
+}
+
+#[test]
+fn health_without_store_settings_is_unconfigured() {
+    let home = tempfile::TempDir::new().unwrap();
+    let server = Server::start(home.path());
+    let (status, body) = server.get("/v1/health", "");
+    assert_eq!(status, 200);
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert!(body["uptime_s"].is_u64());
+    assert_eq!(body["store"]["state"], "unconfigured");
+}
+
+#[test]
+fn health_loads_store_settings_from_the_home_env_file() {
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        home.path().join(".env"),
+        "SURREALDB_HOST=ws://127.0.0.1:1\n\
+         SURREALDB_NAMESPACE=test\n\
+         SURREALDB_NAME=specdev\n\
+         SURREALDB_USER=root\n\
+         SURREALDB_PASSWORD=not-a-real-secret\n",
+    )
+    .unwrap();
+    let server = Server::start(home.path());
+    let (status, body) = server.get("/v1/health", "");
+    assert_eq!(status, 200);
+    assert_eq!(body["store"]["state"], "error");
+    let message = body["store"]["message"].as_str().unwrap();
+    assert!(!message.contains("not-a-real-secret"), "{message}");
+}
+
+/// A trusted project under `home`, for routes that need one.
+fn trusted_project(home: &Path) -> PathBuf {
+    let root = home.join("proj");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        home.join("trusted.toml"),
+        format!(
+            "[[root]]\npath = \"{}\"\nadded = \"2026-11-25\"\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    root
+}
+
+/// The mail routes as far as a server without a store goes: the agent
+/// header, the project, the query, and the body are checked first, then
+/// each route names the missing store. With a store, the routes run the
+/// handlers the unit tests drive on a SurrealDB in memory.
+#[test]
+fn mail_routes_check_the_caller_and_name_a_missing_store() {
+    let home = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    let server = Server::start(home.path());
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let agent = |dir: &Path, name: &str| {
+        format!("{}specdev-agent: {name}\r\n", for_root(dir))
+    };
+    let body = r#"{"to":"coder","subject":"Unit 2","body":"go"}"#;
+
+    // The agent header is required and must be a valid name.
+    let (status, _, reply) =
+        server.call("POST", "/v1/mail/send", &for_root(&root), body);
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("specdev-agent")
+    );
+    let (status, _, reply) =
+        server.call("POST", "/v1/mail/send", &agent(&root, "Coder"), body);
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+
+    // The project comes from the root header, as on every route.
+    let other = home.path().join("other");
+    let (status, _, reply) =
+        server.call("POST", "/v1/mail/send", &agent(&other, "orch"), body);
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+    let (status, _, reply) =
+        server.call("POST", "/v1/mail/send", "specdev-agent: orch\r\n", body);
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+
+    // A malformed body or query is refused before the store is asked.
+    let (status, _, reply) =
+        server.call("POST", "/v1/mail/send", &agent(&root, "orch"), "{not json");
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    for query in ["wait=abc", "wait=1&wait=2", "last=3", "wait=99999999"] {
+        let (status, reply) =
+            server.get(&format!("/v1/mail/inbox?{query}"), &agent(&root, "orch"));
+        assert_eq!(
+            (status, error_code(&reply)),
+            (400, "bad_request"),
+            "{query}"
+        );
+    }
+
+    // An id that is no mail id is not found without a store.
+    let (status, reply) = server.get("/v1/mail/thread/nope", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), (404, "not_found"));
+
+    // With everything in place, each route says the store is missing.
+    let missing = (503, "store_unconfigured");
+    let (status, _, reply) =
+        server.call("POST", "/v1/mail/send", &agent(&root, "orch"), body);
+    assert_eq!((status, error_code(&reply)), missing);
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SURREALDB_HOST")
+    );
+    let (status, reply) =
+        server.get("/v1/mail/message/mabcde", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), missing, "message");
+    let (status, reply) =
+        server.get("/v1/mail/thread/tabcde", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), missing, "thread");
+    let (status, reply) = server.get("/v1/mail/inbox", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), missing, "inbox");
+    let (status, _, reply) = server.call(
+        "POST",
+        "/v1/mail/close",
+        &agent(&root, "orch"),
+        r#"{"thread":"tabcde"}"#,
+    );
+    assert_eq!((status, error_code(&reply)), missing, "close");
+
+    // Only the five mail routes exist.
+    let (status, reply) = server.get("/v1/mail/nope", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), (404, "not_found"));
+}
+
+#[test]
+fn a_mail_route_on_an_unreachable_store_keeps_the_password() {
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        home.path().join(".env"),
+        "SURREALDB_HOST=ws://127.0.0.1:1\n\
+         SURREALDB_NAMESPACE=test\n\
+         SURREALDB_NAME=specdev\n\
+         SURREALDB_USER=root\n\
+         SURREALDB_PASSWORD=not-a-real-secret\n",
+    )
+    .unwrap();
+    let root = trusted_project(home.path());
+    let server = Server::start(home.path());
+    let headers = format!(
+        "specdev-root: {}\r\nspecdev-agent: orch\r\n",
+        root.display()
+    );
+    let (status, _, reply) = server.call(
+        "POST",
+        "/v1/mail/send",
+        &headers,
+        r#"{"to":"coder","subject":"Unit 2","body":"go"}"#,
+    );
+    assert_eq!((status, error_code(&reply)), (502, "store"));
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("not-a-real-secret"), "{message}");
 }
 
 #[test]

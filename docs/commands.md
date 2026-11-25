@@ -8,15 +8,20 @@ Run commands from your project root. Use `specdev --help` or `specdev task <comm
 specdev init
 specdev skill install --local
 specdev skill check
+specdev skill update       # after upgrading the CLI: refresh the installed skills
 ```
 
 `init` creates missing spec files, `specdev.toml`, and root `CHANGELOG.md` and `AGENTS.md`. Existing files are preserved; the managed specdev section in `AGENTS.md` is added only once. Re-run `init` to restore missing scaffold files.
 
 When the directory is a git root that `specdev-server` doesn't trust yet, `init` asks `Trust <root> for specdev-server? [y/N]`; y records it in `~/.specdev/trusted.toml` (created on first use; `SPECDEV_HOME` moves it), n writes nothing. `init -y` trusts without asking. Without a terminal and without `-y`, `init` prints a hint instead of asking, and an already trusted project is not asked again. See [Project identity](server.md#project-identity).
 
-Omit `--local` to install skills globally. `skill install` installs the bundled skills (the main skill plus `decide`, `code-health`, `orchestrator`, `crew`, and `workspace`) and reports each as installed, updated, or unchanged, with its version. After upgrading the CLI, reinstall the skills. `skill check` reports each installed skill as up to date, needs update (missing, stale, or modified files), or not installed, and prints the install command to fix it. The main skill follows the Agent Skills format and includes examples and a configuration reference.
+Omit `--local` to install skills globally. `skill install` installs the bundled skills (the main skill plus `decide`, `code-health`, `orchestrator`, `crew`, and `workspace`) and reports each as installed, updated, or unchanged, with its version.
 
-To install the CLI from a checkout, run `cargo install --path .`. Default workspace builds select the CLI; it needs neither the server nor an API key. The default `service` feature adds the commands that call a running `specdev-server`; build with `--no-default-features` to leave them out.
+Inside a git repository, `skill install --local` and `skill update` also keep the installed skills visible to git when `.agents/.gitignore` ignores them (a plugin manager can leave a bare `*` there). They add exceptions for the bundled skills in a `# BEGIN specdev` to `# END specdev` block that specdev owns and rewrites in place; every other line of the file stays as it is, and the report says so in one line. Nothing happens when the file is missing, already lets the skills through, or when a root `.gitignore` ignores `.agents/` as a whole, which can't be undone from inside.
+
+After upgrading the CLI, run `specdev skill update` instead of reinstalling by hand. It brings the bundled skills to the installed CLI's version in each scope where any of them is installed (global, local, or both), reports each skill as `skill install` does, and answers `not installed, skipped` for the other scopes. It writes only the bundled skills: other skills in the same folders, and other files in a bundled skill's folder, are left alone. `skill check` reports each installed skill as up to date, needs update (missing, stale, or modified files), or not installed, and prints the command that fixes it. The main skill follows the Agent Skills format and includes examples and a configuration reference.
+
+To install the CLI from a checkout, run `cargo install --path .`. Default workspace builds select the CLI; its spec workflow needs neither the server nor an API key. Service commands are always built and need a running `specdev-server` only when invoked. `--no-default-features` disables the herdr workspace, not the service commands.
 
 ## Server commands
 
@@ -25,14 +30,40 @@ These talk to `specdev-server` over its user-only Unix socket (see [server setup
 ```sh
 specdev service start                   # run specdev-server in the background
 specdev service status                  # server version, decider, queue, this project, cache
+specdev service health                  # server + remote store; non-zero if either is unavailable
 specdev stats src                       # per-function Rust complexity, nesting, and length
 specdev decide --format toon < q.json   # advisory hosted-Jev answers for a JSON request
+specdev msg inbox --as orch --wait 60   # threads with messages you haven't seen (see Mailbox)
 specdev service stop                    # shut the server down
 ```
 
+`service health` prints one line for the server and one for the store. The store line says `connected` with the SurrealDB version and round-trip time, `unconfigured` when the `SURREALDB_*` settings are missing, or `error` with the failure. It exits non-zero unless both are connected; with no server it prints one line naming `specdev service start`. `--format json` returns the same component states, including when the server is absent.
+
 `stats` takes files or directories inside the project, relative to the current directory (default: the current directory). The server parses and caches the metrics per file; the CLI flags hotspots against `[stats.rust]` in `specdev.toml` and prints them as `name:line`. Hotspots are inspection candidates, not automatic refactoring decisions; they and parse errors never fail the command. The project must be trusted (`specdev init`).
 
-`decide` reads `{"state": "...", "questions": {...}}` on stdin (boolean, choice, or score questions) and prints probabilities, the top answer, and confidence per question. The server sends them to hosted Jev; its key comes from `.env` in the directory where `specdev service start` ran, so without one the server answers `decider_unconfigured`. A full queue is a "busy; retry later" error. Decisions are experimental and advisory only: they never approve or change tasks, and we are still finding where they fit into the workflow.
+`decide` reads `{"state": "...", "questions": {...}}` on stdin (boolean, choice, or score questions) and prints probabilities, the top answer, and confidence per question. The server sends them to hosted Jev; its key comes from `.env` in the directory where `specdev service start` ran or from `~/.specdev/.env`, so without one the server answers `decider_unconfigured`. A full queue is a "busy; retry later" error. Decisions are experimental and advisory only: they never approve or change tasks, and we are still finding where they fit into the workflow.
+
+### Mailbox
+
+`specdev msg` is how agents talk to each other through the task store; threads are the mailboxes (see [mailbox](server.md#mailbox)). Every command calls as a named agent: `--as <name>`, or `SPECDEV_AGENT` when the flag is not given. `orch` is the orchestrator: it reads and writes every thread and is the only one who closes them. Any other name sees only the threads it is in.
+
+```sh
+specdev msg send --as orch --to coder --subject "Unit 2" --task task-store/2 --body "implement unit 2"
+echo "done" | specdev msg reply --as coder m7ubnt
+specdev msg show --as coder m7ubnt
+specdev msg thread --as orch tqqgjv --last 5
+specdev msg inbox --as orch --wait 600
+specdev msg close --as orch tqqgjv
+```
+
+- `send --to <name>` starts a thread with `--subject "<s>"` and an optional `--task <ref>` (a task id or a track unit), or posts into `--thread <tid>`. It prints `<mid> in <tid>`. The recipient joins the thread.
+- `reply <mid>` answers a message in its thread, to its sender.
+- `show <mid>` prints the thread header (subject, task, participants, message count), the message line, and the body; it marks the message seen.
+- `thread <tid> [--last N]` prints the header, one line per message, then the bodies of the messages not seen yet, and moves the cursor: the next `thread` prints only what is new.
+- `inbox [--wait <secs>]` prints one line per open thread with unseen messages, `<tid>: 2 new, latest <mid> (<subject>; task <ref>; <other participants>)`, or `nothing new`. With `--wait` (0 to 3600 seconds) it keeps asking the server, once a second, until something arrives or the time is up; Ctrl-C ends it. A reader's own messages never count as new.
+- `close <tid>` closes a thread (`orch` only); a closed thread can still be read.
+
+The body comes from `--body`, or from stdin when the flag is omitted (a heredoc, a file, a pipe); its trailing whitespace is dropped. `--kind` is `prompt` (the default for `send`), `report` (the default for `reply`), `question`, `answer`, or `note`. A body is at most 2,000 characters: a longer one is refused with a hint to put the long text in a file and send the path. Every command prints one line per item and one line on success; `--format json|toon` prints the server's records, with each message's local time added as `time`.
 
 ## Tracks
 
@@ -127,7 +158,7 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 
 ## Check and format
 
-`specdev check` validates task contracts, state/log consistency, dependencies, scope, the task index, formatting, size limits, and spec health. Errors exit 1; warnings do not. It also reports stale local skills. `--verbose` expands size warnings for unchanged files.
+`specdev check` validates task contracts, state/log consistency, dependencies, scope, the task index, formatting, size limits, and spec health. Errors exit 1; warnings do not. It also reports stale local skills (`skill-stale`); `specdev skill update` fixes them. `--verbose` expands size warnings for unchanged files.
 
 `specdev check --staged` is intended for pre-commit hooks. Scope findings are warnings there. In the working tree, scope findings are warnings by default; `[task] explicit_only = false` makes them errors and requires explicit task tracking for changes.
 
@@ -140,7 +171,7 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 - `specdev list [--stats]` lists spec files; `--stats` adds Markdown metrics.
 - `specdev stats [paths...]` reports Rust code stats from the server; see [server commands](#server-commands).
 
-The global `--format json|toon` flag provides structured output for `check`, `task`, `track`, `fmt`, `scan`, `status`, `list`, `stats`, `service`, `decide`, and `ws`. `init`, `skill`, and `tui` support text output only.
+The global `--format json|toon` flag provides structured output for `check`, `task`, `track`, `fmt`, `scan`, `status`, `list`, `stats`, `service`, `decide`, `msg`, and `ws`. `init`, `skill`, and `tui` support text output only.
 
 ## Call log
 

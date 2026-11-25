@@ -225,7 +225,7 @@ State commands already refuse changes that would fail `check`, so you don't need
 - **Repo:** one task in progress (`active-tasks`; tasks in approval don't count), `_index.md` up to date (`index-stale` → `specdev task index`).
 - **Quality** (`quality-*`, `md-table`, `ascii-diagram`): files over their line or word limits, too many plan steps, too large a scope. Act on them: split the task, route content out of `ctx.md`, compress older CHANGELOG entries. Tasks are measured against their declared `grade` (default `[quality.task]`); an over-grade task says so — split it, or raise the grade if the size is real and user-mandated.
 - **Format** (`unformatted`): run `specdev fmt` rather than re-wrapping by hand.
-- **Local skill** (`skill-stale`): the project's `.agents/skills/specdev/` drifted from this specdev version — a stale stamp, modified, or missing file. Fix with `specdev skill install --local`; don't hand-edit an installed skill.
+- **Local skill** (`skill-stale`): the project's `.agents/skills/specdev/` drifted from this specdev version — a stale stamp, modified, or missing file. Fix with `specdev skill update`; don't hand-edit an installed skill.
 
 **Refusals are the safety net.** A state command that would leave the task failing `check` refuses and prints the diagnostics ("refused: this change would make `specdev check` fail"). Fix the cause in the prose or with the right command; never work around a refusal by editing frontmatter or the log.
 

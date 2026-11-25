@@ -1,8 +1,12 @@
 mod code;
+mod database;
 mod decide;
 mod http;
+mod mail;
 mod server;
 mod store;
+#[cfg(test)]
+mod testkit;
 mod worker;
 
 fn main() {

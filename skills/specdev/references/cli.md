@@ -14,8 +14,9 @@ Every command and flag of the `specdev` CLI, for agents. `SKILL.md` says when to
 ## Setup and skill
 
 - `specdev init [-y]` — creates the missing scaffold: `specs/` (overview, ctx, roadmap, ideas, cleanup, `tasks/`, `tasks/done/`), `specdev.toml`, root `CHANGELOG.md` and `AGENTS.md` (adds the managed specdev section once). Existing files are kept; safe to re-run. In a git root it asks whether to trust the project for `specdev-server` (`~/.specdev/trusted.toml`); without a terminal it prints a hint instead. `-y` trusts without asking: never pass it unless the user tells you to.
-- `specdev skill install [--local]` — installs the bundled skills (this one, `decide`, `code-health`). `--local` installs into the project's `.agents/skills/`; without it, globally. Overwrites installed files with the bundled version.
-- `specdev skill check` — reports whether each installed skill is current, stale (older specdev), or modified. Fix with `specdev skill install [--local]`; never hand-edit an installed skill.
+- `specdev skill install [--local]` — installs the bundled skills (this one, `decide`, `code-health`, and with the default `herdr` feature `orchestrator`, `crew`, `workspace`). `--local` installs into the project's `.agents/skills/`; without it, globally. Overwrites installed files with the bundled version. With `--local` in a git repository, it also adds specdev's exceptions to `.agents/.gitignore` when that file ignores the installed skills (a `# BEGIN specdev` block specdev owns); the rest of the file stays as it is.
+- `specdev skill update` — after the CLI is upgraded, brings the bundled skills to its version in each scope where any of them is installed (`~/.agents/skills/` and the project's `.agents/skills/`), and reports each skill as `skill install` does; any other scope is `not installed, skipped`. Writes only the bundled skills: other skills in those folders, and other files inside a bundled skill's folder, stay as they are. Sees to the project's `.agents/.gitignore` as `skill install --local` does.
+- `specdev skill check` — reports whether each installed skill is current, stale (older specdev), or modified. Fix with `specdev skill update`; never hand-edit an installed skill. `specdev check` says the same for the project's local skill (`skill-stale`).
 
 ## Inspecting specs
 
@@ -54,13 +55,26 @@ A task file is `specs/tasks/<id>.md`: frontmatter and `## Log` are owned by spec
 
 ## Server commands
 
-Need the `service` cargo feature (on by default) and, except for `service start`, a running `specdev-server`. When it isn't running, they exit 1 with the command that starts it (`specdev service start`). Each call sends the current directory so the server knows the project; `stats` needs the project to be trusted (`specdev init`).
+Need a running `specdev-server` (the service commands are always built; `--no-default-features` only turns off the herdr workspace). When it isn't running, they exit 1 with the command that starts it (`specdev service start`). Each call sends the current directory so the server knows the project; `stats` and `msg` need the project to be trusted (`specdev init`), and `msg` needs the server's `SURREALDB_*` settings and the schema applied (`surrealkit sync`, see `docs/server.md`).
 
 - `specdev service start` — starts `specdev-server` in the background and waits until it answers; prints version, device, and the log path (`~/.specdev/logs/server.log`). Already running: says so, exit 0. The binary is `SPECDEV_SERVER_BIN`, else the one next to `specdev`, else on `PATH`.
 - `specdev service stop` — asks the server to shut down and waits until its socket is gone. Not running: says so, exit 0. Other projects and agents share the server: stop it only when the user asks.
 - `specdev service status` — server version, model state and device, decide queue, this directory's project, and cache counts (projects, files, functions).
 - `specdev stats [PATHS...]` — per-function stats for Rust sources: complexity, nesting, length, first line. Paths are files or directories inside the project, relative to the current directory; no path means the current directory. Directories are walked for `.rs` files, skipping `target/`, dot-directories, and symlinks. The server parses and caches per file; the CLI flags hotspots against `[stats.rust]` in `specdev.toml`. Hotspots and parse errors are findings, not failures; a path outside the project or a missing one is an error.
 - `specdev decide` — reads `{"state": "…", "questions": {…}}` on stdin (boolean, choice, or score questions; 1 to 8 per request) and prints probabilities, the top answer, and confidence per question. A full queue is retried automatically (up to 10 times, 1 s apart). Answers are advisory: they never approve, block, or change anything. See the `decide` skill for the request format.
+
+## Mailbox
+
+`specdev msg` passes prompts, reports, questions, and answers between agents through the task store; a thread is the mailbox. Every command calls as a named agent: `--as <name>` (`[a-z0-9-]{1,32}`, such as `orch`, `coder`, `coder-2`), or `SPECDEV_AGENT` when the flag is not given. `orch` reads and writes every thread and is the only one who closes them; any other name sees only the threads it is in, and anything else is "not found". Needs the running server, a trusted project, and the store with its schema (`docs/server.md`).
+
+- `specdev msg send --to <NAME> (--thread <TID> | --subject "<S>" [--task <REF>]) [--kind <K>] [--body "<TEXT>"]` — starts a thread (with `--subject`, and `--task` naming a task id or a track unit), or posts into `--thread`. The recipient joins the thread. Prints `<MID> in <TID>`.
+- `specdev msg reply <MID> [--kind <K>] [--body "<TEXT>"]` — answers the message in its thread, to its sender. Prints `<MID> in <TID>`.
+- `specdev msg show <MID>` — prints the thread header (subject, task, participants, message count), the message line, and the body; marks the message seen.
+- `specdev msg thread <TID> [--last <N>]` — prints the header, one line per message (all, or the last N), then the bodies of the messages not seen yet; moves the cursor, so the next call shows only what is new.
+- `specdev msg inbox [--wait <SECS>]` — one line per open thread with unseen messages: `<TID>: 2 new, latest <MID> (<subject>; task <ref>; <other participants>)`, or `nothing new`. `--wait` (0 to 3600) keeps asking once a second until something arrives; use it to block until a reply lands. Your own messages never count as new.
+- `specdev msg close <TID>` — closes the thread. `orch` only.
+
+The body comes from `--body` or from stdin (a heredoc or a pipe; trailing whitespace is dropped); a terminal refuses to wait for one. Kinds: `prompt` (default for `send`), `report` (default for `reply`), `question`, `answer`, `note`. A body is at most 2,000 characters; a longer one is refused with a hint to put the long text in a file and send the path. Output is one line per item and one line on success; `--format json|toon` prints the server's records with each message's local time as `time`. When an orchestrator hands you a message id, read it with `msg show`, then answer with `msg reply`.
 
 ## Call log
 
@@ -72,4 +86,5 @@ Every `specdev` call and every `specdev-server` request is appended as one JSON 
 - `SPECDEV_SERVER_SOCKET` — the server's socket path (default `$SPECDEV_HOME/specdev-server.sock`).
 - `SPECDEV_SERVER_BIN` — the server binary `service start` runs.
 - `SPECDEV_SESSION` — names the session in the call log; default is the project directory. Also sent to the server.
+- `SPECDEV_AGENT` — the agent's name for `specdev msg` when `--as` is not given.
 - `SPECDEV_CALL_LOG` — `0` turns the call log off.

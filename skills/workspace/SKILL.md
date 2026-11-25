@@ -35,7 +35,7 @@ description: >
 
 - `Split(Right | Down, ratio, first, second)`: two panes side by side (`Right`) or stacked (`Down`). `ratio` is the first pane's share, strictly between 0 and 1. Nest splits for more panes.
 - `Cmd("…")`: a shell pane with the command typed in. The shell stays when the command exits.
-- `Agent(name: "…", kind: "…", args: [...], env: {...})`: an agent herdr starts and tracks. `kind` is the herdr agent kind (`claude`, `opencode`, `pi`, …); `args` are passed to the agent (optional).
+- `Agent(name: "…", kind: "…", args: [...], env: {...})`: an agent herdr starts and tracks. `kind` is the herdr agent kind (`claude`, `opencode`, `pi`, …); `args` are passed to the agent (optional). specdev passes `args` and `env` through unchanged. To preload an agent's prompt, model, or permissions, write the harness's own file and point at it, for example `Agent(name: "coder", kind: "opencode", args: ["--agent", "coder"])` with `.opencode/agent/coder.md`, or `env: { "OPENCODE_CONFIG": "crew/coder.json" }`.
 - `Shell`: a plain shell.
 
 ## Rules `ws up` checks

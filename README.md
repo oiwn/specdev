@@ -19,7 +19,7 @@ specdev init
 specdev skill install --local
 ```
 
-For a global skill installation, use `specdev skill install` instead. Local skills live in `.agents/skills/`; global skills live in `~/.agents/skills/`.
+For a global skill installation, use `specdev skill install` instead. Local skills live in `.agents/skills/`; global skills live in `~/.agents/skills/`. After upgrading the CLI, `specdev skill update` brings the installed skills to its version.
 
 Ask your agent to read the specs, plan a task, or continue the current work. The skill supplies the detailed workflow; you review plans and accept results.
 
@@ -35,6 +35,7 @@ specdev check                       # Check spec and task consistency
 specdev status                      # See current spec health
 specdev fmt                         # Format the specs
 specdev skill check                 # See whether installed skills are current
+specdev skill update                # Bring installed skills to the installed CLI's version
 ```
 
 The CLI manages task status, scope, and history while preserving task prose. It checks for drift; your agent runs the project's tests and builds.

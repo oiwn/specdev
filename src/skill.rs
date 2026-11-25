@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::Error;
 use crate::diag::Diagnostic;
@@ -39,8 +40,10 @@ pub struct BundledSkill {
 }
 
 /// Every bundled skill — the core specdev skill plus the experimental ones
-/// (0020). `install`, `check`, and `local_drift` all iterate this table;
-/// a new skill drops in here and everywhere picks it up.
+/// (0020). `install`, `update`, `check`, and `local_drift` all iterate this
+/// table and nothing else, so `update` never touches a skill specdev doesn't
+/// bundle (vendor skills, copies under another name); a new skill drops in
+/// here and everywhere picks it up.
 pub const SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "specdev",
@@ -79,26 +82,312 @@ fn core_skill() -> &'static BundledSkill {
         .expect("core skill bundled")
 }
 
-pub fn install(local: bool) -> Result<(), Error> {
-    let (label, base) = if local {
-        ("Local", PathBuf::from(".agents/skills"))
-    } else {
-        ("Global", home_dir().join(".agents/skills"))
-    };
-    let display = display_path(label, &base);
+/// One install scope: the global `~/.agents/skills` or the project's
+/// `.agents/skills`.
+struct Scope {
+    label: &'static str,
+    base: PathBuf,
+    display: String,
+}
 
-    let mut skills = Vec::new();
-    for skill in SKILLS {
-        skills.push(install_skill_to(&base.join(skill.name), skill)?);
+impl Scope {
+    fn new(local: bool) -> Self {
+        if local {
+            Scope::local()
+        } else {
+            Scope::global()
+        }
     }
 
-    let scope = ScopeInstall {
-        label,
-        display,
-        skills,
-    };
-    print!("{}", render_install(&scope, &Palette::detect()));
+    fn global() -> Self {
+        let base = home_dir().join(".agents/skills");
+        Scope {
+            label: "Global",
+            display: display_path(&base),
+            base,
+        }
+    }
+
+    fn local() -> Self {
+        Scope {
+            label: "Local",
+            base: PathBuf::from(".agents/skills"),
+            display: ".agents/skills".to_string(),
+        }
+    }
+
+    /// Both scopes, global first, as `check` and `update` report them.
+    fn both() -> [Scope; 2] {
+        [Scope::global(), Scope::local()]
+    }
+
+    /// Where one bundled skill installs in this scope.
+    fn target(&self, skill: &BundledSkill) -> PathBuf {
+        self.base.join(skill.name)
+    }
+
+    /// The project's own scope, the only one with a `.gitignore` to mind.
+    fn is_local(&self) -> bool {
+        self.label == "Local"
+    }
+
+    /// Installed once any bundled skill is in it — the line `check` draws
+    /// between an expanded scope and "not installed". Other skills in the
+    /// folder don't count: they are not specdev's to update.
+    fn is_installed(&self) -> bool {
+        SKILLS
+            .iter()
+            .any(|skill| self.target(skill).join("SKILL.md").exists())
+    }
+}
+
+pub fn install(local: bool) -> Result<(), Error> {
+    let scope = Scope::new(local);
+    let report = with_gitignore_note(&scope, install_scope(&scope)?);
+    print!("{}", render_install(&report, &Palette::detect()));
     Ok(())
+}
+
+/// `skill update`: bring every scope that already holds a bundled skill to
+/// the bundled version, and leave the other scopes alone. All scopes are
+/// brought up to date before anything is printed.
+pub fn update() -> Result<(), Error> {
+    let mut scopes = Vec::new();
+    for scope in Scope::both() {
+        scopes.push(match update_scope(&scope)? {
+            Some(report) => {
+                ScopeUpdate::Updated(with_gitignore_note(&scope, report))
+            }
+            None => ScopeUpdate::Skipped(scope),
+        });
+    }
+    print!("{}", render_update(&scopes, &Palette::detect()));
+    Ok(())
+}
+
+/// Install every bundled skill into one scope; nothing else.
+fn install_scope(scope: &Scope) -> Result<ScopeInstall, Error> {
+    let mut skills = Vec::new();
+    for skill in SKILLS {
+        skills.push(install_skill_to(&scope.target(skill), skill)?);
+    }
+    Ok(ScopeInstall {
+        label: scope.label,
+        display: scope.display.clone(),
+        skills,
+        note: None,
+    })
+}
+
+/// The project's scope gets its `.gitignore` seen to after the install
+/// (see `unignore_local_skills`). Only the commands go through here, so a
+/// test on a temporary folder never reaches for a real `.agents/`.
+fn with_gitignore_note(scope: &Scope, mut report: ScopeInstall) -> ScopeInstall {
+    if scope.is_local() {
+        report.note = unignore_local_skills(Path::new(""));
+    }
+    report
+}
+
+/// `skill update` in one scope: `None` when nothing is installed there, so
+/// nothing is written.
+fn update_scope(scope: &Scope) -> Result<Option<ScopeInstall>, Error> {
+    if !scope.is_installed() {
+        return Ok(None);
+    }
+    install_scope(scope).map(Some)
+}
+
+const IGNORE_FILE: &str = ".agents/.gitignore";
+const IGNORE_BEGIN: &str = "# BEGIN specdev";
+const IGNORE_END: &str = "# END specdev";
+
+/// After a local install: a plugin manager (symposium) can leave a bare `*`
+/// in `.agents/.gitignore`, which ignores everything specdev just installed.
+/// Where that file is what ignores the skills, add specdev's exceptions to
+/// it; the returned line says so in the report. `None` when there was
+/// nothing to do: no such file, the skills aren't ignored, or git can't say.
+/// Never a failure: the skills are installed, and this is a courtesy.
+fn unignore_local_skills(root: &Path) -> Option<Note> {
+    if !gitignore_ignores_skills(root).unwrap_or(false) {
+        return None;
+    }
+    let path = root.join(IGNORE_FILE);
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(reason) => {
+            return Some(Note::attention(format!(
+                "{IGNORE_FILE} ignores the installed skills, but specdev can't read it: {reason}"
+            )));
+        }
+    };
+    let in_place = block_range(&existing).is_some();
+    match with_ignore_block(&existing) {
+        Some(text) => match fs::write(&path, text) {
+            Ok(()) => Some(Note::done(format!(
+                "{IGNORE_FILE} ignored the installed skills; exceptions {}",
+                if in_place { "updated" } else { "added" }
+            ))),
+            Err(reason) => Some(Note::attention(format!(
+                "{IGNORE_FILE}: can't add exceptions for the installed skills: {reason}"
+            ))),
+        },
+        None => Some(Note::attention(format!(
+            "{IGNORE_FILE}: its specdev block is current, but a later line still ignores the installed skills"
+        ))),
+    }
+}
+
+/// Whether `.agents/.gitignore` ignores a file specdev installs under
+/// `.agents/skills/`, by asking git: `check-ignore` reads every ignore source
+/// with the user's own rules and names the file and pattern that decided each
+/// path, so a root `.gitignore` (which can't be undone from inside) and
+/// other files don't count. `None` when git can't answer (no git, or no
+/// repository here); nothing ignores the skills then either way.
+fn gitignore_ignores_skills(root: &Path) -> Option<bool> {
+    if !root.join(IGNORE_FILE).exists() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for skill in SKILLS {
+        let dir = format!(".agents/skills/{}", skill.name);
+        let files = skill
+            .files
+            .iter()
+            .map(|(rel, _)| *rel)
+            .chain([META_FILENAME]);
+        for rel in files {
+            paths.extend_from_slice(format!("{dir}/{rel}").as_bytes());
+            paths.push(0);
+        }
+    }
+    // The prefix is relative to the repository root: empty there, a path
+    // ending in `/` below it; it ends with a newline either way.
+    let prefix = git(root, &["rev-parse", "--show-prefix"], &[], &[0])?;
+    let source = format!("{}.agents/.gitignore", prefix.trim_end());
+    let report = git(
+        root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "check-ignore",
+            "--no-index",
+            "-v",
+            "-z",
+            "--stdin",
+        ],
+        &paths,
+        &[0, 1],
+    )?;
+    Some(gitignore_decides(&source, &report))
+}
+
+/// Whether `git check-ignore -v -z`'s report names `source` as the file
+/// whose pattern decided a path. The fields come NUL-separated in fours:
+/// source, line, pattern, path. A negation doesn't ignore.
+fn gitignore_decides(source: &str, report: &str) -> bool {
+    report
+        .split('\0')
+        .collect::<Vec<_>>()
+        .chunks(4)
+        .filter(|entry| entry.len() == 4)
+        .any(|entry| entry[0] == source && !entry[2].starts_with('!'))
+}
+
+/// `git -C <root> <args>` with `input` on its stdin: stdout when the exit
+/// status is one of `ok` (git answers "no" with 1 for `check-ignore`), `None`
+/// when git can't run or refuses.
+fn git(root: &Path, args: &[&str], input: &[u8], ok: &[i32]) -> Option<String> {
+    let dir = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(input).ok()?;
+    let output = child.wait_with_output().ok()?;
+    let code = output.status.code()?;
+    ok.contains(&code)
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The exceptions that make every bundled skill visible again, whatever the
+/// file ignores: `skills/` first (git can't re-include a path whose parent
+/// directory is excluded), then each skill's folder and everything in it
+/// (after a bare `*`, files inside a re-included folder match `*` again).
+/// No trailing newline; the caller writes the file's own.
+fn ignore_block() -> String {
+    let mut lines = vec![IGNORE_BEGIN.to_string(), "!/skills/".to_string()];
+    for skill in SKILLS {
+        lines.push(format!("!/skills/{}/", skill.name));
+        lines.push(format!("!/skills/{}/**", skill.name));
+    }
+    lines.push(IGNORE_END.to_string());
+    lines.join("\n")
+}
+
+/// `existing` with specdev's block of exceptions: where a block stands
+/// already, else at the end. Every other byte stays as written, the file's
+/// own line ending included. `None` when the block is there as it should be.
+fn with_ignore_block(existing: &str) -> Option<String> {
+    let eol = line_ending(existing);
+    let block = ignore_block().replace('\n', eol);
+    let mut out = String::with_capacity(existing.len() + block.len());
+    match block_range(existing) {
+        Some((start, end)) => {
+            out.push_str(&existing[..start]);
+            out.push_str(&block);
+            out.push_str(&existing[end..]);
+        }
+        None => {
+            out.push_str(existing);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(eol);
+            }
+            out.push_str(&block);
+            out.push_str(eol);
+        }
+    }
+    (out != existing).then_some(out)
+}
+
+/// Where the last complete block stands: from the start of its `BEGIN` line
+/// to the end of its `END` line, line endings excluded.
+fn block_range(text: &str) -> Option<(usize, usize)> {
+    let mut found = None;
+    let mut begin = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let marker = line.trim();
+        if marker == IGNORE_BEGIN {
+            begin = Some(at);
+        } else if marker == IGNORE_END
+            && let Some(start) = begin
+        {
+            begin = None;
+            found = Some((start, at + line.trim_end().len()));
+        }
+        at += line.len();
+    }
+    found
+}
+
+/// The file's line ending: CRLF only when it uses nothing else.
+fn line_ending(text: &str) -> &'static str {
+    let newlines = text.matches('\n').count();
+    if newlines > 0 && text.matches("\r\n").count() == newlines {
+        "\r\n"
+    } else {
+        "\n"
+    }
 }
 
 /// The core specdev skill at an exact directory (tests).
@@ -175,20 +464,12 @@ fn change_counts(added: usize, changed: usize) -> String {
 }
 
 pub fn check() -> Result<(), Error> {
-    let global_base = home_dir().join(".agents/skills");
-    let local_base = PathBuf::from(".agents/skills");
-    let global_display = display_path("Global", &global_base);
-    let scopes = [
-        ("Global", global_base, global_display),
-        ("Local", local_base, ".agents/skills".to_string()),
-    ];
-
     let mut reports = Vec::new();
-    for (label, base, display) in scopes {
+    for scope in Scope::both() {
         let mut skills = Vec::new();
         for skill in SKILLS {
-            let target = base.join(skill.name);
-            let report = check_skill_at(&target, CURRENT_VERSION, skill)?;
+            let report =
+                check_skill_at(&scope.target(skill), CURRENT_VERSION, skill)?;
             skills.push(SkillCheck {
                 name: skill.name,
                 installed: report.installed,
@@ -196,8 +477,8 @@ pub fn check() -> Result<(), Error> {
             });
         }
         reports.push(ScopeCheck {
-            label,
-            display,
+            label: scope.label,
+            display: scope.display,
             skills,
         });
     }
@@ -316,19 +597,16 @@ fn parse_parts(s: &str) -> Vec<u64> {
     s.split('.').filter_map(|p| p.parse::<u64>().ok()).collect()
 }
 
-fn display_path(label: &str, base: &Path) -> String {
-    if label != "Global" {
-        return base.display().to_string();
-    }
-    let home = home_dir();
-    match base.strip_prefix(&home) {
+/// The global scope's path, with the home directory shown as `~`.
+fn display_path(base: &Path) -> String {
+    match base.strip_prefix(home_dir()) {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => base.display().to_string(),
     }
 }
 
-/// ANSI palette for `skill check` and `skill install`: raw escapes, only when
-/// stdout is a terminal and `NO_COLOR` is unset.
+/// ANSI palette for `skill check`, `skill install`, and `skill update`: raw
+/// escapes, only when stdout is a terminal and `NO_COLOR` is unset.
 struct Palette {
     color: bool,
 }
@@ -405,6 +683,39 @@ struct ScopeInstall {
     label: &'static str,
     display: String,
     skills: Vec<InstallReport>,
+    /// Something done, or not done, outside the skills folder (`.gitignore`).
+    note: Option<Note>,
+}
+
+/// One line under a scope's rows.
+struct Note {
+    text: String,
+    tone: Tone,
+}
+
+impl Note {
+    fn done(text: String) -> Self {
+        Note {
+            text,
+            tone: Tone::Ok,
+        }
+    }
+
+    /// Done what could be done, but the user may want to look.
+    fn attention(text: String) -> Self {
+        Note {
+            text,
+            tone: Tone::Action,
+        }
+    }
+}
+
+/// One scope as `skill update` reports it.
+enum ScopeUpdate {
+    /// Held a bundled skill: every bundled skill is at the bundled version.
+    Updated(ScopeInstall),
+    /// Held none: nothing was written.
+    Skipped(Scope),
 }
 
 /// The outcome of installing one skill, with the version and change counts
@@ -567,13 +878,6 @@ fn tone_for(state: &FileState) -> Tone {
     }
 }
 
-fn install_command(label: &str) -> &'static str {
-    match label {
-        "Global" => "specdev skill install",
-        _ => "specdev skill install --local",
-    }
-}
-
 fn render_check(scopes: &[ScopeCheck], palette: &Palette) -> String {
     let rows: Vec<Vec<Row>> = scopes
         .iter()
@@ -619,20 +923,24 @@ fn render_check(scopes: &[ScopeCheck], palette: &Palette) -> String {
 
     let mut out = String::new();
     for (scope, scope_rows) in scopes.iter().zip(&rows) {
-        let label = palette.bold(&format!("{:<label_width$}", scope.label));
         if !scope_rows.iter().any(|row| row.installed) {
-            out.push_str(&label);
-            out.push_str(&palette.bold(&format!("{:<path_width$}", scope.display)));
-            out.push_str(&palette.dim("not installed"));
-            out.push('\n');
+            out.push_str(&render_collapsed_scope(
+                scope.label,
+                &scope.display,
+                label_width,
+                path_width,
+                "not installed",
+                palette,
+            ));
             continue;
         }
 
+        let label = palette.bold(&format!("{:<label_width$}", scope.label));
         out.push_str(&label);
         out.push_str(&palette.bold(&scope.display));
         out.push('\n');
 
-        // One install hint per scope, on its first skill that needs action.
+        // One update hint per scope, on its first skill that needs action.
         let hint_at = scope_rows.iter().position(|row| row.needs_install);
         for (index, row) in scope_rows.iter().enumerate() {
             let hint_here = hint_at == Some(index);
@@ -655,9 +963,8 @@ fn render_check(scopes: &[ScopeCheck], palette: &Palette) -> String {
                 out.push_str(&" ".repeat(detail_width));
             }
             if hint_here {
-                out.push_str(
-                    &palette.dim(&format!("run: {}", install_command(scope.label))),
-                );
+                // One command covers every scope, so the hint names no flag.
+                out.push_str(&palette.dim("run: specdev skill update"));
             }
             out.push('\n');
 
@@ -671,52 +978,138 @@ fn render_check(scopes: &[ScopeCheck], palette: &Palette) -> String {
     out
 }
 
-fn render_install(scope: &ScopeInstall, palette: &Palette) -> String {
-    let name_width = scope
-        .skills
-        .iter()
-        .map(|skill| skill.name.len())
-        .max()
-        .unwrap_or(0)
-        + 1;
-    // The state column matches `skill check`, which sizes for "not installed",
-    // so versions line up with check's detail column.
-    let state_width = scope
-        .skills
-        .iter()
-        .map(|skill| skill.state.label().len())
-        .max()
-        .unwrap_or(0)
-        .max("not installed".len())
-        + 5;
-    let detail_width = scope
-        .skills
-        .iter()
-        .map(|skill| skill.detail.chars().count())
-        .max()
-        .unwrap_or(0)
-        + 3;
-    let label_width = "Global".len().max("Local".len()) + 2;
+/// A scope with nothing to list per skill: its label and padded path on one
+/// line, then a dim `note`.
+fn render_collapsed_scope(
+    label: &str,
+    display: &str,
+    label_width: usize,
+    path_width: usize,
+    note: &str,
+    palette: &Palette,
+) -> String {
+    // The note never touches the path, whatever the measured columns.
+    let path_width = path_width.max(display.chars().count() + 1);
+    let mut out = palette.bold(&format!("{:<label_width$}", label));
+    out.push_str(&palette.bold(&format!("{:<path_width$}", display)));
+    out.push_str(&palette.dim(note));
+    out.push('\n');
+    out
+}
 
+/// Column widths of the scope blocks `skill install` and `skill update`
+/// print, measured across every block they print so columns line up.
+struct InstallLayout {
+    label: usize,
+    /// How far a collapsed scope line pads its path.
+    path: usize,
+    name: usize,
+    state: usize,
+    detail: usize,
+}
+
+impl InstallLayout {
+    fn measure<'a>(skills: impl IntoIterator<Item = &'a InstallReport>) -> Self {
+        let mut name = 0;
+        let mut state = 0;
+        let mut detail = 0;
+        for skill in skills {
+            name = name.max(skill.name.len());
+            state = state.max(skill.state.label().len());
+            detail = detail.max(skill.detail.chars().count());
+        }
+        let label = "Global".len().max("Local".len()) + 2;
+        // The name and state columns match `skill check`, which lists every
+        // bundled skill and sizes for "not installed", so the columns line up
+        // with it — collapsed scope lines too when nothing is installed.
+        let name = name.max(
+            SKILLS
+                .iter()
+                .map(|skill| skill.name.len())
+                .max()
+                .unwrap_or(0),
+        );
+        let state = state.max("not installed".len()) + 5;
+        InstallLayout {
+            label,
+            path: (2 + name + 1 + state).saturating_sub(label),
+            name: name + 1,
+            state,
+            detail: detail + 3,
+        }
+    }
+}
+
+/// One scope with its skill rows: the header, then a row per skill.
+fn render_scope(
+    scope: &ScopeInstall,
+    layout: &InstallLayout,
+    palette: &Palette,
+) -> String {
+    let InstallLayout {
+        label,
+        name,
+        state,
+        detail,
+        ..
+    } = *layout;
     let mut out = String::new();
-    out.push_str(&palette.bold(&format!("{:<label_width$}", scope.label)));
+    out.push_str(&palette.bold(&format!("{:<label$}", scope.label)));
     out.push_str(&palette.bold(&scope.display));
     out.push('\n');
     for skill in &scope.skills {
-        out.push_str(&format!("  {:<name_width$}", skill.name));
+        out.push_str(&format!("  {:<name$}", skill.name));
         out.push_str(
             &skill
                 .state
                 .tone()
-                .paint(palette, &format!("{:<state_width$}", skill.state.label())),
+                .paint(palette, &format!("{:<state$}", skill.state.label())),
         );
         if skill.counts.is_empty() {
             out.push_str(&skill.detail);
         } else {
-            out.push_str(&format!("{:<detail_width$}", skill.detail));
+            out.push_str(&format!("{:<detail$}", skill.detail));
             out.push_str(&skill.counts);
         }
         out.push('\n');
+    }
+    if let Some(note) = &scope.note {
+        out.push_str("  ");
+        out.push_str(&note.tone.paint(palette, &note.text));
+        out.push('\n');
+    }
+    out
+}
+
+fn render_install(scope: &ScopeInstall, palette: &Palette) -> String {
+    render_scope(scope, &InstallLayout::measure(&scope.skills), palette)
+}
+
+fn render_update(scopes: &[ScopeUpdate], palette: &Palette) -> String {
+    let layout = InstallLayout::measure(
+        scopes
+            .iter()
+            .filter_map(|scope| match scope {
+                ScopeUpdate::Updated(scope) => Some(&scope.skills),
+                ScopeUpdate::Skipped(_) => None,
+            })
+            .flatten(),
+    );
+    let mut out = String::new();
+    for scope in scopes {
+        match scope {
+            ScopeUpdate::Updated(scope) => {
+                out.push_str(&render_scope(scope, &layout, palette))
+            }
+            ScopeUpdate::Skipped(scope) => out.push_str(&render_collapsed_scope(
+                scope.label,
+                &scope.display,
+                layout.label,
+                layout.path,
+                "not installed, skipped",
+                palette,
+            )),
+        }
     }
     out
 }
@@ -741,7 +1134,7 @@ pub fn local_drift(root: &Path) -> Vec<Diagnostic> {
         let Ok(report) = check_skill_at(&target, CURRENT_VERSION, skill) else {
             continue;
         };
-        let reinstall = "run `specdev skill install --local`";
+        let remedy = "run `specdev skill update`";
         for f in report
             .files
             .iter()
@@ -750,21 +1143,19 @@ pub fn local_drift(root: &Path) -> Vec<Diagnostic> {
             let by = f.installed_by.as_deref().unwrap_or("?");
             let what = match f.state {
                 FileState::Stale => format!(
-                    "is stale (installed by specdev {by}, current is {CURRENT_VERSION}); {reinstall}"
+                    "is stale (installed by specdev {by}, current is {CURRENT_VERSION}); {remedy}"
                 ),
                 FileState::LocallyModified => {
-                    format!(
-                        "differs from the bundled skill; {reinstall} to overwrite"
-                    )
+                    format!("differs from the bundled skill; {remedy} to overwrite")
                 }
                 FileState::NewerThanCurrent => format!(
                     "was installed by a newer specdev ({by}); reinstall the matching version after upgrading"
                 ),
                 FileState::UnknownOrigin => {
-                    format!("has no version stamp; {reinstall}")
+                    format!("has no version stamp; {remedy}")
                 }
                 FileState::Missing => {
-                    format!("is missing from the local skill; {reinstall}")
+                    format!("is missing from the local skill; {remedy}")
                 }
                 FileState::UpToDate => unreachable!("filtered above"),
             };
@@ -927,8 +1318,8 @@ mod tests {
             diags[0].message
         );
         assert!(
-            diags[0].message.contains("specdev skill install --local"),
-            "got {}",
+            diags[0].message.contains("specdev skill update"),
+            "the remedy is update: {}",
             diags[0].message
         );
 
@@ -942,6 +1333,7 @@ mod tests {
         let diags = local_drift(root);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("differs from the bundled skill"));
+        assert!(diags[0].message.contains("specdev skill update"));
 
         // Restored content: silent again; a missing file says so.
         std::fs::write(target.join("SKILL.md"), SKILL_MD).unwrap();
@@ -950,6 +1342,7 @@ mod tests {
         let diags = local_drift(root);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("is missing"));
+        assert!(diags[0].message.contains("specdev skill update"));
     }
 
     #[test]
@@ -1030,22 +1423,32 @@ mod tests {
         assert_eq!(report.state, InstallState::Unchanged);
     }
 
+    /// An install report as `install_skill_to` would return it.
+    fn report(
+        name: &'static str,
+        state: InstallState,
+        detail: &str,
+        counts: &str,
+    ) -> InstallReport {
+        InstallReport {
+            name,
+            state,
+            detail: detail.to_string(),
+            counts: counts.to_string(),
+        }
+    }
+
+    /// A scope rooted at `base` (tests); only `update_scope` reads the disk.
+    fn scope_at(base: &Path) -> Scope {
+        Scope {
+            label: "Local",
+            base: base.to_path_buf(),
+            display: ".agents/skills".to_string(),
+        }
+    }
+
     #[test]
     fn skill_install_plain_rendering() {
-        fn report(
-            name: &'static str,
-            state: InstallState,
-            detail: &str,
-            counts: &str,
-        ) -> InstallReport {
-            InstallReport {
-                name,
-                state,
-                detail: detail.to_string(),
-                counts: counts.to_string(),
-            }
-        }
-
         let scope = ScopeInstall {
             label: "Local",
             display: ".agents/skills".to_string(),
@@ -1062,6 +1465,7 @@ mod tests {
                 report("crew", InstallState::Installed, "0.5.2", ""),
                 report("workspace", InstallState::Installed, "0.5.2", ""),
             ],
+            note: None,
         };
 
         let expected = concat!(
@@ -1074,6 +1478,358 @@ mod tests {
             "  workspace    installed         0.5.2\n",
         );
         assert_eq!(render_install(&scope, &Palette { color: false }), expected);
+
+        // Something done outside the skills folder: one line under the rows.
+        let scope = ScopeInstall {
+            note: Some(Note::done("a note".into())),
+            ..scope
+        };
+        let expected = format!("{expected}  a note\n");
+        assert_eq!(render_install(&scope, &Palette { color: false }), expected);
+    }
+
+    #[test]
+    fn skill_update_plain_rendering() {
+        let updated = || ScopeInstall {
+            label: "Global",
+            display: "~/.agents/skills".to_string(),
+            skills: vec![
+                report(
+                    "specdev",
+                    InstallState::Updated,
+                    "0.5.1 → 0.5.2",
+                    "3 added, 1 changed",
+                ),
+                // Same version, edited by hand: no arrow, still a change.
+                report("decide", InstallState::Updated, "0.5.2", "1 changed"),
+                report("code-health", InstallState::Unchanged, "0.5.2", ""),
+                report("orchestrator", InstallState::Installed, "0.5.2", ""),
+                report("crew", InstallState::Unchanged, "0.5.2", ""),
+                report("workspace", InstallState::Unchanged, "0.5.2", ""),
+            ],
+            note: None,
+        };
+        let global = concat!(
+            "Global  ~/.agents/skills\n",
+            "  specdev      updated           0.5.1 → 0.5.2   3 added, 1 changed\n",
+            "  decide       updated           0.5.2           1 changed\n",
+            "  code-health  unchanged         0.5.2\n",
+            "  orchestrator installed         0.5.2\n",
+            "  crew         unchanged         0.5.2\n",
+            "  workspace    unchanged         0.5.2\n",
+        );
+        let skipped = |label: &'static str, display: &str| {
+            ScopeUpdate::Skipped(Scope {
+                label,
+                base: PathBuf::new(),
+                display: display.to_string(),
+            })
+        };
+        let scopes = [
+            ScopeUpdate::Updated(updated()),
+            skipped("Local", ".agents/skills"),
+        ];
+        assert_eq!(
+            render_update(&scopes, &Palette { color: false }),
+            format!(
+                "{global}Local   .agents/skills           not installed, skipped\n"
+            )
+        );
+
+        // Two installed scopes share one set of columns: the short detail of
+        // the second is padded to the first one's, so change counts line up.
+        // The project's scope can carry a line about its `.gitignore`.
+        let local = ScopeInstall {
+            label: "Local",
+            display: ".agents/skills".to_string(),
+            skills: vec![
+                report("specdev", InstallState::Updated, "0.5.2", "1 changed"),
+                report("decide", InstallState::Unchanged, "0.5.2", ""),
+            ],
+            note: Some(Note::done(
+                ".agents/.gitignore ignored the installed skills; exceptions added"
+                    .into(),
+            )),
+        };
+        let scopes = [ScopeUpdate::Updated(updated()), ScopeUpdate::Updated(local)];
+        let expected = concat!(
+            "Local   .agents/skills\n",
+            "  specdev      updated           0.5.2           1 changed\n",
+            "  decide       unchanged         0.5.2\n",
+            "  .agents/.gitignore ignored the installed skills; exceptions added\n",
+        );
+        assert_eq!(
+            render_update(&scopes, &Palette { color: false }),
+            format!("{global}{expected}")
+        );
+
+        // Nothing installed anywhere: one line per scope, each `check`'s
+        // collapsed line plus ", skipped", so the same columns in every build.
+        let absent = |label: &'static str, display: &str| ScopeCheck {
+            label,
+            display: display.to_string(),
+            skills: SKILLS
+                .iter()
+                .map(|skill| SkillCheck {
+                    name: skill.name,
+                    installed: false,
+                    files: Vec::new(),
+                })
+                .collect(),
+        };
+        let expected = render_check(
+            &[
+                absent("Global", "~/.agents/skills"),
+                absent("Local", ".agents/skills"),
+            ],
+            &Palette { color: false },
+        )
+        .replace("not installed\n", "not installed, skipped\n");
+        assert!(
+            expected.starts_with("Global  ~/.agents/skills")
+                && expected.lines().count() == 2,
+            "{expected}"
+        );
+        let scopes = [
+            skipped("Global", "~/.agents/skills"),
+            skipped("Local", ".agents/skills"),
+        ];
+        assert_eq!(render_update(&scopes, &Palette { color: false }), expected);
+    }
+
+    #[test]
+    fn update_skips_a_missing_scope_and_updates_a_stale_one() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("skills");
+        let scope = scope_at(&base);
+        let bundled = |name: &str| SKILLS.iter().find(|s| s.name == name).unwrap();
+
+        // Nothing installed: skipped, and the scope isn't created.
+        assert!(update_scope(&scope).unwrap().is_none());
+        assert!(!base.exists());
+
+        // A stale core skill (older content and stamp) next to a current one.
+        let specdev = base.join("specdev");
+        install_to(&specdev).unwrap();
+        install_skill_to(&base.join("decide"), bundled("decide")).unwrap();
+        std::fs::write(specdev.join("SKILL.md"), "# old skill\n").unwrap();
+        std::fs::write(specdev.join(META_FILENAME), "specdev_version=0.0.1\n")
+            .unwrap();
+
+        let report = update_scope(&scope)
+            .unwrap()
+            .expect("an installed scope is updated");
+        let (first, rest) = report.skills.split_first().unwrap();
+        assert_eq!(first.name, "specdev");
+        assert_eq!(first.state, InstallState::Updated);
+        assert_eq!(first.detail, format!("0.0.1 → {CURRENT_VERSION}"));
+        assert_eq!(first.counts, "1 changed");
+        assert_eq!(
+            std::fs::read_to_string(specdev.join("SKILL.md")).unwrap(),
+            SKILL_MD
+        );
+        assert_eq!(
+            read_manifest_version(&specdev).as_deref(),
+            Some(CURRENT_VERSION)
+        );
+        assert_eq!(
+            rest[0].state,
+            InstallState::Unchanged,
+            "{} was already current",
+            rest[0].name
+        );
+        for skill in &rest[1..] {
+            assert_eq!(skill.state, InstallState::Installed, "{}", skill.name);
+        }
+
+        // A second run reports nothing but unchanged skills.
+        let report = update_scope(&scope).unwrap().unwrap();
+        assert!(
+            report
+                .skills
+                .iter()
+                .all(|skill| skill.state == InstallState::Unchanged),
+            "{:?}",
+            report.skills
+        );
+    }
+
+    #[test]
+    fn update_leaves_skills_specdev_does_not_bundle_alone() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("skills");
+        let scope = scope_at(&base);
+        let read = |rel: &str| std::fs::read_to_string(base.join(rel)).unwrap();
+
+        // A vendor skill with a stale stamp, and a copy of a bundled skill
+        // under another name, as a plugin sync leaves them.
+        std::fs::create_dir_all(base.join("application-errors")).unwrap();
+        std::fs::write(base.join("application-errors/SKILL.md"), "vendor skill\n")
+            .unwrap();
+        std::fs::write(
+            base.join("application-errors/specdev.meta"),
+            "specdev_version=0.0.1\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(base.join("decide-d5d955b1")).unwrap();
+        std::fs::write(base.join("decide-d5d955b1/SKILL.md"), "# copied\n")
+            .unwrap();
+        // A foreign file inside a bundled skill's folder.
+        install_to(&base.join("specdev")).unwrap();
+        std::fs::write(base.join("specdev/.symposium"), "").unwrap();
+
+        let report = update_scope(&scope).unwrap().expect("specdev is installed");
+        assert_eq!(report.skills[0].state, InstallState::Unchanged);
+
+        assert_eq!(read("application-errors/SKILL.md"), "vendor skill\n");
+        assert_eq!(
+            read("application-errors/specdev.meta"),
+            "specdev_version=0.0.1\n"
+        );
+        assert_eq!(read("decide-d5d955b1/SKILL.md"), "# copied\n");
+        assert!(!base.join("decide-d5d955b1").join(META_FILENAME).exists());
+        assert!(base.join("specdev/.symposium").exists());
+
+        // Only the bundled skills are in a scope that holds nothing else:
+        // a scope of copies alone isn't an install.
+        let copies = tmp.path().join("copies");
+        std::fs::create_dir_all(copies.join("decide-d5d955b1")).unwrap();
+        std::fs::write(copies.join("decide-d5d955b1/SKILL.md"), "# copied\n")
+            .unwrap();
+        assert!(update_scope(&scope_at(&copies)).unwrap().is_none());
+        assert_eq!(
+            std::fs::read_dir(&copies).unwrap().count(),
+            1,
+            "nothing was installed next to the copy"
+        );
+    }
+
+    #[test]
+    fn ignore_block_is_added_after_a_bare_star() {
+        let block = ignore_block();
+
+        // The file a plugin sync leaves: a bare `*` and nothing else. The
+        // user's bytes stay first, the block follows.
+        assert_eq!(with_ignore_block("*\n").unwrap(), format!("*\n{block}\n"));
+        // No trailing newline: one is added for them.
+        assert_eq!(with_ignore_block("*").unwrap(), format!("*\n{block}\n"));
+        assert_eq!(with_ignore_block("").unwrap(), format!("{block}\n"));
+        assert_eq!(
+            with_ignore_block("# plugin sync\n*\n!/.gitignore\n").unwrap(),
+            format!("# plugin sync\n*\n!/.gitignore\n{block}\n")
+        );
+
+        // It re-includes every bundled skill, folders and contents, and
+        // nothing else.
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines[1], "!/skills/");
+        assert_eq!(
+            (lines[0], *lines.last().unwrap()),
+            (IGNORE_BEGIN, IGNORE_END)
+        );
+        for skill in SKILLS {
+            assert!(lines.contains(&format!("!/skills/{}/", skill.name).as_str()));
+            assert!(
+                lines.contains(&format!("!/skills/{}/**", skill.name).as_str())
+            );
+        }
+        assert_eq!(lines.len(), 3 + 2 * SKILLS.len());
+    }
+
+    #[test]
+    fn ignore_block_is_added_after_a_slash_star() {
+        // The exceptions other projects wrote by hand let the skills through
+        // with `/*`; the block still fits after them.
+        let hand_written = "/*\n!/.gitignore\n";
+        assert_eq!(
+            with_ignore_block(hand_written).unwrap(),
+            format!("{hand_written}{}\n", ignore_block())
+        );
+
+        // A file with Windows line endings keeps them, in the block too.
+        let crlf = "*\r\n!/.gitignore\r\n";
+        assert_eq!(
+            with_ignore_block(crlf).unwrap(),
+            format!("{crlf}{}\r\n", ignore_block().replace('\n', "\r\n"))
+        );
+    }
+
+    #[test]
+    fn ignore_block_is_rewritten_in_place() {
+        let before = "*\n!/.gitignore\n";
+        let after = "# my note\n*.log\n";
+        // An older block, short of the skill folders' contents.
+        let old = "# BEGIN specdev\n!/skills/\n# END specdev\n";
+
+        let rewritten =
+            with_ignore_block(&format!("{before}{old}{after}")).unwrap();
+        assert_eq!(rewritten, format!("{before}{}\n{after}", ignore_block()));
+
+        // Current already: nothing to write, and the file stays as it is.
+        assert_eq!(with_ignore_block(&rewritten), None);
+
+        // Wherever the block stands, the lines around it keep their bytes:
+        // an END line without its newline doesn't gain one.
+        let at_end = format!("{before}# BEGIN specdev\n# END specdev");
+        assert_eq!(
+            with_ignore_block(&at_end).unwrap(),
+            format!("{before}{}", ignore_block())
+        );
+
+        // A BEGIN without its END is someone's leftover, not the block: the
+        // real one is appended after it.
+        let dangling = format!("{before}# BEGIN specdev\n");
+        assert_eq!(
+            with_ignore_block(&dangling).unwrap(),
+            format!("{dangling}{}\n", ignore_block())
+        );
+        assert_eq!(block_range(&dangling), None);
+        assert_eq!(block_range("# END specdev\n"), None);
+    }
+
+    #[test]
+    fn only_our_own_non_negated_patterns_count() {
+        // What `git check-ignore -v -z --stdin` prints, seen from a project
+        // inside a repository: fields in fours, one entry per matching
+        // pattern, negations included.
+        let entry = |source: &str, line: &str, pattern: &str, path: &str| {
+            format!("{source}\0{line}\0{pattern}\0{path}\0")
+        };
+        let ours = "project/.agents/.gitignore";
+        let ours_ignores = entry(ours, "1", "*", ".agents/skills/specdev/SKILL.md");
+        let ours_reincludes = entry(
+            ours,
+            "7",
+            "!/skills/decide/**",
+            ".agents/skills/decide/SKILL.md",
+        );
+        let nested = entry(
+            "project/.agents/skills/specdev/.gitignore",
+            "1",
+            "*",
+            ".agents/skills/specdev/references/cli.md",
+        );
+        let root = entry(
+            ".gitignore",
+            "7",
+            ".agents/",
+            ".agents/skills/specdev/SKILL.md",
+        );
+
+        assert!(gitignore_decides(ours, &ours_ignores));
+        // Only our negations match: the block does its job.
+        assert!(!gitignore_decides(ours, &ours_reincludes));
+        // Another file decides, a nested one or the root's: not ours to fix.
+        assert!(!gitignore_decides(ours, &nested));
+        assert!(!gitignore_decides(ours, &root));
+        assert!(!gitignore_decides(ours, &format!("{nested}{root}")));
+        // Any of ours, among others: the block is needed.
+        assert!(gitignore_decides(
+            ours,
+            &format!("{nested}{ours_reincludes}{ours_ignores}")
+        ));
+        // No path matches any pattern: git prints nothing.
+        assert!(!gitignore_decides(ours, ""));
     }
 
     #[test]
@@ -1222,7 +1978,7 @@ mod tests {
         let expected = concat!(
             "Global  ~/.agents/skills         not installed\n",
             "Local   .agents/skills\n",
-            "  specdev      needs update      3 missing    run: specdev skill install --local\n",
+            "  specdev      needs update      3 missing    run: specdev skill update\n",
             "      references/examples.md   missing\n",
             "      references/config.md     missing\n",
             "      references/cli.md        missing\n",

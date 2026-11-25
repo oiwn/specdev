@@ -1,6 +1,6 @@
 ---
 id: 0048-tui-realm-refactor
-status: draft
+status: done
 scope: [Cargo.lock, specs/overview.md, src/tui, src/tui.rs, Cargo.toml]
 created: 2026-11-20
 source: operator 2026-11-20: use tui-realm for the TUI, refactor in a separate task
@@ -29,7 +29,7 @@ depends: [0043-tui-viewer]
 
 ## Manual checks
 
-- [ ] Live terminal: browse, page, enter and leave lists, comment, edit, delete with confirm, help, and reload on an external edit all behave as before — user: "…"
+- [x] Live terminal: browse, page, enter and leave lists, comment, edit, delete with confirm, help, and reload on an external edit all behave as before — user (2026-11-24, after daily use and the blink fix): "close as \"done\" and do bookkeeping"
 
 ## Context
 
@@ -65,6 +65,15 @@ The TUI runs on tui-realm components with the same behaviour, `mod.rs` is gone, 
 - **Stand (pane `w3:p9`, new debug binary, scratch copy of `specs/`): 13/13 pass.** Covered: browse, groups, done fold, page (files and view), item mode, compose, Esc draft, edit, delete with confirm, help, quit confirm, Ctrl-C, and external edits (reload, new and removed files). `diff -ru` against the pre-walk copy was exact after every remark action.
 - **Not covered:** held-key repeat, colors. `herdr pane send-keys` has no PageUp/PageDown names, so the walk sent xterm sequences through `send-text` instead.
 
+## Review
+
+- **Plan:** every Plan box matches the code. `tui.rs` replaces `tui/mod.rs`, there's one module per component (`files`, `view`, `composer`, `help`, `confirm`), `Model::update` is the single place that applies messages and writes, and `doc.rs`, `browser.rs`, and `theme.rs` stay free of tui-realm. I read `app.rs` closely while fixing the startup blink (release-bugs, 2026-11-24). The event loop, `tick`/`reload_doc`, and `handle` match the Findings.
+- **Scope:** `src/tui*`, `Cargo.toml`, `Cargo.lock`, `specs/overview.md`. The paths moved from `crates/cli` to the root on 2026-11-24, and the scope was moved with them.
+- **Since closing:**
+  - the blink fix changed `event_loop`: it now uses a buffered terminal, a synchronized update, and draws only when dirty;
+  - the open `&&&` follow-up bug is tracked in release-bugs and is being fixed on this code.
+- **Verdict:** accept. The behavior suite carried over unchanged (27/27), the stand walk passed 13/13, and the operator has used it daily.
+
 ## Log
 
 - 2026-11-20 created: tui realm refactor
@@ -81,3 +90,13 @@ The TUI runs on tui-realm components with the same behaviour, `mod.rs` is gone, 
 - 2026-11-24 scope rm crates/cli/src/tui — root package is the CLI (2026-11-24): crates/cli moved to the root
 - 2026-11-24 scope rm crates/cli/src/tui.rs — root package is the CLI (2026-11-24): crates/cli moved to the root
 - 2026-11-24 scope rm crates/cli/Cargo.toml — root package is the CLI (2026-11-24): crates/cli moved to the root
+- 2026-11-24 draft approved: close as "done" and do bookkeeping
+- 2026-11-24 advance draft → ready
+- 2026-11-24 scope approved: Cargo.lock, specs/overview.md, src/tui, src/tui.rs, Cargo.toml
+- 2026-11-24 advance ready → in-progress/implement
+- 2026-11-24 baseline: AGENTS.md@4c7ab6b3a025, skills/workspace/SKILL.md@e0bd30081f6c
+- 2026-11-24 advance in-progress/implement → in-progress/verify
+- 2026-11-24 advance in-progress/verify → in-progress/review
+- 2026-11-24 advance in-progress/review → approval
+- 2026-11-24 approved: close as "done" and do bookkeeping
+- 2026-11-24 advance approval → done

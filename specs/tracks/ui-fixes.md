@@ -7,10 +7,11 @@ Make specdev's CLI output and TUI easy to read at a glance: grouped, aligned, co
 ## State
 
 - Units 1 (`skill check` output) and 2 (`skill install` output) are implemented and tested (2026-11-22, release 0.5.2). New UI fixes go here as new units.
+- 2026-11-24: the operator looked at the `skill check` output and closed unit 1. The `run:` hint changes to `specdev skill update` with release-0-5-2 unit 7.
 
 ## Decisions
 
-- **Colors:** raw ANSI, no new crate (as in `crates/cli/src/ws/progress.rs`). Only when stdout is a TTY and `NO_COLOR` is unset; piped output stays plain.
+- **Colors:** raw ANSI, no new crate (as in `src/ws/progress.rs`). Only when stdout is a TTY and `NO_COLOR` is unset; piped output stays plain.
 - **Palette:** green ok, yellow needs action, red wrong or unexpected, dim absent or hints, bold headers.
 - **Quiet by default:** print detail only for what isn't fine.
 
@@ -58,6 +59,7 @@ Local   .agents/skills
 - PASS hand-edited `SKILL.md`: `1 modified` with the same single hint and one indented `SKILL.md   modified`; that file line is red on a pty, plain/`NO_COLOR` stays escape-free.
 - PASS hint once per scope: with `specdev` and `decide` both drifted, `run: specdev skill install --local` prints once; colors appear only on a TTY with `NO_COLOR` unset.
 - Note: `script -q /dev/null` prepends its own `^D^H^H`; a control run (`script -q /dev/null echo hi`) shows the same, so it is harness noise, not specdev output.
+- **PASS (operator, 2026-11-24):** "skill check looks as expected". Unit closed.
 
 ### skill install output
 

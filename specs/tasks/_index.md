@@ -9,7 +9,6 @@
 - **0016-task-complexity-hint** — draft — task complexity hint (https://github.com/oiwn/specdev/issues/24)
 - **0045-tui-milestone-2** — draft — tui milestone 2 (specs/ideas.md TUI simple interface; operator 2026-11-17; follow-ups recorded in 0043)
 - **0047-website-pages-deploy** — draft — website pages deploy (operator 2026-11-20: deploy the website on github.io)
-- **0048-tui-realm-refactor** — draft — tui realm refactor (operator 2026-11-20: use tui-realm for the TUI, refactor in a separate task)
 
 ## Done
 
@@ -42,6 +41,7 @@
 - **0042-cli-call-log** — done — cli call log (Operator 2026-11-11: log every specdev call per session for later analysis of how agents use the skills)
 - **0043-tui-viewer** — done — tui viewer (specs/ideas.md TUI simple interface; operator session 2026-11-17)
 - **0044-markdown-for-humans** — done — markdown for humans (specs/ideas.md Rule to format markdown for humans; operator 2026-11-17)
+- **0048-tui-realm-refactor** — done — tui realm refactor (operator 2026-11-20: use tui-realm for the TUI, refactor in a separate task)
 - **0049-herdr-client** — done — herdr client (operator 2026-11-21: herdr build step 1 (specs/herdr.md))
 - **0050-ws-config-status** — done — ws config status (operator 2026-11-21: herdr build step 2, part 1 (specs/herdr.md))
 - **0051-ws-up-down** — done — ws up down (operator 2026-11-21: herdr build step 2, part 2 (specs/herdr.md))

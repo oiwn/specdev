@@ -24,8 +24,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 specdev-api = { version = "0.2.0", path = "../api" }
 syn = { version = "2", default-features = false, features = ["parsing", "full", "visit", "printing"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "=3.5.2", features = ["gzip", "json", "rustls-no-provider", "rustls-webpki-roots"], default-features = false }
 dotenvy = "0.15"
+surrealdb = { version = "4", default-features = false, features = ["protocol-ws", "rustls"] }
 
 [dev-dependencies]
+surrealdb = { version = "4", default-features = false, features = ["kv-mem"] }
 tempfile = "3"

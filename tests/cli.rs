@@ -57,6 +57,21 @@ fn run_env(
     )
 }
 
+/// `out` with the runs of spaces that align columns reduced to one. Rows are
+/// matched through it: their column widths follow the widest bundled skill
+/// name, which depends on the build's features.
+fn squeezed(out: &str) -> String {
+    out.lines()
+        .map(|line| {
+            line.split(' ')
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Create a tempdir and run `specdev init` in it.
 fn init_tmp() -> TempDir {
     let tmp = TempDir::new().unwrap();
@@ -500,12 +515,13 @@ fn skill_install_reports_changes() {
         out.contains("Local   .agents/skills"),
         "scope header: {out}"
     );
+    let rows = squeezed(&out);
     assert!(
-        out.contains("  specdev      installed"),
+        rows.contains("specdev installed"),
         "first install installs: {out}"
     );
     assert!(
-        out.contains("  code-health  installed"),
+        rows.contains("code-health installed"),
         "every bundled skill is reported: {out}"
     );
     assert!(!out.contains("unchanged"), "nothing was unchanged: {out}");
@@ -514,7 +530,7 @@ fn skill_install_reports_changes() {
         run_env(project.path(), &["skill", "install", "--local"], &env);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(
-        out.contains("  specdev      unchanged"),
+        squeezed(&out).contains("specdev unchanged"),
         "reinstall leaves files alone: {out}"
     );
     assert!(!out.contains("installed"), "nothing was new: {out}");
@@ -530,7 +546,7 @@ fn skill_install_reports_changes() {
     let (out, err, code) =
         run_env(project.path(), &["skill", "install", "--local"], &env);
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("  specdev      updated"), "got {out}");
+    assert!(squeezed(&out).contains("specdev updated"), "got {out}");
     assert!(out.contains("1 added, 1 changed"), "counts: {out}");
     let version = env!("CARGO_PKG_VERSION");
     assert!(
@@ -551,10 +567,11 @@ fn skill_check_reports_states() {
         out
     };
 
-    let out = check("Global  ~/.agents/skills         not installed");
+    let out = squeezed(&check("not installed"));
     assert!(
-        out.contains("Local   .agents/skills           not installed"),
-        "empty local scope collapses: {out}"
+        out.contains("Global ~/.agents/skills not installed")
+            && out.contains("Local .agents/skills not installed"),
+        "empty scopes collapse: {out}"
     );
 
     run_env(project.path(), &["skill", "install", "--local"], &env);
@@ -565,6 +582,7 @@ fn skill_check_reports_states() {
         !out.contains("needs update"),
         "fresh install is clean: {out}"
     );
+    assert!(!out.contains("run:"), "nothing to fix: {out}");
 
     let local = project.path().join(".agents/skills/specdev");
     let skill = local.join("SKILL.md");
@@ -572,7 +590,9 @@ fn skill_check_reports_states() {
     content.push_str("\nlocal edit\n");
     fs::write(&skill, content).unwrap();
     check("1 modified");
-    check("run: specdev skill install --local");
+    // One command fixes every scope, so the hint names no flag.
+    let out = check("run: specdev skill update");
+    assert!(!out.contains("skill install"), "got the old hint: {out}");
 
     fs::write(local.join("specdev.meta"), "specdev_version=0.0.1\n").unwrap();
     check("1 stale");
@@ -580,6 +600,187 @@ fn skill_check_reports_states() {
     fs::remove_file(local.join("specdev.meta")).unwrap();
     check("1 unknown");
     check("no version stamp");
+}
+
+#[test]
+fn skill_update_skips_scopes_that_are_not_installed() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let env = [("HOME", home.path())];
+    let version = env!("CARGO_PKG_VERSION");
+    // `skill update` in `cwd`: exit 0, output with the columns squeezed.
+    let update = |cwd: &Path| {
+        let (out, err, code) = run_env(cwd, &["skill", "update"], &env);
+        assert_eq!(code, 0, "stderr: {err}");
+        squeezed(&out)
+    };
+    let global = home.path().join(".agents/skills");
+    let local = project.path().join(".agents/skills");
+    let skipped_global = "Global ~/.agents/skills not installed, skipped\n";
+    let skipped_local = "Local .agents/skills not installed, skipped";
+
+    // Nothing installed, in a project whose folder holds a copy of a bundled
+    // skill under another name: both scopes are skipped, nothing is written.
+    fs::create_dir_all(local.join("decide-d5d955b1")).unwrap();
+    fs::write(local.join("decide-d5d955b1/SKILL.md"), "# copied\n").unwrap();
+    assert_eq!(
+        update(project.path()),
+        format!("{skipped_global}{skipped_local}")
+    );
+    assert!(!global.exists(), "update created the global scope");
+    let mut left: Vec<_> = fs::read_dir(&local)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["decide-d5d955b1"], "something was written");
+
+    // A global install alone: the local scope is skipped and gets nothing,
+    // here and in a project without an `.agents/` folder.
+    let (_, err, code) = run_env(project.path(), &["skill", "install"], &env);
+    assert_eq!(code, 0, "stderr: {err}");
+    let bare = TempDir::new().unwrap();
+    for cwd in [project.path(), bare.path()] {
+        let out = update(cwd);
+        assert!(
+            out.starts_with(&format!(
+                "Global ~/.agents/skills\nspecdev unchanged {version}\n"
+            )) && out.ends_with(skipped_local),
+            "{}: {out}",
+            cwd.display()
+        );
+        for name in ["specdev", "decide", "code-health"] {
+            assert!(
+                !cwd.join(".agents/skills").join(name).exists(),
+                "{}: update installed {name}",
+                cwd.display()
+            );
+        }
+    }
+    assert!(
+        !bare.path().join(".agents").exists(),
+        "update created a local scope"
+    );
+}
+
+#[test]
+fn skill_update_updates_stale_scopes() {
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let env = [("HOME", home.path())];
+    let version = env!("CARGO_PKG_VERSION");
+    // `specdev skill …` in the project: exit 0, output with the columns squeezed.
+    let skill = |args: &[&str]| {
+        let (out, err, code) = run_env(project.path(), args, &env);
+        assert_eq!(code, 0, "stderr: {err}");
+        squeezed(&out)
+    };
+    let global = home.path().join(".agents/skills");
+    let local = project.path().join(".agents/skills");
+    let specdev = local.join("specdev");
+    let skipped_global = "Global ~/.agents/skills not installed, skipped\n";
+    let updated = format!("specdev updated {version} 1 changed\n");
+
+    // A stale local install: an older stamp, a hand-edited file, a reference
+    // gone, and one bundled skill removed. Vendor skills and a plugin sync's
+    // files sit next to it.
+    skill(&["skill", "install", "--local"]);
+    fs::write(specdev.join("specdev.meta"), "specdev_version=0.0.1\n").unwrap();
+    fs::write(specdev.join("SKILL.md"), "# old skill\n").unwrap();
+    fs::remove_file(specdev.join("references/config.md")).unwrap();
+    fs::remove_dir_all(local.join("decide")).unwrap();
+    fs::write(specdev.join(".symposium"), "").unwrap();
+    fs::create_dir_all(local.join("decide-d5d955b1")).unwrap();
+    fs::write(local.join("decide-d5d955b1/SKILL.md"), "# copied\n").unwrap();
+    fs::create_dir_all(local.join("application-errors")).unwrap();
+    fs::write(local.join("application-errors/SKILL.md"), "vendor skill\n").unwrap();
+    fs::write(
+        local.join("application-errors/specdev.meta"),
+        "specdev_version=0.0.1\n",
+    )
+    .unwrap();
+    assert!(
+        skill(&["skill", "check"]).contains("run: specdev skill update"),
+        "check points at update"
+    );
+
+    // Only the local scope is installed: the global one is skipped. The stale
+    // skill is updated, and the one that was removed is installed again.
+    let out = skill(&["skill", "update"]);
+    assert!(
+        out.starts_with(&format!(
+            "{skipped_global}Local .agents/skills\nspecdev updated 0.0.1 → {version} 1 added, 1 changed\ndecide installed {version}\n"
+        )),
+        "got {out}"
+    );
+
+    // Restored, by check's own comparison.
+    let out = skill(&["skill", "check"]);
+    assert!(
+        !out.contains("needs update") && !out.contains("run:"),
+        "still drifted: {out}"
+    );
+    assert!(out.contains("decide up to date"), "decide is back: {out}");
+    // The foreign skills and files are as they were.
+    assert_eq!(
+        fs::read_to_string(local.join("application-errors/SKILL.md")).unwrap(),
+        "vendor skill\n"
+    );
+    assert_eq!(
+        fs::read_to_string(local.join("application-errors/specdev.meta")).unwrap(),
+        "specdev_version=0.0.1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(local.join("decide-d5d955b1/SKILL.md")).unwrap(),
+        "# copied\n"
+    );
+    assert!(
+        specdev.join(".symposium").exists(),
+        "a foreign file inside a bundled skill survives"
+    );
+    assert!(!global.exists(), "update created the global scope");
+
+    // A second run has nothing to do: every skill row says unchanged.
+    let out = skill(&["skill", "update"]);
+    assert!(
+        out.starts_with(&format!(
+            "{skipped_global}Local .agents/skills\nspecdev unchanged {version}\n"
+        )),
+        "got {out}"
+    );
+    let rows: Vec<&str> = out.lines().skip(2).collect();
+    assert!(!rows.is_empty(), "got {out}");
+    assert!(
+        rows.iter().all(|row| row.contains(" unchanged ")),
+        "got {out}"
+    );
+
+    // With a global install too, both stale scopes are updated, global first.
+    skill(&["skill", "install"]);
+    fs::write(global.join("specdev/SKILL.md"), "# old skill\n").unwrap();
+    fs::write(specdev.join("SKILL.md"), "# old skill\n").unwrap();
+    let out = skill(&["skill", "update"]);
+    assert!(
+        out.starts_with(&format!("Global ~/.agents/skills\n{updated}"))
+            && out.contains(&format!("Local .agents/skills\n{updated}")),
+        "got {out}"
+    );
+    assert!(!out.contains("skipped"), "got {out}");
+    assert_eq!(out.matches("specdev updated").count(), 2, "got {out}");
+    let out = skill(&["skill", "update"]);
+    assert!(
+        !out.contains("updated") && !out.contains(" installed"),
+        "got {out}"
+    );
+
+    // Text only, like the other skill commands.
+    let (_, err, code) = run_env(
+        project.path(),
+        &["--format", "json", "skill", "update"],
+        &env,
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("does not support --format"), "got {err}");
 }
 
 #[test]
@@ -934,7 +1135,8 @@ fn skill_stale_warns_from_check() {
         out.contains("warning[skill-stale]: local skill file is stale"),
         "got {out}"
     );
-    assert!(out.contains("specdev skill install --local"), "got {out}");
+    assert!(out.contains("run `specdev skill update`"), "got {out}");
+    assert!(!out.contains("skill install"), "got {out}");
 
     // Status carries the same warning (filename + message, no code there).
     let (out, _, _) = run(dir, &["status"]);
@@ -943,11 +1145,261 @@ fn skill_stale_warns_from_check() {
         "got {out}"
     );
 
-    // The remedy clears it.
-    run(dir, &["skill", "install", "--local"]);
+    // The remedy clears it. `update` looks at the global scope too, so HOME
+    // is a tempdir here.
+    let home = TempDir::new().unwrap();
+    let (_, err, code) =
+        run_env(dir, &["skill", "update"], &[("HOME", home.path())]);
+    assert_eq!(code, 0, "{err}");
     let (out, _, code) = run(dir, &["check"]);
     assert_eq!(code, 0, "got {out}");
     assert!(!out.contains("skill-stale"), "got {out}");
+}
+
+/// A command cut off from the user's and the system's git configuration, so
+/// an `excludesFile` there can't decide what the tests below check.
+fn plain_git(program: &str, cwd: &Path) -> Command {
+    let mut cmd = isolated(program, cwd);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd
+}
+
+/// Whether git ignores `path` in the repository at `dir`, by git's own
+/// answer (`git check-ignore`), whatever file or pattern decides.
+fn git_ignores(dir: &Path, path: &str) -> bool {
+    plain_git("git", dir)
+        .args(["check-ignore", "--no-index", "-q", "--", path])
+        .output()
+        .expect("git must be installed for these tests")
+        .status
+        .success()
+}
+
+/// `specdev` with `HOME` in a tempdir (`skill update` reads the global
+/// scope): must succeed; its output with the columns squeezed.
+fn skill_run(dir: &Path, home: &Path, args: &[&str]) -> String {
+    let output = plain_git(BIN, dir)
+        .args(args)
+        .env("HOME", home)
+        .output()
+        .expect("failed to spawn specdev");
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}{out}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    squeezed(&out)
+}
+
+const SKILL_FILE: &str = ".agents/skills/specdev/SKILL.md";
+
+#[test]
+fn skill_install_local_unignores_skills_in_a_git_repo() {
+    let home = TempDir::new().unwrap();
+    // What a plugin sync leaves, and what other projects wrote by hand: under
+    // each, the installed skills are ignored until specdev's block is added.
+    for existing in ["*\n", "/*\n!/.gitignore\n", "*\n!/.gitignore\n!/skills/\n"] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        fs::create_dir_all(dir.join(".agents")).unwrap();
+        let ignore = dir.join(".agents/.gitignore");
+        fs::write(&ignore, existing).unwrap();
+        assert!(
+            git_ignores(dir, SKILL_FILE),
+            "{existing:?}: ignored to begin with"
+        );
+
+        let out = skill_run(dir, home.path(), &["skill", "install", "--local"]);
+        assert!(
+            out.contains(
+                ".agents/.gitignore ignored the installed skills; exceptions added"
+            ),
+            "{existing:?}: {out}"
+        );
+        // Files and folders, deep and shallow, of more than one skill.
+        for path in [
+            SKILL_FILE,
+            ".agents/skills/specdev/references/cli.md",
+            ".agents/skills/specdev/specdev.meta",
+            ".agents/skills/decide/SKILL.md",
+            ".agents/skills/code-health/specdev.meta",
+        ] {
+            assert!(
+                !git_ignores(dir, path),
+                "{existing:?}: {path} is still ignored"
+            );
+        }
+
+        // The user's lines come first, byte for byte; the block is last.
+        let text = fs::read_to_string(&ignore).unwrap();
+        assert!(text.starts_with(existing), "{text:?}");
+        let block = &text[existing.len()..];
+        assert!(
+            block.starts_with("# BEGIN specdev\n!/skills/\n")
+                && block.ends_with("# END specdev\n"),
+            "{text:?}"
+        );
+
+        // Nothing is ignored any more: another install or an update leaves
+        // the file as it is and has nothing to say.
+        for args in [vec!["skill", "install", "--local"], vec!["skill", "update"]] {
+            let out = skill_run(dir, home.path(), &args);
+            assert!(!out.contains(".gitignore"), "{args:?}: {out}");
+        }
+        assert_eq!(fs::read_to_string(&ignore).unwrap(), text);
+    }
+}
+
+#[test]
+fn skill_install_local_leaves_other_gitignores_alone() {
+    let home = TempDir::new().unwrap();
+    // No `.agents/.gitignore`: none is written, in a repository or out of one.
+    for repository in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        if repository {
+            git(tmp.path(), &["init", "-q"]);
+        }
+        let out =
+            skill_run(tmp.path(), home.path(), &["skill", "install", "--local"]);
+        assert!(!out.contains(".gitignore"), "{out}");
+        assert!(
+            !tmp.path().join(".agents/.gitignore").exists(),
+            "repository: {repository}"
+        );
+    }
+
+    // Out of a repository, git isn't there to say: the file stays as it is.
+    let bare = TempDir::new().unwrap();
+    fs::create_dir_all(bare.path().join(".agents")).unwrap();
+    fs::write(bare.path().join(".agents/.gitignore"), "*\n").unwrap();
+    let out = skill_run(bare.path(), home.path(), &["skill", "install", "--local"]);
+    assert!(!out.contains(".gitignore"), "{out}");
+    assert_eq!(
+        fs::read_to_string(bare.path().join(".agents/.gitignore")).unwrap(),
+        "*\n"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-q"]);
+    fs::create_dir_all(dir.join(".agents")).unwrap();
+    let ignore = dir.join(".agents/.gitignore");
+
+    // A file that already lets the skills through.
+    fs::write(&ignore, "/*\n!/.gitignore\n!/skills/\n").unwrap();
+    let out = skill_run(dir, home.path(), &["skill", "install", "--local"]);
+    assert!(!git_ignores(dir, SKILL_FILE));
+    assert_eq!(
+        fs::read_to_string(&ignore).unwrap(),
+        "/*\n!/.gitignore\n!/skills/\n"
+    );
+    assert!(!out.contains(".gitignore"), "{out}");
+
+    // A root `.gitignore` that ignores `.agents/` as a whole can't be undone
+    // from inside: the project's file stays as it is, and nothing is claimed.
+    fs::write(dir.join(".gitignore"), ".agents/\n").unwrap();
+    fs::write(&ignore, "*\n").unwrap();
+    let out = skill_run(dir, home.path(), &["skill", "update"]);
+    assert!(git_ignores(dir, SKILL_FILE));
+    assert_eq!(fs::read_to_string(&ignore).unwrap(), "*\n");
+    assert!(!out.contains(".gitignore"), "{out}");
+}
+
+#[test]
+fn skill_update_rewrites_a_stale_block_in_place() {
+    let tmp = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    // The project is a subdirectory of the repository, where git names the
+    // file that decides relative to the repository root. Repository
+    // discovery has to reach past the project, hence the ceiling.
+    let repo = tmp.path().join("repo");
+    let dir = repo.join("project");
+    fs::create_dir_all(dir.join(".agents/skills/decide-000000")).unwrap();
+    git(&repo, &["init", "-q"]);
+    let in_repo = |program: &str| {
+        let mut cmd = plain_git(program, &dir);
+        cmd.env("GIT_CEILING_DIRECTORIES", tmp.path());
+        cmd
+    };
+    let ignores = |path: &str| {
+        in_repo("git")
+            .args(["check-ignore", "--no-index", "-q", "--", path])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let specdev = |args: &[&str]| {
+        let output = in_repo(BIN)
+            .args(args)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        squeezed(&String::from_utf8_lossy(&output.stdout))
+    };
+    let ignore = dir.join(".agents/.gitignore");
+    fs::write(&ignore, "*\n").unwrap();
+    // A plugin's own copy of a skill carries its own `.gitignore`.
+    let copy = dir.join(".agents/skills/decide-000000");
+    fs::write(copy.join("SKILL.md"), "# copied\n").unwrap();
+    fs::write(copy.join(".gitignore"), "*\n").unwrap();
+    let copied = ".agents/skills/decide-000000/SKILL.md";
+
+    let out = specdev(&["skill", "install", "--local"]);
+    assert!(out.contains("exceptions added"), "{out}");
+    assert!(!ignores(SKILL_FILE));
+    // The copy isn't specdev's: still ignored, its `.gitignore` untouched.
+    assert!(ignores(copied));
+
+    // The block goes stale, here by losing the lines of one skill, and a
+    // line of the user's follows it. The file ignores that skill's files
+    // again, so `update` rewrites the block where it stands.
+    let current = fs::read_to_string(&ignore).unwrap();
+    fs::write(
+        &ignore,
+        format!(
+            "{}# mine\n*.tmp\n",
+            current.replace("!/skills/specdev/**\n", "")
+        ),
+    )
+    .unwrap();
+    assert!(ignores(SKILL_FILE));
+    let out = specdev(&["skill", "update"]);
+    assert!(
+        out.contains(
+            ".agents/.gitignore ignored the installed skills; exceptions updated"
+        ),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&ignore).unwrap(),
+        format!("{current}# mine\n*.tmp\n")
+    );
+    assert!(!ignores(SKILL_FILE));
+    assert_eq!(fs::read_to_string(copy.join(".gitignore")).unwrap(), "*\n");
+    assert!(ignores(copied));
+
+    // A line added after the block overrides it. specdev says so and leaves
+    // the file alone: the block is current, the rest isn't its to move.
+    let overridden = format!("{current}*\n");
+    fs::write(&ignore, &overridden).unwrap();
+    let out = specdev(&["skill", "install", "--local"]);
+    assert!(
+        out.contains(
+            ".agents/.gitignore: its specdev block is current, but a later line still ignores the installed skills"
+        ),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&ignore).unwrap(), overridden);
+    assert!(ignores(SKILL_FILE));
 }
 
 #[test]
@@ -2028,6 +2480,8 @@ fn fmt_normalizes_specs_and_check_flags_unformatted() {
     run(dir, &["fmt"]);
 }
 
+/// `stats`, `decide`, and `service` are always built; their tests use a fake
+/// server or exercise the missing-server paths.
 #[test]
 fn stats_asks_the_server_and_applies_project_thresholds() {
     let tmp = TempDir::new().unwrap();
@@ -2231,6 +2685,85 @@ fn service_status_sends_the_root_header_and_renders() {
         "{}",
         requests[0]
     );
+}
+
+#[test]
+fn service_health_reports_components_and_exit_status() {
+    for (store, code, last_line) in [
+        (
+            serde_json::json!({"state": "connected", "version": "4.0.1", "round_trip_ms": 12.5}),
+            0,
+            "store: connected (SurrealDB 4.0.1, 12.50 ms)",
+        ),
+        (
+            serde_json::json!({"state": "unconfigured"}),
+            1,
+            "store: unconfigured (set SURREALDB_* in .env)",
+        ),
+        (
+            serde_json::json!({"state": "error", "message": "database\nrefused"}),
+            1,
+            "store: error (database refused)",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let body = serde_json::json!({
+            "version": "0.3.0",
+            "uptime_s": 7,
+            "store": store,
+        })
+        .to_string();
+        let (socket, server) = fake_server(tmp.path(), vec![("200 OK", body)]);
+        let (out, err, actual) =
+            run_with_socket(tmp.path(), &socket, &["service", "health"], "");
+        assert_eq!(actual, code, "{out}{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            vec!["server: up (specdev-server 0.3.0, uptime 7s)", last_line,]
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /v1/health HTTP/1.1\r\n"));
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let body = serde_json::json!({
+        "version": "0.3.0",
+        "uptime_s": 7,
+        "store": {"state": "connected", "version": "4.0.1", "round_trip_ms": 12.5},
+    })
+    .to_string();
+    let (socket, server) = fake_server(tmp.path(), vec![("200 OK", body)]);
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "health", "--format", "json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["server"]["state"], "up");
+    assert_eq!(json["server"]["uptime_s"], 7);
+    assert_eq!(json["store"]["state"], "connected");
+    assert_eq!(json["store"]["version"], "4.0.1");
+    server.join().unwrap();
+
+    let missing = TempDir::new().unwrap();
+    let (out, err, code) = run(missing.path(), &["service", "health"]);
+    assert_eq!(code, 1);
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(out.contains("server: not running"), "{out}");
+    assert!(out.contains("specdev service start"), "{out}");
+
+    let (out, err, code) =
+        run(missing.path(), &["service", "health", "--format", "json"]);
+    assert_eq!(code, 1);
+    assert!(err.is_empty(), "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["server"]["state"], "down");
+    assert!(json["server"]["error"].is_string());
+    assert!(json["store"].is_null());
 }
 
 #[test]
@@ -2569,6 +3102,290 @@ fn call_log_keeps_decide_stdin_and_sends_the_session() {
     let log = call_log(home.path());
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!(log[0]["stdin"], request);
+}
+
+/// Run `specdev msg` against `socket` with more environment (the agent's
+/// name) and stdin; see `run_with_socket`.
+fn msg_with_env(
+    cwd: &Path,
+    socket: &Path,
+    args: &[&str],
+    stdin: &str,
+    env: &[(&str, &str)],
+) -> (String, String, i32) {
+    use std::io::Write;
+    let mut child = isolated(BIN, cwd)
+        .args(args)
+        .env("SPECDEV_SERVER_SOCKET", socket)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
+#[test]
+fn msg_names_the_caller_and_prints_one_line_per_item() {
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let sent = json!({"id": "mxyz01", "thread": "tabcde"});
+    let thread = json!({
+        "id": "tabcde", "project": "p", "subject": "Implement unit 2",
+        "task": "task-store/2", "participants": ["orch", "coder"], "status": "open",
+        "created_by": "orch", "created": 1, "updated": 2,
+    });
+    let first = json!({
+        "id": "mabc12", "project": "p", "thread": "tabcde", "from": "orch", "to": "coder",
+        "kind": "prompt", "body": "first", "created": 1_700_000_000_000_i64,
+    });
+    let reply = json!({
+        "id": "mxyz01", "project": "p", "thread": "tabcde", "from": "coder", "to": "",
+        "kind": "report", "body": "done", "reply_to": "mabc12", "created": 1_700_000_000_001_i64,
+    });
+    let shown = json!({"message": reply, "thread": thread, "count": 2});
+    let view =
+        json!({"thread": thread, "messages": [first, reply], "unseen": ["mxyz01"]});
+    let inbox =
+        json!({"threads": [{"thread": thread, "unseen": 2, "latest": "mxyz01"}]});
+    let closed = json!({
+        "id": "tabcde", "project": "p", "subject": "Implement unit 2",
+        "participants": ["orch", "coder"], "status": "closed", "created_by": "orch",
+        "created": 1, "updated": 3,
+    });
+    let text = |value: serde_json::Value| value.to_string();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", text(sent.clone())),         // send, --as
+            ("200 OK", text(sent.clone())),         // send, SPECDEV_AGENT, stdin
+            ("200 OK", text(shown.clone())),        // reply: reads the message
+            ("200 OK", text(sent.clone())),         // reply: posts
+            ("200 OK", text(shown.clone())),        // show
+            ("200 OK", text(shown.clone())),        // show --format json
+            ("200 OK", text(view)),                 // thread --last 2
+            ("200 OK", text(inbox)),                // inbox --wait
+            ("200 OK", r#"{"threads":[]}"#.into()), // inbox
+            ("200 OK", text(closed)),               // close
+        ],
+    );
+    let run = |args: &[&str], stdin: &str, env: &[(&str, &str)]| {
+        msg_with_env(tmp.path(), &socket, args, stdin, env)
+    };
+
+    // `--as` names the caller; `--body` is the message.
+    let (out, err, code) = run(
+        &[
+            "msg",
+            "send",
+            "--as",
+            "orch",
+            "--to",
+            "coder",
+            "--subject",
+            "Unit 2",
+            "--task",
+            "task-store/2",
+            "--body",
+            "go",
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "mxyz01 in tabcde", "")
+    );
+
+    // Without `--as`, SPECDEV_AGENT names the caller; without `--body`,
+    // stdin is the message, its trailing whitespace dropped.
+    let (out, err, code) = run(
+        &[
+            "msg", "send", "--to", "orch", "--thread", "tabcde", "--format", "json",
+        ],
+        "done\n\n",
+        &[("SPECDEV_AGENT", "coder")],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        sent
+    );
+
+    // A reply reads the message, then answers its sender in its thread.
+    let (out, err, code) = run(
+        &["msg", "reply", "mabc12"],
+        "ok\n",
+        &[("SPECDEV_AGENT", "coder")],
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "mxyz01 in tabcde", "")
+    );
+
+    // `show` prints the header, the line, and the body; json keeps the record.
+    let (out, err, code) = run(&["msg", "show", "mxyz01", "--as", "orch"], "", &[]);
+    assert_eq!(code, 0, "{err}");
+    let lines = out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(
+        lines[0],
+        "tabcde  Implement unit 2  (task task-store/2)  [orch, coder]  2 messages"
+    );
+    assert!(
+        lines[1].starts_with("mxyz01  coder → all  report  "),
+        "{out}"
+    );
+    assert!(lines[1].ends_with("  (reply to mabc12)"), "{out}");
+    assert_eq!(lines[2], "done");
+    let (out, err, code) = run(
+        &["msg", "show", "mxyz01", "--as", "orch", "--format", "json"],
+        "",
+        &[],
+    );
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        (json["message"]["id"].as_str(), json["count"].as_u64()),
+        (Some("mxyz01"), Some(2))
+    );
+    assert_eq!(json["thread"]["subject"], "Implement unit 2");
+
+    // `thread` prints a line per message, then the bodies of the unseen ones.
+    let (out, err, code) = run(
+        &["msg", "thread", "tabcde", "--last", "2", "--as", "orch"],
+        "",
+        &[],
+    );
+    assert_eq!(code, 0, "{err}");
+    let lines = out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 6, "{out}");
+    assert_eq!(
+        lines[0],
+        "tabcde  Implement unit 2  (task task-store/2)  [orch, coder]  2 messages"
+    );
+    assert!(
+        lines[1].starts_with("mabc12  orch → coder  prompt  "),
+        "{out}"
+    );
+    assert!(
+        lines[2].starts_with("mxyz01  coder → all  report  "),
+        "{out}"
+    );
+    assert_eq!(lines[3], "", "a blank line before the bodies");
+    assert!(
+        lines[4].starts_with("mxyz01  coder → all  report  "),
+        "{out}"
+    );
+    assert_eq!(lines[5], "done");
+
+    // `inbox` prints one line per thread with unseen mail, or `nothing new`.
+    let (out, err, code) =
+        run(&["msg", "inbox", "--wait", "5", "--as", "orch"], "", &[]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (
+            0,
+            "tabcde: 2 new, latest mxyz01 (Implement unit 2; task task-store/2; coder)",
+            ""
+        )
+    );
+    let (out, err, code) = run(&["msg", "inbox", "--as", "orch"], "", &[]);
+    assert_eq!((code, out.trim(), err.as_str()), (0, "nothing new", ""));
+
+    // `close` prints the thread.
+    let (out, err, code) =
+        run(&["msg", "close", "tabcde", "--as", "orch"], "", &[]);
+    assert_eq!((code, out.trim(), err.as_str()), (0, "tabcde closed", ""));
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 10);
+    let request = |index: usize| {
+        let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().to_string(),
+            head.contains("\r\nspecdev-agent: coder\r\n"),
+            serde_json::from_str::<serde_json::Value>(body).ok(),
+        )
+    };
+    let (line, coder, body) = request(0);
+    assert_eq!(line, "POST /v1/mail/send HTTP/1.1");
+    assert!(!coder, "sent as orch");
+    assert_eq!(
+        body,
+        Some(
+            json!({"to": "coder", "body": "go", "kind": "prompt", "subject": "Unit 2", "task": "task-store/2"})
+        )
+    );
+    let (line, coder, body) = request(1);
+    assert_eq!(line, "POST /v1/mail/send HTTP/1.1");
+    assert!(coder, "SPECDEV_AGENT names the caller");
+    assert_eq!(
+        body,
+        Some(
+            json!({"to": "orch", "body": "done", "kind": "prompt", "thread": "tabcde"})
+        )
+    );
+    let (line, coder, body) = request(2);
+    assert_eq!(line, "GET /v1/mail/message/mabc12 HTTP/1.1");
+    assert!(coder);
+    assert_eq!(body, None, "a read sends no body");
+    let (_, _, body) = request(3);
+    assert_eq!(
+        body,
+        Some(
+            json!({"to": "coder", "body": "ok", "kind": "report", "thread": "tabcde", "reply_to": "mxyz01"})
+        ),
+        "answered to the sender of the message the server returned"
+    );
+    assert_eq!(request(4).0, "GET /v1/mail/message/mxyz01 HTTP/1.1");
+    assert_eq!(request(6).0, "GET /v1/mail/thread/tabcde HTTP/1.1");
+    assert_eq!(request(7).0, "GET /v1/mail/inbox?wait=5 HTTP/1.1");
+    assert_eq!(request(8).0, "GET /v1/mail/inbox?wait=0 HTTP/1.1");
+    assert_eq!(request(9).0, "POST /v1/mail/close HTTP/1.1");
+    assert_eq!(request(9).2, Some(json!({"thread": "tabcde"})));
+
+    // Nothing reaches the server without a name, with a bad one, or with
+    // flags that make no sense.
+    let (out, err, code) = run(&["msg", "inbox"], "", &[("SPECDEV_AGENT", "")]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(
+        err.contains("pass --as <name> or set SPECDEV_AGENT"),
+        "{err}"
+    );
+    let (_, err, code) = run(&["msg", "inbox", "--as", "Coder"], "", &[]);
+    assert_eq!(code, 1);
+    assert!(err.contains("agent names match [a-z0-9-]{1,32}"), "{err}");
+    let (_, err, code) = run(
+        &[
+            "msg", "send", "--as", "orch", "--to", "coder", "--thread", "tabcde",
+            "--task", "x", "--body", "go",
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("--subject instead of --thread"), "{err}");
+    let (_, err, code) = run(
+        &["msg", "inbox", "--wait", "99999", "--as", "orch"],
+        "",
+        &[],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("--wait must be 0..=3600 seconds"), "{err}");
 }
 
 #[test]

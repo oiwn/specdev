@@ -2,6 +2,7 @@
 //! optional field is not breaking.
 //!
 //! - `GET /v1/status` → [`Status`]
+//! - `GET /v1/health` → [`Health`]
 //! - `GET /v1/project` → [`Project`](crate::trust::Project) (needs the root header)
 //! - `POST /v1/project/reset` → [`Project`](crate::trust::Project): drops the
 //!   project's cache (needs the root header)
@@ -9,6 +10,8 @@
 //! - `POST /v1/code/stats` [`CodeStatsRequest`] → [`CodeStats`] (needs the
 //!   root header)
 //! - `POST /v1/shutdown` → [`Shutdown`]: the server stops gracefully
+//! - the mail routes ([`MAIL_SEND`] and the constants after it): the agents'
+//!   mailbox; every one needs the root header and the agent header
 //!
 //! Every error is an HTTP status plus an [`ErrorBody`].
 
@@ -18,11 +21,47 @@ use serde_json::{Map, Value};
 use crate::trust::Project;
 
 pub const STATUS: &str = "/v1/status";
+pub const HEALTH: &str = "/v1/health";
 pub const PROJECT: &str = "/v1/project";
 pub const PROJECT_RESET: &str = "/v1/project/reset";
 pub const DECIDE: &str = "/v1/decide";
 pub const CODE_STATS: &str = "/v1/code/stats";
 pub const SHUTDOWN: &str = "/v1/shutdown";
+
+pub const MAIL_SEND: &str = "/v1/mail/send";
+/// `GET`: the message, its thread, and the thread's message count. Marks the
+/// message seen for the reader.
+pub const MAIL_MESSAGE: &str = "/v1/mail/message/{id}";
+/// `GET`: the thread, its messages oldest first, and the ids the reader had
+/// not seen. Marks the thread seen for the reader.
+pub const MAIL_THREAD: &str = "/v1/mail/thread/{id}";
+/// `GET` with the optional query `?wait=<secs>` (at most [`MAX_WAIT`]):
+/// open threads with messages the reader hasn't seen.
+pub const MAIL_INBOX: &str = "/v1/mail/inbox";
+pub const MAIL_CLOSE: &str = "/v1/mail/close";
+
+/// `MAIL_MESSAGE` for one message.
+pub fn mail_message(id: &str) -> String {
+    format!("{MAIL_MESSAGE_HEAD}{id}")
+}
+
+/// `MAIL_THREAD` for one thread.
+pub fn mail_thread(id: &str) -> String {
+    format!("{MAIL_THREAD_HEAD}{id}")
+}
+
+const MAIL_MESSAGE_HEAD: &str = "/v1/mail/message/";
+const MAIL_THREAD_HEAD: &str = "/v1/mail/thread/";
+
+/// The orchestrator's name: it reads and writes every thread of the project
+/// and is the only one who closes them.
+pub const ORCHESTRATOR: &str = "orch";
+
+/// Longest message body, in characters (not bytes).
+pub const MAX_BODY: usize = 2_000;
+
+/// Longest thread subject and task reference, in characters.
+pub const MAX_SUBJECT: usize = 200;
 
 /// API generation reported by [`Status::api`].
 pub const API: &str = "v1";
@@ -46,6 +85,25 @@ pub struct Status {
     /// The cache. Absent from servers that don't report one.
     #[serde(default)]
     pub cache: Option<Cache>,
+}
+
+/// Server and store health. The route answers 200 even when the store is
+/// unavailable; the CLI turns the component states into its exit status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub version: String,
+    /// Seconds since this server process started serving.
+    pub uptime_s: u64,
+    pub store: StoreHealth,
+}
+
+/// Whether the server can reach its remote task store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum StoreHealth {
+    Connected { version: String, round_trip_ms: f64 },
+    Unconfigured,
+    Error { message: String },
 }
 
 /// The in-memory cache: empty after every server start.
@@ -169,6 +227,178 @@ pub struct DecideResponse {
     pub answers: Map<String, Value>,
 }
 
+/// A thread: the mailbox. Its participants are agent names; `task` is a
+/// free reference to a task id or a track unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    /// Six characters: `t` plus five base32.
+    pub id: String,
+    /// The trusted project's id.
+    pub project: String,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    pub participants: Vec<String>,
+    pub status: ThreadStatus,
+    pub created_by: String,
+    /// Milliseconds since the Unix epoch; strictly increasing, so it orders
+    /// records.
+    pub created: i64,
+    pub updated: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadStatus {
+    Open,
+    Closed,
+}
+
+impl ThreadStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// One message in a thread. `to` is a name, or empty for all participants.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    /// Six characters: `m` plus five base32.
+    pub id: String,
+    pub project: String,
+    /// The thread's id.
+    pub thread: String,
+    pub from: String,
+    pub to: String,
+    pub kind: MessageKind,
+    /// At most [`MAX_BODY`] characters.
+    pub body: String,
+    /// The message this one answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Milliseconds since the Unix epoch; strictly increasing.
+    pub created: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageKind {
+    #[default]
+    Prompt,
+    Report,
+    Question,
+    Answer,
+    Note,
+}
+
+impl MessageKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Report => "report",
+            Self::Question => "question",
+            Self::Answer => "answer",
+            Self::Note => "note",
+        }
+    }
+}
+
+/// `POST /v1/mail/send`. With `thread`, the message goes into that thread
+/// and `subject` and `task` stay empty; without one, the message starts a
+/// new thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SendRequest {
+    /// The recipient; added to the thread's participants.
+    pub to: String,
+    pub body: String,
+    #[serde(default)]
+    pub kind: MessageKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// New thread only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject: String,
+    /// New thread only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+}
+
+/// `GET /v1/mail/message/{id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageView {
+    pub message: Message,
+    pub thread: Thread,
+    /// Messages in the thread, this one included.
+    pub count: usize,
+}
+
+/// `POST /v1/mail/send`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sent {
+    pub id: String,
+    pub thread: String,
+}
+
+/// `GET /v1/mail/thread/{id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadView {
+    pub thread: Thread,
+    /// Oldest first.
+    pub messages: Vec<Message>,
+    /// The ids in `messages` the reader had not seen. The call marks the
+    /// whole thread seen.
+    pub unseen: Vec<String>,
+}
+
+/// An open thread with messages the reader hasn't seen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InboxThread {
+    pub thread: Thread,
+    pub unseen: usize,
+    /// The newest message the reader hasn't seen.
+    pub latest: String,
+}
+
+/// `GET /v1/mail/inbox`: newest activity first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Inbox {
+    pub threads: Vec<InboxThread>,
+}
+
+/// Longest `wait` of the inbox's long poll, in seconds.
+pub const MAX_WAIT: u64 = 3_600;
+
+/// `POST /v1/mail/close`: `orch` only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloseRequest {
+    pub thread: String,
+}
+
+/// Whether `name` is a valid agent name: `[a-z0-9-]{1,32}`. Names are
+/// coordination, not security.
+pub fn valid_agent(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+        })
+}
+
+/// Whether `id` has the shape of a mail id: the kind's prefix plus five
+/// base32 characters.
+pub fn valid_mail_id(kind: char, id: &str) -> bool {
+    id.len() == 6
+        && id.starts_with(kind)
+        && id[1..]
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub error: ErrorDetail,
@@ -187,7 +417,11 @@ pub mod code {
     pub const BAD_REQUEST: &str = "bad_request";
     /// 403: the root header names no trusted project.
     pub const UNTRUSTED: &str = "untrusted";
-    /// 404: no such route; the server is older or newer than the client.
+    /// 403: the agent may see the thread but not do this; `close` is for
+    /// `orch`.
+    pub const FORBIDDEN: &str = "forbidden";
+    /// 404: no such route, or no such record visible to the caller; the
+    /// server may be older or newer than the client.
     pub const NOT_FOUND: &str = "not_found";
     /// 422: the body parsed but breaks a limit or rule.
     pub const INVALID: &str = "invalid_request";
@@ -201,6 +435,10 @@ pub mod code {
     pub const UPSTREAM: &str = "upstream";
     /// 504: the request waited past the server deadline.
     pub const DEADLINE: &str = "deadline";
+    /// 503: no `SURREALDB_*` settings, so the server has no task store.
+    pub const STORE_UNCONFIGURED: &str = "store_unconfigured";
+    /// 502: the remote task store refused or failed the request.
+    pub const STORE: &str = "store";
 }
 
 #[cfg(test)]
@@ -208,10 +446,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn store_health_uses_a_tagged_state() {
+        let connected: StoreHealth = serde_json::from_str(
+            r#"{"state":"connected","version":"4.0.1","round_trip_ms":12.5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            connected,
+            StoreHealth::Connected {
+                version: "4.0.1".into(),
+                round_trip_ms: 12.5,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<StoreHealth>(r#"{"state":"unconfigured"}"#)
+                .unwrap(),
+            StoreHealth::Unconfigured
+        );
+        assert_eq!(
+            serde_json::from_str::<StoreHealth>(
+                r#"{"state":"error","message":"offline"}"#
+            )
+            .unwrap(),
+            StoreHealth::Error {
+                message: "offline".into()
+            }
+        );
+    }
+
+    #[test]
     fn status_from_a_server_without_a_cache_still_parses() {
         let old = r#"{"version":"0.1.0","api":"v1","model":{"state":"absent","device":"cpu","active":false,"loads":0,"load_ms":0.0,"queue_wait_ms":0.0,"inference_ms":0.0,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":null,"project_error":null}"#;
         let status: Status = serde_json::from_str(old).unwrap();
         assert!(status.cache.is_none());
         assert!(status.decider.is_none(), "pre-0.3 server");
+    }
+
+    fn thread() -> Thread {
+        Thread {
+            id: "tabcde".into(),
+            project: "p".into(),
+            subject: "Unit 2".into(),
+            task: Some("task-store/2".into()),
+            participants: vec!["orch".into(), "coder".into()],
+            status: ThreadStatus::Open,
+            created_by: "orch".into(),
+            created: 1_700_000_000_000,
+            updated: 1_700_000_000_001,
+        }
+    }
+
+    #[test]
+    fn thread_keeps_its_optional_fields_out_of_the_wire_when_empty() {
+        let json = serde_json::to_value(thread()).unwrap();
+        assert_eq!(json["task"], "task-store/2");
+        assert_eq!(json["status"], "open");
+        let mut bare = thread();
+        bare.task = None;
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("task").is_none(), "{json}");
+        assert_eq!(
+            serde_json::from_value::<Thread>(serde_json::to_value(&bare).unwrap())
+                .unwrap(),
+            bare
+        );
+    }
+
+    #[test]
+    fn send_request_defaults_kind_and_treats_empty_subject_as_absent() {
+        let request: SendRequest =
+            serde_json::from_str(r#"{"to":"coder","body":"go"}"#).unwrap();
+        assert_eq!(request.kind, MessageKind::Prompt);
+        assert_eq!(request.subject, "");
+        assert!(request.thread.is_none());
+
+        let sent: Sent =
+            serde_json::from_str(r#"{"id":"mabc12","thread":"tabcde"}"#).unwrap();
+        assert_eq!(sent.thread, "tabcde");
+    }
+
+    #[test]
+    fn agent_names_are_short_lowercase_words() {
+        for name in ["orch", "coder", "coder-2", "a", "0-x"] {
+            assert!(valid_agent(name), "{name}");
+        }
+        for name in ["", "Coder", "coder 2", "coder_2", "x/y", "é"] {
+            assert!(!valid_agent(name), "{name}");
+        }
+        assert!(!valid_agent(&"a".repeat(33)));
+        assert!(valid_agent(&"a".repeat(32)));
+    }
+
+    #[test]
+    fn mail_ids_carry_their_kind_prefix() {
+        assert!(valid_mail_id('t', "tabcde"));
+        assert!(valid_mail_id('m', "m23456"));
+        for bad in [
+            "mabcde", "tabcd", "tabcdef", "t1bcde", "tAbcde", "tabcd-", "t abc",
+        ] {
+            assert!(!valid_mail_id('t', bad), "{bad}");
+        }
+        assert!(!valid_mail_id('m', "tabcde"));
     }
 }

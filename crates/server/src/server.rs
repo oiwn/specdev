@@ -10,9 +10,11 @@ use std::error::Error;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::database::Database;
 use crate::decide::{Decider, MODEL, OpenRouter};
+use crate::mail::SurrealMail;
 use crate::store::Store;
 use crate::worker::{Config, Inference};
 
@@ -28,10 +30,11 @@ specdev-server [serve|--version]
 serve (default): serve the v1 API over the user-only Unix socket
 
 Clients: the specdev CLI (`specdev service start|stop|status`, `specdev stats`,
-`specdev decide`).
+`specdev decide`, `specdev msg`).
 
 Environment:
-  OPENROUTER_API_KEY             hosted Jev key; .env in the working directory is loaded first
+  OPENROUTER_API_KEY             hosted Jev key; .env in the working directory or ~/.specdev is loaded
+  SURREALDB_*                    remote task store; see docs/server.md
   SPECDEV_HOME                   moves ~/.specdev (socket and trust file)
   SPECDEV_SERVER_SOCKET          socket path (default $SPECDEV_HOME/specdev-server.sock)
   SPECDEV_SERVER_QUEUE_CAPACITY  waiting decide requests, default 8 (1..1024)
@@ -77,14 +80,22 @@ fn env_number(
     Ok(value)
 }
 
-/// Load `.env` from the server's working directory, the directory
-/// `specdev service start` ran in. An absent file is fine; variables
-/// already in the environment win.
+/// Load `.env` from the server's working directory, then from
+/// `~/.specdev/.env` (`SPECDEV_HOME` moves it). The working directory wins
+/// because dotenvy never overwrites an existing variable; variables already
+/// in the environment win over both files. Absent files are fine.
 fn load_dotenv() {
-    match dotenvy::from_path(".env") {
-        Ok(()) => tracing::info!("loaded .env"),
+    load_dotenv_file(Path::new(".env"));
+    load_dotenv_file(&specdev_api::paths::home().join(".env"));
+}
+
+fn load_dotenv_file(path: &Path) {
+    match dotenvy::from_path(path) {
+        Ok(()) => tracing::info!(path = %path.display(), "loaded .env"),
         Err(error) if error.not_found() => {}
-        Err(error) => tracing::warn!(%error, "could not read .env"),
+        Err(_) => {
+            tracing::warn!(path = %path.display(), "could not read .env")
+        }
     }
 }
 
@@ -111,6 +122,7 @@ fn init_logging() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
+    let started = Instant::now();
     let capacity =
         env_number("SPECDEV_SERVER_QUEUE_CAPACITY", 8, 1..=1024)? as usize;
     let timeout = env_number("SPECDEV_SERVER_TIMEOUT_SECONDS", 30, 1..=3600)?;
@@ -121,6 +133,8 @@ async fn serve() -> Result<()> {
     let decider: Option<Arc<dyn Decider>> = OpenRouter::from_env(deadline)
         .map(|decider| Arc::new(decider) as Arc<dyn Decider>);
     let configured = decider.is_some();
+    let database = Database::from_env();
+    let store_configured = database.configured();
     if configured {
         tracing::info!(model = MODEL, "decider configured");
     } else {
@@ -136,6 +150,7 @@ async fn serve() -> Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         decider = configured,
+        store = store_configured,
         model = MODEL,
         queue = capacity,
         timeout_s = timeout,
@@ -148,6 +163,9 @@ async fn serve() -> Result<()> {
     let app = crate::http::App {
         inference,
         store: Store::default(),
+        database: database.clone(),
+        mail: Arc::new(SurrealMail::new(database)),
+        started,
         shutdown: shutdown.clone(),
     };
     let Bound {

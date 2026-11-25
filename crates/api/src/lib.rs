@@ -16,3 +16,7 @@ pub mod v1;
 /// Header carrying the caller's working directory (`$PWD`). The server maps
 /// it to the longest trusted root that contains it.
 pub const ROOT_HEADER: &str = "specdev-root";
+
+/// Header carrying the caller's agent name for the mail routes
+/// (`[a-z0-9-]{1,32}`, see [`v1::valid_agent`]). Coordination, not security.
+pub const AGENT_HEADER: &str = "specdev-agent";

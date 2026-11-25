@@ -77,10 +77,7 @@ pub fn run(root: &Path, format: Format) -> Result<(), Error> {
     }
 
     report.tracks = crate::track::cmd::summaries(root)?;
-    #[cfg(feature = "service")]
-    {
-        report.server = Some(crate::service::presence());
-    }
+    report.server = Some(crate::service::presence());
     report.warnings = spec_diagnostics(root)?;
     output::emit(&report, format)
 }
@@ -185,8 +182,7 @@ struct StatusReport {
     extra: Vec<ExtraFile>,
     /// Open tracks in `specs/tracks/`.
     tracks: Vec<crate::track::cmd::TrackSummary>,
-    /// Whether specdev-server answers; absent in builds without `service`.
-    #[cfg(feature = "service")]
+    /// Whether specdev-server answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<crate::service::Presence>,
     open: usize,
@@ -270,7 +266,6 @@ impl Report for StatusReport {
             "\nMarkers: {} open, {} resolved",
             self.open, self.resolved
         ));
-        #[cfg(feature = "service")]
         if let Some(server) = &self.server {
             out.push(format!("Server: {}", server.line()));
         }

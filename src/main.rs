@@ -11,13 +11,12 @@ mod init;
 mod list;
 mod lock;
 mod md;
+mod msg;
 mod output;
 mod quality;
 mod scan;
-#[cfg(feature = "service")]
 mod service;
 mod skill;
-#[cfg(feature = "service")]
 mod stats;
 mod status;
 mod task;
@@ -45,9 +44,11 @@ enum Error {
     #[error("check failed: {0} error(s)")]
     CheckFailed(usize),
     /// specdev-server is unreachable or answered with an error.
-    #[cfg_attr(not(feature = "service"), allow(dead_code))]
     #[error("{0}")]
     Service(String),
+    /// A health report was printed and at least one component is down.
+    #[error("health check failed")]
+    Unhealthy,
     /// herdr is unreachable or answered with an error (`specdev ws`).
     #[cfg(feature = "herdr")]
     #[error("{0}")]
@@ -110,7 +111,6 @@ enum Commands {
     Tui,
     /// Per-function code stats for Rust sources (complexity, nesting, length),
     /// parsed and cached by specdev-server
-    #[cfg(feature = "service")]
     Stats {
         /// Files or directories inside the project, relative to the current
         /// directory (default: the current directory); directories are
@@ -133,15 +133,20 @@ enum Commands {
         command: TrackCommands,
     },
     /// Talk to the local specdev-server
-    #[cfg(feature = "service")]
     Service {
         #[command(subcommand)]
         command: ServiceCommands,
     },
     /// Advisory decision from hosted Jev via specdev-server: a JSON request on stdin
     /// ({"state": "...", "questions": {...}}), probabilities on stdout
-    #[cfg(feature = "service")]
     Decide,
+    /// Exchange messages with other agents through the task store; threads are the mailboxes
+    Msg {
+        #[command(flatten)]
+        agent: msg::As,
+        #[command(subcommand)]
+        command: msg::MsgCommands,
+    },
     /// The herdr workspace described by .ws.ron
     #[cfg(feature = "herdr")]
     Ws {
@@ -150,7 +155,6 @@ enum Commands {
     },
 }
 
-#[cfg(feature = "service")]
 #[derive(Subcommand, Debug, PartialEq)]
 enum ServiceCommands {
     /// Start specdev-server in the background; logs go to ~/.specdev/logs/server.log
@@ -159,6 +163,8 @@ enum ServiceCommands {
     Stop,
     /// Server version, decider state, queue, and this directory's project
     Status,
+    /// Check the server and its remote store; exits non-zero if either is down
+    Health,
 }
 
 #[derive(Subcommand, Debug, PartialEq)]
@@ -296,6 +302,9 @@ enum SkillCommands {
     },
     /// Check whether the installed skill is up to date, stale, or modified
     Check,
+    /// Update the bundled skills in every scope where any is installed; skip
+    /// the other scopes
+    Update,
 }
 
 fn main() {
@@ -329,29 +338,33 @@ fn main() {
         Commands::List { stats } => list::run(stats, format),
         Commands::Tui => output::require_text("tui", format)
             .and_then(|()| tui::run(Path::new(""))),
-        #[cfg(feature = "service")]
         Commands::Stats { paths } => stats::run(Path::new(""), &paths, format),
         Commands::Skill { command } => output::require_text("skill", format)
             .and_then(|()| match command {
                 SkillCommands::Install { local } => skill::install(local),
                 SkillCommands::Check => skill::check(),
+                SkillCommands::Update => skill::update(),
             }),
         Commands::Task { command } => run_task(command, format),
         Commands::Track { command } => run_track(command, format),
-        #[cfg(feature = "service")]
         Commands::Service { command } => match command {
             ServiceCommands::Start => service::start(format),
             ServiceCommands::Stop => service::stop(format),
             ServiceCommands::Status => service::status(format),
+            ServiceCommands::Health => service::health(format),
         },
-        #[cfg(feature = "service")]
         Commands::Decide => service::decide(format),
+        Commands::Msg { agent, command } => {
+            msg::run(command, agent.name.as_deref(), format)
+        }
         #[cfg(feature = "herdr")]
         Commands::Ws { command } => ws::run(command, format),
     };
     call.finish(result.as_ref().err());
     if let Err(e) = result {
-        eprintln!("error: {e}");
+        if !matches!(e, Error::Unhealthy) {
+            eprintln!("error: {e}");
+        }
         std::process::exit(1);
     }
 }
@@ -608,6 +621,135 @@ mod tests {
     }
 
     #[test]
+    fn parses_service_health() {
+        assert_eq!(
+            cli(&["service", "health"]).unwrap(),
+            Commands::Service {
+                command: ServiceCommands::Health
+            }
+        );
+    }
+
+    #[test]
+    fn parses_msg_commands() {
+        use crate::msg::Kind;
+
+        let send = Commands::Msg {
+            agent: msg::As {
+                name: Some("orch".into()),
+            },
+            command: msg::MsgCommands::Send {
+                to: "coder".into(),
+                thread: None,
+                subject: Some("Unit 2".into()),
+                task: Some("task-store/2".into()),
+                kind: Kind::Prompt,
+                body: Some("go".into()),
+            },
+        };
+        assert_eq!(
+            cli(&[
+                "msg",
+                "send",
+                "--as",
+                "orch",
+                "--to",
+                "coder",
+                "--subject",
+                "Unit 2",
+                "--task",
+                "task-store/2",
+                "--body",
+                "go"
+            ])
+            .unwrap(),
+            send
+        );
+        // `--as` goes before or after the subcommand.
+        assert_eq!(
+            cli(&[
+                "msg",
+                "send",
+                "--to",
+                "coder",
+                "--as",
+                "orch",
+                "--subject",
+                "s"
+            ])
+            .unwrap(),
+            Commands::Msg {
+                agent: msg::As {
+                    name: Some("orch".into()),
+                },
+                command: msg::MsgCommands::Send {
+                    to: "coder".into(),
+                    thread: None,
+                    subject: Some("s".into()),
+                    task: None,
+                    kind: Kind::Prompt,
+                    body: None,
+                },
+            }
+        );
+        for bad in [
+            vec!["msg", "send", "--to", "coder"],
+            vec!["msg", "send", "--subject", "s"],
+            vec![
+                "msg",
+                "send",
+                "--to",
+                "coder",
+                "--thread",
+                "tabcde",
+                "--subject",
+                "s",
+            ],
+            vec!["msg", "send", "--to", "coder", "--task", "task-store/2"],
+            vec!["msg", "send", "--subject", "s", "--kind", "shout"],
+            vec!["msg", "reply"],
+            vec!["msg", "show", "--wait", "3"],
+        ] {
+            assert!(cli(&bad).is_err(), "{bad:?}");
+        }
+        let inbox = Commands::Msg {
+            agent: msg::As { name: None },
+            command: msg::MsgCommands::Inbox { wait: 600 },
+        };
+        assert_eq!(cli(&["msg", "inbox", "--wait", "600"]).unwrap(), inbox);
+        // `--wait` is the inbox's own flag; `--as` is the only shared one.
+        assert!(cli(&["msg", "--wait", "600", "inbox"]).is_err());
+        let thread = |args: &[&str]| match cli(args).unwrap() {
+            Commands::Msg { command, .. } => command,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            thread(&["msg", "reply", "mxyz01", "--kind", "answer"]),
+            msg::MsgCommands::Reply {
+                id: "mxyz01".into(),
+                kind: Kind::Answer,
+                body: None,
+            }
+        );
+        assert_eq!(
+            thread(&["msg", "thread", "tabcde", "--last", "5"]),
+            msg::MsgCommands::Thread {
+                id: "tabcde".into(),
+                last: Some(5),
+            }
+        );
+        assert!(matches!(
+            thread(&["msg", "show", "mxyz01"]),
+            msg::MsgCommands::Show { .. }
+        ));
+        assert!(matches!(
+            thread(&["msg", "close", "tabcde"]),
+            msg::MsgCommands::Close { .. }
+        ));
+        assert!(cli(&["msg", "inbox", "--wait", "-1"]).is_err());
+    }
+
+    #[test]
     fn parses_list_default() {
         assert_eq!(cli(&["list"]).unwrap(), Commands::List { stats: false });
     }
@@ -647,6 +789,20 @@ mod tests {
             Commands::Skill {
                 command: SkillCommands::Check
             }
+        );
+    }
+
+    #[test]
+    fn parses_skill_update() {
+        assert_eq!(
+            cli(&["skill", "update"]).unwrap(),
+            Commands::Skill {
+                command: SkillCommands::Update
+            }
+        );
+        assert!(
+            cli(&["skill", "update", "--local"]).is_err(),
+            "update takes no scope flag: it finds the installed scopes"
         );
     }
 

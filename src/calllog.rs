@@ -15,7 +15,6 @@ use crate::config::Config;
 static STDIN: OnceLock<String> = OnceLock::new();
 
 /// Keep a command's stdin for the log (`decide` reads its request there).
-#[cfg_attr(not(feature = "service"), allow(dead_code))]
 pub fn record_stdin(input: &str) {
     let _ = STDIN.set(input.to_string());
 }
@@ -88,6 +87,7 @@ fn kind(error: &Error) -> &'static str {
         Error::Diagnostic(_) => "diagnostic",
         Error::CheckFailed(_) => "check_failed",
         Error::Service(_) => "service",
+        Error::Unhealthy => "health",
         #[cfg(feature = "herdr")]
         Error::Herdr(_) => "herdr",
     }

@@ -1,7 +1,6 @@
-//! Commands served by `specdev-server` (the `service` feature), plus
-//! `service start|stop`, which run and stop it. Nothing else starts the
-//! server: when it isn't running, the other commands fail with the command
-//! that starts it.
+//! Commands served by `specdev-server`, plus `service start|stop`, which run
+//! and stop it. Nothing else starts the server: when it isn't running, the
+//! other commands fail with the command that starts it.
 
 mod client;
 
@@ -15,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use specdev_api::v1::{self, DecideRequest, DecideResponse, Status};
+use specdev_api::v1::{
+    self, DecideRequest, DecideResponse, Health, Status, StoreHealth,
+};
 
 use crate::Error;
 use crate::output::{self, Format, Report};
@@ -33,6 +34,10 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// How long `specdev status` waits for the server's answer.
 const PRESENCE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Health includes a remote store probe; the server bounds that probe at
+/// 10 s, so give its reply a little room to arrive.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `specdev service start`: run `specdev-server serve` in the background,
 /// detached from this terminal, and wait until it answers.
@@ -279,6 +284,120 @@ pub fn status(format: Format) -> Result<(), Error> {
     )
 }
 
+/// `specdev service health`: one line per component, with a non-zero exit
+/// when the server or store is unavailable. A missing server is still a
+/// report (and works with `--format json`), not an error printed twice.
+pub fn health(format: Format) -> Result<(), Error> {
+    let report = match Client::from_env() {
+        Ok(client) => match client
+            .with_timeout(HEALTH_TIMEOUT)
+            .get::<Health>(v1::HEALTH)
+        {
+            Ok(health) => HealthReport::up(health),
+            Err(error) => HealthReport::down(error.to_string()),
+        },
+        Err(error) => HealthReport::down(error.to_string()),
+    };
+    output::emit(&report, format)?;
+    if report.healthy() {
+        Ok(())
+    } else {
+        Err(Error::Unhealthy)
+    }
+}
+
+#[derive(Serialize)]
+struct HealthReport {
+    server: ServerHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<StoreHealth>,
+}
+
+#[derive(Serialize)]
+struct ServerHealth {
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uptime_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl HealthReport {
+    fn up(health: Health) -> Self {
+        Self {
+            server: ServerHealth {
+                state: "up",
+                version: Some(health.version),
+                uptime_s: Some(health.uptime_s),
+                error: None,
+            },
+            store: Some(health.store),
+        }
+    }
+
+    fn down(error: String) -> Self {
+        Self {
+            server: ServerHealth {
+                state: "down",
+                version: None,
+                uptime_s: None,
+                error: Some(one_line(&error)),
+            },
+            store: None,
+        }
+    }
+
+    fn healthy(&self) -> bool {
+        self.server.state == "up"
+            && matches!(self.store, Some(StoreHealth::Connected { .. }))
+    }
+}
+
+impl Report for HealthReport {
+    fn text(&self) -> String {
+        let mut lines = Vec::new();
+        if self.server.state == "up" {
+            lines.push(format!(
+                "server: up (specdev-server {}, uptime {}s)",
+                self.server.version.as_deref().unwrap_or("?"),
+                self.server.uptime_s.unwrap_or(0)
+            ));
+        } else {
+            let error =
+                one_line(self.server.error.as_deref().unwrap_or("unknown error"));
+            let state = if error.contains("specdev-server is not running") {
+                "not running"
+            } else {
+                "not answering"
+            };
+            lines.push(format!("server: {state} ({error})"));
+        }
+        if let Some(store) = &self.store {
+            lines.push(match store {
+                StoreHealth::Connected {
+                    version,
+                    round_trip_ms,
+                } => format!(
+                    "store: connected (SurrealDB {version}, {round_trip_ms:.2} ms)"
+                ),
+                StoreHealth::Unconfigured => {
+                    "store: unconfigured (set SURREALDB_* in .env)".into()
+                }
+                StoreHealth::Error { message } => {
+                    format!("store: error ({})", one_line(message))
+                }
+            });
+        }
+        lines.join("\n")
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[derive(Serialize)]
 struct StatusReport {
     socket: String,
@@ -464,6 +583,55 @@ impl Report for DecideReport {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn health_report(store: StoreHealth) -> HealthReport {
+        HealthReport::up(Health {
+            version: "0.3.0".into(),
+            uptime_s: 12,
+            store,
+        })
+    }
+
+    #[test]
+    fn health_renders_one_line_per_component() {
+        let connected = health_report(StoreHealth::Connected {
+            version: "4.0.1".into(),
+            round_trip_ms: 42.25,
+        });
+        assert_eq!(
+            connected.text(),
+            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: connected (SurrealDB 4.0.1, 42.25 ms)"
+        );
+        assert!(connected.healthy());
+
+        let unconfigured = health_report(StoreHealth::Unconfigured);
+        assert_eq!(
+            unconfigured.text(),
+            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: unconfigured (set SURREALDB_* in .env)"
+        );
+        assert!(!unconfigured.healthy());
+
+        let failed = health_report(StoreHealth::Error {
+            message: "connection\nrefused".into(),
+        });
+        assert_eq!(
+            failed.text(),
+            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: error (connection refused)"
+        );
+        assert!(!failed.healthy());
+    }
+
+    #[test]
+    fn missing_server_is_one_line_and_unhealthy() {
+        let report = HealthReport::down(
+            "specdev-server is not running (no server at /tmp/s.sock);\nstart it with `specdev service start`".into(),
+        );
+        assert_eq!(
+            report.text(),
+            "server: not running (specdev-server is not running (no server at /tmp/s.sock); start it with `specdev service start`)"
+        );
+        assert!(!report.healthy());
+    }
 
     fn report() -> DecideReport {
         let answers = json!({

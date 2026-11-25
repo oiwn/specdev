@@ -28,9 +28,7 @@ ron = { version = "0.12", optional = true }
 specdev-herdr = { version = "0.1.0", path = "crates/herdr", optional = true }
 
 [features]
-default = ["service", "herdr"]
-# Commands that call specdev-server over its Unix socket (std-only client).
-service = []
+default = ["herdr"]
 # `specdev ws`: the herdr workspace described by .ws.ron.
 herdr = ["dep:specdev-herdr", "dep:ron"]
 
