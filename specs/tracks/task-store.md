@@ -107,7 +107,14 @@ Units 5 and 6 landed (see State and Checkpoints).
 
 ### 7. TUI tasks from the store
 
-Goal: the TUI's task views read from the server, with a local snapshot for when the server or the cloud is down. Built: 7A (`src/issue/cache.rs`) and 7B (an `issues` group in the TUI browser); left: 7C, a check by hand with the operator. Live queries for push updates come later.
+Goal: the TUI's task views read from the server, with a local snapshot for when the server or the cloud is down. Built: 7A (`src/issue/cache.rs`) and 7B (an `issues` group in the TUI browser); left: 7C, a check by hand with the operator.
+
+7C findings (operator, 2026-11-25), to fix next:
+
+- **Custom render.** The task view is a generic field dump (`kind: … · status: …`, then Goal/Plan headings) and reads badly. Design a dedicated layout for a stored task: header, status line, sections, comments timeline.
+- **Not read-only.** `src/tui/browser.rs` marks `Group::Issues` entries `read_only: true` (footer "stored task is read-only"). Stored tasks must be editable from the TUI: edits go through `issue set`/`move`/`comment` with the version, not through a file.
+
+Live queries for push updates come later.
 
 ### Later (no plans yet)
 
