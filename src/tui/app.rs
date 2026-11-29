@@ -76,12 +76,14 @@ use crate::md::DocKind;
 use crate::service::Client;
 use crate::task::cache::{Cache, TaskClient};
 pub(crate) use store_worker::StoredView;
-use store_worker::{Request, Response, StoreWorker};
+use store_worker::{OpenRefresh, Request, Response, StoreWorker};
 
 /// Stored tasks refresh on the reload tick, never in a tight loop.
 const TASK_REFRESH: Duration = Duration::from_secs(10);
 /// The worker can wait for a silent server without freezing key handling.
 const TASK_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a confirmed stored write says `saved` in the status bar.
+const STORE_RESULT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Id {
@@ -108,7 +110,7 @@ pub enum Msg {
         block: usize,
         item: Option<usize>,
     },
-    /// Reopen the target's last `^^^` for editing.
+    /// Enter/`e`: reword an open remark, or compose a follow-up/new remark.
     Edit {
         block: usize,
         item: Option<usize>,
@@ -140,7 +142,7 @@ pub enum Msg {
     /// `c` from either pane: the view takes the focus, and the composer
     /// opens on the block (or item) under its cursor.
     ComposeCursor,
-    /// `e` from either pane: as `ComposeCursor`, editing the remark.
+    /// Enter/`e` in the view: act on the target's newest thread line.
     EditCursor,
     /// Esc in the files pane: it leaves the view's list first when the item
     /// cursor outlived a pane switch, else it quits like `Quit`.
@@ -181,9 +183,15 @@ pub struct Target {
     pub span: RangeInclusive<usize>,
     /// Editing an existing `^^^`: its source line and original text.
     pub edit: Option<(usize, String)>,
-    /// The stored task and version read when a remote composer opened.
+    /// The stored task and target quote read when a remote composer opened.
     pub stored_id: Option<String>,
-    pub stored_version: Option<u64>,
+    pub stored_quote: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingWrite {
+    id: u64,
+    request: Request,
 }
 
 pub struct Model {
@@ -211,8 +219,14 @@ pub struct Model {
     store: StoreWorker,
     /// Last store refusal or transport error, shown in the footer.
     store_error: String,
-    /// The open stored task and its timeline, as last returned by the worker.
+    /// The open stored task and its timeline, as last confirmed by the worker.
     stored: Option<StoredView>,
+    /// Accepted writes whose predictions are still shown, in send order.
+    pending_writes: Vec<PendingWrite>,
+    /// The version whose open-task events were actually fetched.
+    events_fetched: Option<(String, u64)>,
+    /// A short-lived `saved` result; refusals use `store_error` until a key.
+    store_result: Option<(Instant, String)>,
 }
 
 impl Model {
@@ -300,6 +314,9 @@ impl Model {
             store,
             store_error: String::new(),
             stored: None,
+            pending_writes: Vec::new(),
+            events_fetched: None,
+            store_result: None,
         };
         // The first file is visible without a keypress, like every later move.
         model.sync_files();
@@ -458,42 +475,51 @@ impl Model {
             (Some(_), _) => "Enter add · Esc keeps the draft",
             (None, Some(pending)) => ConfirmPopup::bar(pending).1,
             (None, None) if item_mode && stored => {
-                "↑↓ item · space tick · c ^^^ · a comment · m advance · ← or Esc leave list · q quit"
+                "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · m advance · ← or Esc leave list · q quit"
             }
             (None, None) if stored => {
-                "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · c ^^^ · a comment · m advance · q quit"
+                "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · m advance · q quit"
             }
             (None, None) if item_mode => {
-                "↑↓ item · c comment item · e edit · d delete remark · ← or Esc leave list · q quit"
+                "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit"
             }
             (None, None) if self.pane == Id::View => {
-                "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit · d delete remark · q quit"
+                "↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit"
             }
             (None, None) => {
                 "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help"
             }
         };
-        let notice = if self.notice.is_empty() {
-            &self.store_error
+        let saved = self
+            .store_result
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < STORE_RESULT)
+            .map(|(_, message)| message.as_str());
+        let notice = if !self.notice.is_empty() {
+            self.notice.as_str()
+        } else if !self.store_error.is_empty() {
+            self.store_error.as_str()
         } else {
-            &self.notice
+            saved.unwrap_or_default()
         };
+        let pending = self.store.pending_count();
         let offline = stored && self.browser.tasks_stale();
         let mut spans = Vec::new();
-        if self.store.pending() || offline {
-            let status = match (self.store.pending(), offline) {
-                (true, true) => "saving… · stale",
-                (true, false) => "saving…",
-                (false, true) => "stale",
-                (false, false) => "",
+        if pending > 0 || offline {
+            let status = match (pending, offline) {
+                (0, true) => "stale".to_string(),
+                (count, true) => format!("saving {count}… · stale"),
+                (_, false) => format!("saving {pending}…"),
             };
             spans.push(Span::styled(status, theme.heading));
+        } else if saved.is_some() {
+            spans.push(Span::styled(saved.unwrap_or_default(), theme.heading));
         }
         if !notice.is_empty() {
             if !spans.is_empty() {
                 spans.push(Span::raw(" · "));
             }
-            spans.push(Span::styled(notice.as_str(), theme.heading));
+            spans.push(Span::styled(notice, theme.heading));
         }
         if spans.is_empty() {
             spans.push(Span::styled(hint, theme.muted));
@@ -557,7 +583,12 @@ impl Model {
 
     #[cfg(test)]
     pub(crate) fn store_pending(&self) -> bool {
-        self.store.pending()
+        self.store.pending_count() > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_pending_count(&self) -> usize {
+        self.store.pending_count()
     }
 
     #[cfg(test)]
@@ -576,14 +607,14 @@ impl Model {
     }
 
     fn task_version(&self, id: &str) -> u64 {
-        self.stored
-            .as_ref()
-            .filter(|view| view.task.id == id)
-            .map(|view| view.task.version)
+        self.task_view()
+            .filter(|view| view.task().is_some_and(|task| task.id == id))
+            .map(StoredTaskView::version)
             .or_else(|| {
-                self.task_view()
-                    .filter(|view| view.task().is_some_and(|task| task.id == id))
-                    .map(StoredTaskView::version)
+                self.stored
+                    .as_ref()
+                    .filter(|view| view.task.id == id)
+                    .map(|view| view.task.version)
             })
             .unwrap_or(0)
     }
@@ -630,23 +661,37 @@ impl Model {
         target: &Target,
         text: &str,
     ) -> bool {
-        let Some(quote) = self
-            .task_view()
-            .and_then(|view| view.body_doc())
-            .filter(|doc| doc.blocks.get(target.block).is_some())
-            .map(|doc| doc.target_quote(target.block, target.item))
-        else {
+        let quote = target.stored_quote.clone().or_else(|| {
+            self.task_view()
+                .and_then(|view| view.body_doc())
+                .filter(|doc| doc.blocks.get(target.block).is_some())
+                .map(|doc| doc.target_quote(target.block, target.item))
+        });
+        let Some(quote) = quote else {
             self.notice = "stored task changed — comment cancelled".to_string();
             return false;
         };
-        self.send_store(Request::Remark {
-            id: id.to_string(),
-            version,
-            block: target.block,
-            item: target.item,
-            quote,
-            text: text.to_string(),
-        })
+        let request = match &target.edit {
+            Some((line, original)) => Request::ReplaceRemark {
+                id: id.to_string(),
+                version,
+                block: target.block,
+                item: target.item,
+                quote,
+                line: *line,
+                original: original.clone(),
+                text: text.to_string(),
+            },
+            None => Request::Remark {
+                id: id.to_string(),
+                version,
+                block: target.block,
+                item: target.item,
+                quote,
+                text: text.to_string(),
+            },
+        };
+        self.send_store(request)
     }
 
     fn comment_task(
@@ -666,13 +711,67 @@ impl Model {
 
     fn send_store(&mut self, request: Request) -> bool {
         self.store_error.clear();
+        self.store_result = None;
         self.notice.clear();
-        match self.store.send(request) {
-            Ok(()) => true,
+        if let Some(view) = self.task_view().filter(|view| {
+            request
+                .task_id()
+                .is_some_and(|id| view.task().is_some_and(|task| task.id == id))
+        }) && let Some(task) = view.task()
+            && let Err(message) = request.predict(task)
+        {
+            self.notice = message;
+            return false;
+        }
+        match self.store.send(request.clone()) {
+            Ok(id) => {
+                self.pending_writes.push(PendingWrite { id, request });
+                self.rebuild_stored_prediction();
+                true
+            }
             Err(message) => {
                 self.store_error = message;
                 false
             }
+        }
+    }
+
+    /// Reapply every queued write to the last confirmed task. This keeps the
+    /// shown body ahead of the network without letting an older refresh
+    /// replace it, and records exactly which predicted source lines are gray.
+    fn rebuild_stored_prediction(&mut self) {
+        let Some(id) = self.open_task_id().map(str::to_string) else {
+            return;
+        };
+        let Some(confirmed) = self
+            .stored
+            .as_ref()
+            .filter(|view| view.task.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let queued: Vec<_> = self
+            .pending_writes
+            .iter()
+            .filter(|pending| pending.request.task_id() == Some(id.as_str()))
+            .map(|pending| pending.request.clone())
+            .collect();
+        let mut task = confirmed.task;
+        let mut muted = Vec::new();
+        for request in queued {
+            let Ok(next) = request.predict(&task) else {
+                break;
+            };
+            if let Some(change) = body_change(&task.body, &next.body) {
+                change.advance(&mut muted);
+            }
+            task = next;
+        }
+        let events = confirmed.events.events;
+        self.open_stored_view(task, events, false);
+        if let Some(view) = self.task_view_mut() {
+            view.set_muted_lines(&muted);
         }
     }
 
@@ -782,7 +881,15 @@ impl Model {
                 task: task.clone(),
                 events: events.clone(),
             });
+            let task_id = task.id.clone();
             self.open_stored_view(task, events.events, true);
+            if self
+                .pending_writes
+                .iter()
+                .any(|pending| pending.request.task_id() == Some(task_id.as_str()))
+            {
+                self.rebuild_stored_prediction();
+            }
             self.queue_task_refresh_now();
             return;
         }
@@ -821,7 +928,7 @@ impl Model {
         }
     }
 
-    /// `c`/`e` from either pane: the message acts on the view's target.
+    /// `c`/Enter/`e` from either pane: act on the view's target.
     fn at_cursor(&self, edit: bool) -> Option<Msg> {
         let (block, item) = if self.stored_task_open() {
             self.task_view()?.target()?
@@ -835,10 +942,9 @@ impl Model {
         })
     }
 
-    /// `c`: a new remark on the target. One open remark per target:
-    /// commenting again rewords it. A `^^^`/`&&&` marker block is part of
-    /// the block it belongs to: Enter or `c` on an answer follows up on
-    /// that block's dialogue, and the remark lands after its last marker.
+    /// `c`: always add a new remark on the target. A `^^^`/`&&&` marker
+    /// block is part of the block it belongs to, and the new line lands after
+    /// the target's newest marker.
     fn start_compose(&mut self, block: usize, item: Option<usize>) -> Option<Msg> {
         if self.stored_task_open() {
             return self.start_stored_compose(block, item);
@@ -851,9 +957,6 @@ impl Model {
             _ => (block, item),
         };
         let vb = doc.blocks.get(block)?;
-        if doc.open_remark(block, item).is_some() {
-            return Some(Msg::Edit { block, item });
-        }
         if !vb.commentable {
             self.notice = vb.reason.to_string();
             return None;
@@ -869,7 +972,7 @@ impl Model {
             span,
             edit: None,
             stored_id: None,
-            stored_version: None,
+            stored_quote: None,
         };
         self.open_composer(target, quote, text);
         None
@@ -888,7 +991,6 @@ impl Model {
         let view = self.task_view()?;
         let task = view.task()?;
         let stored_id = Some(task.id.clone());
-        let version = view.version();
         let Some(doc) = view
             .body_doc()
             .filter(|doc| doc.blocks.get(block).is_some())
@@ -917,7 +1019,7 @@ impl Model {
                 span,
                 edit: None,
                 stored_id,
-                stored_version: Some(version),
+                stored_quote: Some(quote.clone()),
             },
             quote,
             text,
@@ -950,7 +1052,7 @@ impl Model {
                 span,
                 edit: None,
                 stored_id,
-                stored_version: Some(task.version),
+                stored_quote: None,
             },
             quote,
             text,
@@ -961,26 +1063,27 @@ impl Model {
         if self.browser.tasks_stale() {
             self.notice = "offline: read only".to_string();
             false
-        } else if self.store.pending() {
-            self.notice = "saving…".to_string();
-            false
         } else {
             true
         }
     }
 
-    /// `e`: reopen the target's last `^^^` (a remark block, the one under a
-    /// block, or the picked item's) with its text in the editor.
+    /// Enter/`e`: reword the newest line only when it is an unanswered `^^^`.
+    /// An answer or no thread starts a new remark, exactly like `c`.
     fn start_edit(&mut self, block: usize, item: Option<usize>) {
         if self.stored_task_open() {
-            self.notice = "stored-task remarks are added with c".to_string();
+            self.start_stored_edit(block, item);
             return;
         }
         let Some(doc) = &self.doc else {
             return;
         };
-        let Some(line) = doc.remark_line(block, item) else {
-            self.notice = self.no_remark_notice(block, item, "edit");
+        let (block, item) = match doc.attached_to(block) {
+            Some(owner) if owner != block => (owner, None),
+            _ => (block, item),
+        };
+        let Some(line) = doc.open_remark(block, item) else {
+            self.start_compose(block, item);
             return;
         };
         self.notice.clear();
@@ -990,15 +1093,7 @@ impl Model {
             Some((draft_span, text)) if draft_span == span => text,
             _ => remark_text(&original).to_string(),
         };
-        // Quote what the remark is about: the item, else the selected block
-        // or, on a marker, the block above it that isn't one.
-        let quote = match item {
-            Some(_) => doc.target_quote(block, item),
-            None => doc
-                .attached_to(block)
-                .map(|b| doc.quote(b))
-                .unwrap_or_default(),
-        };
+        let quote = doc.target_quote(block, item);
         self.open_composer(
             Target {
                 kind: ComposeKind::Remark,
@@ -1007,7 +1102,52 @@ impl Model {
                 span,
                 edit: Some((line, original)),
                 stored_id: None,
-                stored_version: None,
+                stored_quote: None,
+            },
+            quote,
+            text,
+        );
+    }
+
+    fn start_stored_edit(&mut self, block: usize, item: Option<usize>) {
+        if !self.stored_writable() {
+            return;
+        }
+        let open = self.task_view().and_then(|view| {
+            let doc = view.body_doc()?;
+            let (block, item) = match doc.attached_to(block) {
+                Some(owner) if owner != block => (owner, None),
+                _ => (block, item),
+            };
+            let line = doc.open_remark(block, item)?;
+            Some((
+                view.task()?.id.clone(),
+                block,
+                item,
+                line,
+                doc.lines[line - 1].clone(),
+                doc.target_quote(block, item),
+            ))
+        });
+        let Some((id, block, item, line, original, quote)) = open else {
+            self.start_stored_compose(block, item);
+            return;
+        };
+        self.notice.clear();
+        let span = line..=line;
+        let text = match self.draft.take() {
+            Some((draft_span, text)) if draft_span == span => text,
+            _ => remark_text(&original).to_string(),
+        };
+        self.open_composer(
+            Target {
+                kind: ComposeKind::Remark,
+                block,
+                item,
+                span,
+                edit: Some((line, original)),
+                stored_id: Some(id),
+                stored_quote: Some(quote.clone()),
             },
             quote,
             text,
@@ -1088,9 +1228,7 @@ impl Model {
         let Some(id) = target.stored_id.clone() else {
             return;
         };
-        let Some(version) = target.stored_version else {
-            return;
-        };
+        let version = self.task_version(&id);
         if self.open_task_id() != Some(id.as_str()) {
             self.notice = "stored task changed — comment cancelled".to_string();
             return;
@@ -1213,11 +1351,11 @@ impl Model {
         }
     }
 
-    /// `d` in the view: delete the target's last `^^^`, after a y/n prompt
-    /// unless `[tui] confirm_delete = false`.
+    /// `d` in the view: delete only the target's newest unanswered `^^^`,
+    /// after a y/n prompt unless `[tui] confirm_delete = false`.
     fn start_delete(&mut self, block: usize, item: Option<usize>) {
         if self.stored_task_open() {
-            self.notice = "stored-task remarks cannot be deleted here".to_string();
+            self.start_stored_delete(block, item);
             return;
         }
         let Some(doc) = &self.doc else {
@@ -1238,6 +1376,81 @@ impl Model {
         } else {
             self.delete_remark(line, &original);
         }
+    }
+
+    fn start_stored_delete(&mut self, block: usize, item: Option<usize>) {
+        if !self.stored_writable() {
+            return;
+        }
+        let no_remark =
+            || "no newest unanswered ^^^ remark here to delete".to_string();
+        let target = self
+            .task_view()
+            .map(|view| {
+                let doc = view.body_doc().ok_or_else(no_remark)?;
+                let (block, item) = match doc.attached_to(block) {
+                    Some(owner) if owner != block => (owner, None),
+                    _ => (block, item),
+                };
+                let line = doc.remark_line(block, item).ok_or_else(no_remark)?;
+                let original = doc.lines[line - 1].clone();
+                let quote = doc.target_quote(block, item);
+                doc.remove_remark(line, &original)?;
+                Ok(Pending::DeleteStored {
+                    id: view.task().ok_or_else(no_remark)?.id.clone(),
+                    version: view.version(),
+                    block,
+                    item,
+                    quote,
+                    line,
+                    original,
+                })
+            })
+            .unwrap_or_else(|| Err(no_remark()));
+        let target = match target {
+            Ok(target) => target,
+            Err(message) => {
+                self.notice = message;
+                return;
+            }
+        };
+        if self.confirm_delete {
+            self.ask(target);
+        } else {
+            self.delete_stored_remark(target);
+        }
+    }
+
+    fn delete_stored_remark(&mut self, target: Pending) {
+        let Pending::DeleteStored {
+            id,
+            block,
+            item,
+            quote,
+            line,
+            original,
+            ..
+        } = target
+        else {
+            return;
+        };
+        let version = self.task_version(&id);
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|(span, _)| *span == (line..=line))
+        {
+            self.draft = None;
+        }
+        self.send_store(Request::DeleteRemark {
+            id: id.clone(),
+            version,
+            block,
+            item,
+            quote,
+            line,
+            original,
+        });
     }
 
     fn delete_remark(&mut self, line: usize, original: &str) {
@@ -1270,7 +1483,7 @@ impl Model {
         }
     }
 
-    /// Why `e`/`d` found nothing: on a list whose items carry the remarks,
+    /// Why `d` found nothing: on a list whose items carry the remarks,
     /// point at item mode.
     fn no_remark_notice(
         &self,
@@ -1335,25 +1548,31 @@ impl Model {
             (true, Some(Pending::Delete(line, original))) => {
                 self.delete_remark(line, &original)
             }
+            (true, Some(target @ Pending::DeleteStored { .. })) => {
+                self.delete_stored_remark(target)
+            }
             (true, Some(Pending::Quit)) => self.quit = true,
             (
                 true,
                 Some(Pending::Advance {
                     id,
-                    version,
+                    version: _,
                     targets,
                     selected,
                     ..
                 }),
             ) => {
                 if let Some(to) = targets.get(selected).copied() {
+                    let version = self.task_version(&id);
                     self.advance_task_at(&id, version, Some(to));
                 }
             }
             (false, Some(Pending::Advance { .. })) => {
                 self.notice = "advance cancelled".to_string();
             }
-            (false, Some(Pending::Delete(..))) => self.notice = "kept".to_string(),
+            (false, Some(Pending::Delete(..) | Pending::DeleteStored { .. })) => {
+                self.notice = "kept".to_string()
+            }
             (false, Some(Pending::Quit)) => self.notice = "staying".to_string(),
             _ => {}
         }
@@ -1374,7 +1593,16 @@ impl Model {
     }
 
     fn tick_with(&mut self, client: Option<&dyn TaskClient>) -> bool {
-        let mut changed = self.poll_store();
+        let mut changed = false;
+        if self
+            .store_result
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() >= STORE_RESULT)
+        {
+            self.store_result = None;
+            changed = true;
+        }
+        changed |= self.poll_store();
         if self.reload_doc(false) {
             changed = true;
         }
@@ -1416,9 +1644,27 @@ impl Model {
             return false;
         }
         self.last_task_refresh = Some(Instant::now());
-        let open = self.open_task_id().map(str::to_string);
+        let open = self.open_task_id().map(|id| {
+            let stored = self.stored.as_ref().filter(|view| view.task.id == id);
+            let version = stored.and_then(|view| {
+                self.events_fetched
+                    .as_ref()
+                    .filter(|(fetched_id, version)| {
+                        fetched_id == id && *version == view.task.version
+                    })
+                    .map(|(_, version)| *version)
+            });
+            OpenRefresh {
+                id: id.to_string(),
+                version,
+                events: stored.map_or_else(
+                    || specdev_api::task::TaskEvents { events: Vec::new() },
+                    |view| view.events.clone(),
+                ),
+            }
+        });
         match self.store.send(Request::Refresh { open }) {
-            Ok(()) => false,
+            Ok(_) => false,
             Err(message) => {
                 self.store_error = message;
                 true
@@ -1431,6 +1677,8 @@ impl Model {
         let mut changed = false;
         if let Some(message) = self.store.take_failure() {
             self.store_error = message;
+            self.pending_writes.clear();
+            self.rebuild_stored_prediction();
             changed = true;
         }
         while let Some(response) = self.store.poll() {
@@ -1442,27 +1690,55 @@ impl Model {
                     error,
                 } => {
                     self.adopt_snapshot(snapshot);
-                    if let Some(open) = open {
-                        self.adopt_stored_view(open);
+                    if let Some(open) = open
+                        && !self.pending_writes.iter().any(|pending| {
+                            pending.request.task_id() == Some(open.task.id.as_str())
+                        })
+                        && self.stored.as_ref().is_none_or(|view| {
+                            view.task.id != open.task.id
+                                || open.task.version >= view.task.version
+                        })
+                    {
+                        self.adopt_stored_view(open, true);
                     }
                     self.set_store_error(error);
                 }
                 Response::Written {
+                    id,
                     snapshot,
                     open,
                     error,
+                    events_fetched,
                 } => {
+                    self.finish_pending(id);
                     self.adopt_snapshot(snapshot);
-                    self.adopt_stored_view(open);
+                    self.adopt_stored_view(open, events_fetched);
                     self.set_store_error(error);
+                    if self.store_error.is_empty() {
+                        self.store_result = Some((Instant::now(), "saved".into()));
+                    }
                 }
-                Response::Failed { message, snapshot } => {
+                Response::Failed {
+                    id,
+                    message,
+                    snapshot,
+                } => {
+                    self.finish_pending(id);
                     self.adopt_snapshot(snapshot);
-                    self.store_error = message;
+                    if !message.starts_with("cancelled after an earlier write")
+                        || self.store_error.is_empty()
+                    {
+                        self.store_error = message;
+                    }
+                    self.rebuild_stored_prediction();
                 }
             }
         }
         changed
+    }
+
+    fn finish_pending(&mut self, id: u64) {
+        self.pending_writes.retain(|pending| pending.id != id);
     }
 
     fn set_store_error(&mut self, error: Option<String>) {
@@ -1472,16 +1748,38 @@ impl Model {
     fn adopt_snapshot(&mut self, snapshot: Cache) {
         self.browser.replace_cache(snapshot);
         self.sync_files();
-        self.refresh_open_task();
     }
 
-    fn adopt_stored_view(&mut self, open: StoredView) {
+    fn adopt_stored_view(&mut self, open: StoredView, events_fetched: bool) {
         let path = super::browser::task_path(&open.task.id);
         let is_open = self.doc.as_ref().is_some_and(|doc| doc.path == path);
-        self.stored = Some(open.clone());
+        let previous = self
+            .stored
+            .as_ref()
+            .filter(|view| view.task.id == open.task.id);
+        let open = if events_fetched {
+            open
+        } else {
+            StoredView {
+                events: previous
+                    .map_or(open.events.clone(), |view| view.events.clone()),
+                ..open
+            }
+        };
+        if is_open
+            || self
+                .stored
+                .as_ref()
+                .is_none_or(|view| view.task.id == open.task.id)
+        {
+            self.stored = Some(open.clone());
+            self.events_fetched =
+                events_fetched.then(|| (open.task.id.clone(), open.task.version));
+        }
         if is_open {
             self.doc = Some(Doc::from_task(&open.task));
             self.open_stored_view(open.task, open.events.events, false);
+            self.rebuild_stored_prediction();
         }
     }
 
@@ -1524,6 +1822,19 @@ impl Model {
         let Some(task) = self.browser.task(&path).cloned() else {
             return;
         };
+        if self
+            .pending_writes
+            .iter()
+            .any(|pending| pending.request.task_id() == Some(task.id.as_str()))
+            || self
+                .task_view()
+                .and_then(|view| view.task())
+                .is_some_and(|shown| {
+                    shown.id == task.id && shown.version > task.version
+                })
+        {
+            return;
+        }
         let events = self
             .stored
             .as_ref()
@@ -1646,6 +1957,54 @@ impl Model {
     }
 }
 
+/// One contiguous source-line change, used to carry muted-line markers through
+/// later queued insertions and deletions.
+struct BodyChange {
+    at: usize,
+    removed: usize,
+    inserted: usize,
+}
+
+impl BodyChange {
+    fn advance(&self, muted: &mut Vec<usize>) {
+        for line in &mut *muted {
+            let index = line.saturating_sub(1);
+            *line = if index >= self.at + self.removed {
+                index + self.inserted + 1
+            } else if index < self.at {
+                index + 1
+            } else {
+                0
+            };
+        }
+        muted.retain(|line| *line > 0);
+        muted.extend(self.at + 1..=self.at + self.inserted);
+    }
+}
+
+fn body_change(before: &str, after: &str) -> Option<BodyChange> {
+    let before: Vec<_> = before.lines().collect();
+    let after: Vec<_> = after.lines().collect();
+    let prefix = before
+        .iter()
+        .zip(&after)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(after[prefix..].iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let removed = before.len() - prefix - suffix;
+    let inserted = after.len() - prefix - suffix;
+    (removed > 0 || inserted > 0).then_some(BodyChange {
+        at: prefix,
+        removed,
+        inserted,
+    })
+}
+
 /// The terminal the TUI draws on: stdout behind a buffer big enough for a
 /// whole frame. Plain `Stdout` flushes every 1 KiB, so a frame would reach
 /// the terminal in pieces and could show half-drawn.
@@ -1754,8 +2113,8 @@ mod tests {
     /// The notice bar's hints, one per state of the panes.
     const FILES_HINT: &str =
         "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
-    const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit · d delete remark · q quit";
-    const ITEM_HINT: &str = "↑↓ item · c comment item · e edit · d delete remark · ← or Esc leave list · q quit";
+    const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit";
+    const ITEM_HINT: &str = "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit";
 
     /// Wide enough for every hint behind a notice, tall enough for a page.
     const WIDTH: u16 = 200;
@@ -2196,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn e_rewords_a_remark_and_c_reopens_an_open_one() {
+    fn enter_and_e_reword_while_c_adds_a_new_remark() {
         let (project, mut model) =
             on("para\n\n^^^ old note\n\n- one\n  ^^^ item note\n");
         key(&mut model, KeyCode::Char('e'));
@@ -2215,12 +2574,17 @@ mod tests {
             format!("remark updated: old note plus  — {BLOCK_HINT}")
         );
         assert_eq!(framed(&mut model), "para");
-        // On the remark block itself, `c` edits it too, quoting the block above.
+        // On the remark block itself, Enter edits it, quoting the block above.
         key(&mut model, KeyCode::Down);
         assert_eq!(framed(&mut model), "^^^ old note plus");
-        key(&mut model, KeyCode::Char('c'));
+        key(&mut model, KeyCode::Enter);
         assert!(screen(&mut model).contains("┏ edit remark "));
         assert!(screen(&mut model).contains("│ para"));
+        key(&mut model, KeyCode::Esc);
+        // `c` adds a distinct remark even while one is open.
+        key(&mut model, KeyCode::Char('c'));
+        assert!(screen(&mut model).contains("┏ comment "));
+        assert_eq!(typed(&mut model), "");
         key(&mut model, KeyCode::Esc);
         // In item mode, `e` edits the item's remark.
         key(&mut model, KeyCode::Down);
@@ -2230,15 +2594,12 @@ mod tests {
         assert!(screen(&mut model).contains("│ one"));
         assert_eq!(typed(&mut model), "item note");
         key(&mut model, KeyCode::Esc);
-        // Off the items, the list has no remark of its own: the notice
-        // points at item mode.
+        // Off the items, Enter/`e` composes on the list itself.
         key(&mut model, KeyCode::Char('<'));
         key(&mut model, KeyCode::Char('e'));
-        assert!(!model.app.mounted(&Id::Composer));
-        assert_eq!(
-            bar(&mut model),
-            format!("pick an item with → to edit its remark  — {BLOCK_HINT}")
-        );
+        assert!(model.app.mounted(&Id::Composer));
+        assert_eq!(typed(&mut model), "");
+        key(&mut model, KeyCode::Esc);
         assert_eq!(
             project.read("specs/ctx.md"),
             "para\n\n^^^ old note plus\n\n- one\n  ^^^ item note\n"
@@ -2303,7 +2664,7 @@ mod tests {
         assert!(!model.app.mounted(&Id::Confirm));
         assert_eq!(
             model.notice,
-            "answered remarks stay; edit it, or let the agent compress the dialogue"
+            "answered remarks stay; add a follow-up, or let the agent compress the dialogue"
         );
         assert_eq!(project.read("specs/ctx.md"), answered);
 

@@ -44,6 +44,16 @@ const POLL: Duration = Duration::from_millis(250);
 pub enum Pending {
     /// Delete the `^^^` remark on this line, with its original text.
     Delete(usize, String),
+    /// Delete a stored task's newest unanswered remark through the worker.
+    DeleteStored {
+        id: String,
+        version: u64,
+        block: usize,
+        item: Option<usize>,
+        quote: String,
+        line: usize,
+        original: String,
+    },
     /// Advance a stored task to one of its legal positions.
     Advance {
         id: String,

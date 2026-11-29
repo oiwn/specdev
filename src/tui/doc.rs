@@ -255,7 +255,7 @@ impl Doc {
     }
 
     /// The target's open remark: its last marker, when that is a `^^^` no
-    /// `&&&` has answered yet. Commenting reopens it instead of stacking.
+    /// `&&&` has answered yet. Enter reopens it; `c` still adds a new line.
     pub fn open_remark(&self, block: usize, item: Option<usize>) -> Option<usize> {
         match self.remarks_of(block, item).last() {
             Some(&(line, Marker::Remark)) => Some(line),
@@ -266,14 +266,21 @@ impl Doc {
     /// Refuse unless 1-based `line` is an editable remark that still reads
     /// `original`.
     fn check_remark(&self, line: usize, original: &str) -> Result<(), String> {
-        let editable = (0..self.blocks.len()).any(|b| {
-            self.remark_line(b, None) == Some(line)
-                || match &self.blocks[b].md.kind {
-                    DocKind::List { items } => (0..items.len())
-                        .any(|i| self.remark_line(b, Some(i)) == Some(line)),
-                    _ => false,
-                }
-        });
+        let editable = (0..self.blocks.len())
+            .filter(|b| {
+                !matches!(
+                    self.blocks[*b].md.kind,
+                    DocKind::Paragraph { marker: Some(_) }
+                )
+            })
+            .any(|b| {
+                self.remark_line(b, None) == Some(line)
+                    || match &self.blocks[b].md.kind {
+                        DocKind::List { items } => (0..items.len())
+                            .any(|i| self.remark_line(b, Some(i)) == Some(line)),
+                        _ => false,
+                    }
+            });
         let current = line.checked_sub(1).and_then(|i| self.lines.get(i));
         if !editable || current.is_none_or(|c| c != original) {
             return Err("remark changed on disk".to_string());
@@ -281,9 +288,9 @@ impl Doc {
         Ok(())
     }
 
-    /// Replace the text of the `^^^` remark on 1-based `line`, keeping its
-    /// indent and marker, and return the new file content. Refuses when the
-    /// line no longer reads `original` or isn't an editable remark.
+    /// Replace the text of the newest unanswered `^^^` remark on 1-based
+    /// `line`, keeping its indent and marker, and return the new file content.
+    /// Older lines and answered remarks are read-only.
     pub fn replace_remark(
         &self,
         line: usize,
@@ -291,6 +298,24 @@ impl Doc {
         text: &str,
     ) -> Result<String, String> {
         self.check_remark(line, original)?;
+        let open = (0..self.blocks.len())
+            .filter(|b| {
+                !matches!(
+                    self.blocks[*b].md.kind,
+                    DocKind::Paragraph { marker: Some(_) }
+                )
+            })
+            .any(|b| {
+                self.open_remark(b, None) == Some(line)
+                    || match &self.blocks[b].md.kind {
+                        DocKind::List { items } => (0..items.len())
+                            .any(|i| self.open_remark(b, Some(i)) == Some(line)),
+                        _ => false,
+                    }
+            });
+        if !open {
+            return Err("only the newest unanswered remark can be edited".into());
+        }
         let text = text.trim().replace(['\n', '\r'], " ");
         if text.is_empty() {
             return Err("empty comment".to_string());
@@ -316,7 +341,7 @@ impl Doc {
         let next = self.lines[line..].iter().find(|l| !l.trim().is_empty());
         if next.and_then(|l| Marker::of_line(l)) == Some(Marker::Answer) {
             return Err(
-                "answered remarks stay; edit it, or let the agent compress the dialogue"
+                "answered remarks stay; add a follow-up, or let the agent compress the dialogue"
                     .to_string(),
             );
         }
@@ -619,25 +644,42 @@ mod tests {
 
     #[test]
     fn remarks_are_edited_in_place() {
-        let content = "para\n\n^^^ old block\n\n&&& answer\n\n- one\n  ^^^ first\n  ^^^ last\n";
+        let content = "para\n\n^^^ old block\n\n- one\n  ^^^ first\n  ^^^ last\n";
         let doc = Doc::from_content(Path::new("specs/ctx.md"), content).unwrap();
         // Block remark: the block itself; answers are not editable.
         assert_eq!(doc.remark_line(1, None), Some(3));
-        assert_eq!(doc.remark_line(2, None), None);
         // Item remark: the item's last `^^^`.
-        assert_eq!(doc.remark_line(3, Some(0)), Some(9));
-        assert_eq!(remark_text(&doc.lines[8]), "last");
+        assert_eq!(doc.remark_line(2, Some(0)), Some(7));
+        assert_eq!(remark_text(&doc.lines[6]), "last");
 
         let out = doc.replace_remark(3, "^^^ old block", " new ").unwrap();
         assert_eq!(out, content.replace("^^^ old block", "^^^ new"));
-        let out = doc.replace_remark(9, "  ^^^ last", "edited").unwrap();
+        let out = doc.replace_remark(7, "  ^^^ last", "edited").unwrap();
         assert_eq!(out, content.replace("  ^^^ last", "  ^^^ edited"));
 
         // Stale original, an answer line, or a non-remark line: refused.
         assert!(doc.replace_remark(3, "^^^ older", "x").is_err());
-        assert!(doc.replace_remark(5, "&&& answer", "x").is_err());
+        let answered = Doc::from_content(
+            Path::new("specs/ctx.md"),
+            "para\n\n^^^ old block\n\n&&& answer\n",
+        )
+        .unwrap();
+        assert!(answered.replace_remark(5, "&&& answer", "x").is_err());
         assert!(doc.replace_remark(1, "para", "x").is_err());
         assert!(doc.replace_remark(3, "^^^ old block", "  ").is_err());
+
+        let answered = Doc::from_content(
+            Path::new("specs/ctx.md"),
+            "para\n\n^^^ old\n\n^^^ newer\n\n&&& answer\n",
+        )
+        .unwrap();
+        assert!(answered.replace_remark(3, "^^^ old", "x").is_err());
+        assert!(
+            answered
+                .replace_remark(5, "^^^ newer", "x")
+                .unwrap_err()
+                .contains("newest unanswered")
+        );
     }
 
     #[test]

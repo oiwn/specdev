@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
+use specdev_api::routes::{self, FnMetrics};
 use specdev_api::trust::Project;
-use specdev_api::v1::{self, FnMetrics};
 
 #[derive(Clone, Default)]
 pub struct Store {
@@ -63,10 +63,10 @@ impl Store {
     }
 
     /// Entry counts for status.
-    pub fn counts(&self) -> v1::Cache {
+    pub fn counts(&self) -> routes::Cache {
         let projects = self.lock();
         let files = projects.values().flat_map(|p| p.files.values());
-        v1::Cache {
+        routes::Cache {
             projects: projects.len() as u64,
             files: files.clone().count() as u64,
             functions: files.map(|f| f.functions.len() as u64).sum(),

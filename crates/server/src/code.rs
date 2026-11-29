@@ -22,8 +22,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use specdev_api::paths::{self, PathError};
+use specdev_api::routes::{CodeStats, FileMetrics, FnMetrics};
 use specdev_api::trust::Project;
-use specdev_api::v1::{CodeStats, FileMetrics, FnMetrics};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 

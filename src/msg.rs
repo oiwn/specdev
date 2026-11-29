@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
-use specdev_api::v1::{
+use specdev_api::routes::{
     self, CloseRequest, Inbox, InboxThread, Message, MessageKind, MessageView,
     SendRequest, Sent, Thread, ThreadStatus, ThreadView,
 };
@@ -144,12 +144,12 @@ pub fn run(
                 task,
                 reply_to: None,
             };
-            let sent: Sent = client.post(v1::MAIL_SEND, &request)?;
+            let sent: Sent = client.post(routes::MAIL_SEND, &request)?;
             output::emit(&SentReport(sent), format)
         }
         MsgCommands::Reply { id, kind, body } => {
             let body = read_body(body)?;
-            let view: MessageView = client.get(&v1::mail_message(&id))?;
+            let view: MessageView = client.get(&routes::mail_message(&id))?;
             let request = SendRequest {
                 to: view.message.from.clone(),
                 body,
@@ -159,15 +159,15 @@ pub fn run(
                 task: None,
                 reply_to: Some(view.message.id),
             };
-            let sent: Sent = client.post(v1::MAIL_SEND, &request)?;
+            let sent: Sent = client.post(routes::MAIL_SEND, &request)?;
             output::emit(&SentReport(sent), format)
         }
         MsgCommands::Show { id } => {
-            let view: MessageView = client.get(&v1::mail_message(&id))?;
+            let view: MessageView = client.get(&routes::mail_message(&id))?;
             output::emit(&ShowReport::new(view), format)
         }
         MsgCommands::Thread { id, last } => {
-            let mut view: ThreadView = client.get(&v1::mail_thread(&id))?;
+            let mut view: ThreadView = client.get(&routes::mail_thread(&id))?;
             let total = view.messages.len();
             if let Some(last) = last
                 && view.messages.len() > last
@@ -179,21 +179,21 @@ pub fn run(
             output::emit(&ThreadReport::new(view, total), format)
         }
         MsgCommands::Inbox { wait } => {
-            if wait > v1::MAX_WAIT {
+            if wait > routes::MAX_WAIT {
                 return Err(Error::Usage(format!(
                     "--wait must be 0..={} seconds",
-                    v1::MAX_WAIT
+                    routes::MAX_WAIT
                 )));
             }
             let reader = client.agent().to_string();
             let inbox: Inbox = client
                 .with_timeout(Duration::from_secs(wait) + INBOX_MARGIN)
-                .get(&format!("{}?wait={wait}", v1::MAIL_INBOX))?;
+                .get(&format!("{}?wait={wait}", routes::MAIL_INBOX))?;
             output::emit(&InboxReport::new(inbox, &reader), format)
         }
         MsgCommands::Close { id } => {
             let thread: Thread =
-                client.post(v1::MAIL_CLOSE, &CloseRequest { thread: id })?;
+                client.post(routes::MAIL_CLOSE, &CloseRequest { thread: id })?;
             output::emit(&ClosedReport { thread }, format)
         }
     }
@@ -202,7 +202,7 @@ pub fn run(
 /// A recipient is local to the caller's project unless a project slug follows
 /// `@`. Check the shape here so a typo never reaches the server.
 fn parse_address(value: &str) -> Result<String, String> {
-    if v1::valid_address(value) {
+    if routes::valid_address(value) {
         Ok(value.to_string())
     } else {
         Err(format!(
@@ -225,7 +225,7 @@ fn agent_name(explicit: Option<&str>) -> Result<String, Error> {
                 "pass --as <name> or set SPECDEV_AGENT: a name matches [a-z0-9-]{1,32}".into(),
             )
         })?;
-    if !v1::valid_agent(&name) {
+    if !routes::valid_agent(&name) {
         return Err(Error::Usage(format!(
             "agent names match [a-z0-9-]{{1,32}}; {name:?} does not"
         )));

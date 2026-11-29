@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
-use specdev_api::v1::{self, DecideRequest, DecideResponse};
+use specdev_api::routes::{self, DecideRequest, DecideResponse};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::decide::{DecideError, Decider, MODEL};
@@ -149,9 +149,9 @@ impl Inference {
 
     /// The pre-0.3 status shape, kept for older CLIs. The state is `ready`
     /// when a decider is configured, `absent` otherwise.
-    pub fn model(&self) -> v1::Model {
+    pub fn model(&self) -> routes::Model {
         let state = self.state.lock().unwrap();
-        v1::Model {
+        routes::Model {
             state: if state.configured { "ready" } else { "absent" }.into(),
             device: "openrouter".into(),
             active: state.active,
@@ -163,9 +163,9 @@ impl Inference {
         }
     }
 
-    pub fn decider(&self) -> v1::Decider {
+    pub fn decider(&self) -> routes::Decider {
         let state = self.state.lock().unwrap();
-        v1::Decider {
+        routes::Decider {
             model: MODEL.into(),
             configured: state.configured,
             active: state.active,
@@ -177,8 +177,8 @@ impl Inference {
         }
     }
 
-    pub fn queue(&self) -> v1::Queue {
-        v1::Queue {
+    pub fn queue(&self) -> routes::Queue {
+        routes::Queue {
             waiting: self.jobs.max_capacity() - self.jobs.capacity(),
             capacity: self.jobs.max_capacity(),
             timeout_s: self.deadline.as_secs(),

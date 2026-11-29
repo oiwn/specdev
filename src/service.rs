@@ -3,6 +3,7 @@
 //! other commands fail with the command that starts it.
 
 mod client;
+mod transfer;
 
 use std::fs;
 use std::io::Read;
@@ -14,13 +15,14 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use specdev_api::v1::{
+use specdev_api::routes::{
     self, DecideRequest, DecideResponse, Health, Status, StoreHealth,
 };
 
 use crate::Error;
 use crate::output::{self, Format, Report};
 pub use client::Client;
+pub use transfer::{export, import};
 
 /// The server binary's name; see `server_binary` for where it is found.
 const SERVER_BIN: &str = "specdev-server";
@@ -45,7 +47,7 @@ pub fn start(format: Format) -> Result<(), Error> {
     let client = Client::from_env()?;
     let log = specdev_api::paths::home().join(SERVER_LOG);
     if client.is_running() {
-        let status: Status = client.get(v1::STATUS)?;
+        let status: Status = client.get(routes::STATUS)?;
         return output::emit(
             &lifecycle("already running", &client, status, &log),
             format,
@@ -98,7 +100,7 @@ pub fn start(format: Format) -> Result<(), Error> {
         }
         std::thread::sleep(POLL);
     }
-    let status: Status = client.get(v1::STATUS)?;
+    let status: Status = client.get(routes::STATUS)?;
     output::emit(&lifecycle("started", &client, status, &log), format)
 }
 
@@ -142,7 +144,7 @@ pub fn stop(format: Format) -> Result<(), Error> {
             format,
         );
     }
-    let _: v1::Shutdown = client.post(v1::SHUTDOWN, &Value::Null)?;
+    let _: routes::Shutdown = client.post(routes::SHUTDOWN, &Value::Null)?;
     let deadline = Instant::now() + LIFECYCLE_TIMEOUT;
     while client.is_running() || client.socket().exists() {
         if Instant::now() >= deadline {
@@ -259,7 +261,7 @@ pub fn presence() -> Presence {
     presence.running = true;
     match client
         .with_timeout(PRESENCE_TIMEOUT)
-        .get::<Status>(v1::STATUS)
+        .get::<Status>(routes::STATUS)
     {
         Ok(status) => {
             presence.version = Some(status.version);
@@ -274,7 +276,7 @@ pub fn presence() -> Presence {
 /// project as the server sees it.
 pub fn status(format: Format) -> Result<(), Error> {
     let client = Client::from_env()?;
-    let status: Status = client.get(v1::STATUS)?;
+    let status: Status = client.get(routes::STATUS)?;
     output::emit(
         &StatusReport {
             socket: client.socket().display().to_string(),
@@ -291,7 +293,7 @@ pub fn health(format: Format) -> Result<(), Error> {
     let report = match Client::from_env() {
         Ok(client) => match client
             .with_timeout(HEALTH_TIMEOUT)
-            .get::<Health>(v1::HEALTH)
+            .get::<Health>(routes::HEALTH)
         {
             Ok(health) => HealthReport::up(health),
             Err(error) => HealthReport::down(error.to_string()),
@@ -409,7 +411,6 @@ impl Report for StatusReport {
     fn text(&self) -> String {
         let Status {
             version,
-            api,
             model,
             decider,
             queue,
@@ -417,10 +418,8 @@ impl Report for StatusReport {
             project_error,
             cache,
         } = &self.status;
-        let mut lines = vec![format!(
-            "specdev-server {version} (api {api}) on {}",
-            self.socket
-        )];
+        let mut lines =
+            vec![format!("specdev-server {version} on {}", self.socket)];
         let model_line = match decider {
             Some(decider) => {
                 let mut line = if decider.configured {
@@ -523,7 +522,7 @@ pub fn decide(format: Format) -> Result<(), Error> {
     crate::calllog::record_stdin(&input);
     let request = parse_request(&input)?;
     let response: DecideResponse =
-        Client::from_env()?.post(v1::DECIDE, &request)?;
+        Client::from_env()?.post(routes::DECIDE, &request)?;
     output::emit(&DecideReport(response), format)
 }
 

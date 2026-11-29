@@ -239,7 +239,7 @@ fn init_derives_the_folder_slug_and_shows_a_running_server_project() {
     );
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].starts_with("GET /v1/projects/project-name HTTP/1.1\r\n"));
+    assert!(requests[0].starts_with("GET /projects/project-name HTTP/1.1\r\n"));
 }
 
 #[test]
@@ -323,7 +323,7 @@ fn task_commands_and_the_hidden_issue_alias_reach_the_store() {
     assert!(
         requests
             .iter()
-            .all(|request| { request.starts_with("GET /v1/tasks HTTP/1.1\r\n") })
+            .all(|request| { request.starts_with("GET /tasks HTTP/1.1\r\n") })
     );
 
     let (help, _, code) = run(tmp.path(), &["--help"]);
@@ -1343,7 +1343,7 @@ fn stats_asks_the_server_and_applies_project_thresholds() {
     assert_eq!(v["files"][0]["total_functions"], 2);
 
     let requests = server.join().unwrap();
-    assert!(requests[0].starts_with("POST /v1/code/stats HTTP/1.1\r\n"));
+    assert!(requests[0].starts_with("POST /code/stats HTTP/1.1\r\n"));
     assert!(
         requests[0].ends_with(r#"{"paths":["src"]}"#),
         "{}",
@@ -1470,11 +1470,11 @@ fn project_list_show_and_set_use_the_store_records() {
 
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 6);
-    assert!(requests[0].starts_with("GET /v1/projects HTTP/1.1\r\n"));
-    assert!(requests[1].starts_with("GET /v1/projects HTTP/1.1\r\n"));
-    assert!(requests[2].starts_with("GET /v1/projects HTTP/1.1\r\n"));
-    assert!(requests[3].starts_with("GET /v1/projects/alpha HTTP/1.1\r\n"));
-    assert!(requests[4].starts_with("POST /v1/projects/alpha/set HTTP/1.1\r\n"));
+    assert!(requests[0].starts_with("GET /projects HTTP/1.1\r\n"));
+    assert!(requests[1].starts_with("GET /projects HTTP/1.1\r\n"));
+    assert!(requests[2].starts_with("GET /projects HTTP/1.1\r\n"));
+    assert!(requests[3].starts_with("GET /projects/alpha HTTP/1.1\r\n"));
+    assert!(requests[4].starts_with("POST /projects/alpha/set HTTP/1.1\r\n"));
     assert_eq!(
         task_request_json(&requests[4]),
         serde_json::json!({
@@ -1482,7 +1482,7 @@ fn project_list_show_and_set_use_the_store_records() {
             "status": "paused", "remote": "https://example.com/alpha.git"
         })
     );
-    assert!(requests[5].starts_with("POST /v1/projects/alpha/set HTTP/1.1\r\n"));
+    assert!(requests[5].starts_with("POST /projects/alpha/set HTTP/1.1\r\n"));
     assert_eq!(
         task_request_json(&requests[5]),
         serde_json::json!({"remote": null})
@@ -1543,12 +1543,9 @@ fn project_defaults_to_the_trusted_slug_from_a_subfolder() {
 
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("GET /projects/stable-project HTTP/1.1\r\n"));
     assert!(
-        requests[0].starts_with("GET /v1/projects/stable-project HTTP/1.1\r\n")
-    );
-    assert!(
-        requests[1]
-            .starts_with("POST /v1/projects/stable-project/set HTTP/1.1\r\n")
+        requests[1].starts_with("POST /projects/stable-project/set HTTP/1.1\r\n")
     );
     assert_eq!(
         task_request_json(&requests[1]),
@@ -1637,7 +1634,284 @@ fn run_with_socket(
     )
 }
 
-const STATUS_BODY: &str = r#"{"version":"0.1.0","api":"v1","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"proj","name":"proj","root":"/x/proj"},"project_error":null,"cache":{"projects":2,"files":1,"functions":0}}"#;
+fn transfer_task(key: &str, id: &str, title: &str) -> serde_json::Value {
+    let mut task = serde_json::json!({
+        "id": id,
+        "project": "alpha",
+        "title": title,
+        "kind": "feature",
+        "status": "in-progress",
+        "stage": "implement",
+        "priority": "p1",
+        "risk": "safe",
+        "labels": ["api"],
+        "scope": ["src"],
+        "body": "Portable task body.",
+        "goal": "",
+        "plan": "",
+        "acceptance": "",
+        "review": "",
+        "attempts": 0,
+        "approved_scope": [],
+        "baseline": [],
+        "created": 1,
+        "updated": 2,
+        "version": 1
+    });
+    task["key"] = serde_json::json!(key);
+    task
+}
+
+fn transfer_document() -> serde_json::Value {
+    serde_json::json!({
+        "format": 1,
+        "exported_at": 2,
+        "projects": [
+            {
+                "project": {
+                    "slug": "alpha", "name": "Alpha", "description": "",
+                    "status": "active", "created": 1, "updated": 2
+                },
+                "tasks": [
+                    transfer_task("task-one", "a234", "First"),
+                    transfer_task("task-two", "b234", "Second")
+                ],
+                "task_events": [{
+                    "id": "event-one", "task": "task-one", "at": 2,
+                    "actor": "orch", "kind": "created", "body": ""
+                }],
+                "task_links": [{
+                    "in_key": "task-one", "out_key": "task-two", "kind": "relates"
+                }],
+                "threads": [{
+                    "id": "tabcde", "project": "alpha", "subject": "Backup",
+                    "task": "task-one", "participants": ["orch@alpha"],
+                    "status": "open", "created_by": "orch@alpha",
+                    "created": 2, "updated": 2
+                }],
+                "messages": [{
+                    "id": "mabcde", "project": "alpha", "thread": "tabcde",
+                    "from": "orch@alpha", "to": "", "kind": "note",
+                    "body": "Saved.", "created": 2
+                }],
+                "cursors": [{
+                    "key": "cursor-one", "project": "alpha",
+                    "reader": "orch@alpha", "thread": "tabcde", "seen_at": 2
+                }]
+            },
+            {
+                "project": {
+                    "slug": "beta", "name": "Beta", "description": "",
+                    "status": "active", "created": 1, "updated": 2
+                },
+                "tasks": [], "task_events": [], "task_links": [],
+                "threads": [], "messages": [], "cursors": []
+            }
+        ]
+    })
+}
+
+fn transfer_reply(written: bool) -> String {
+    serde_json::json!({
+        "projects": [
+            {
+                "project": "alpha",
+                "counts": {
+                    "project": 1, "task": 2, "task_event": 1,
+                    "task_link": 1, "thread": 1, "message": 1, "cursor": 1
+                },
+                "written": written
+            },
+            {
+                "project": "beta",
+                "counts": {
+                    "project": 1, "task": 0, "task_event": 0,
+                    "task_link": 0, "thread": 0, "message": 0, "cursor": 0
+                },
+                "written": written
+            }
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn service_export_writes_json_to_stdout_or_an_atomic_file() {
+    let tmp = TempDir::new().unwrap();
+    let document = transfer_document();
+    let served = serde_json::to_string_pretty(&document).unwrap();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", served.clone()),
+            ("200 OK", served.clone()),
+            ("200 OK", served),
+        ],
+    );
+
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["service", "export"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.ends_with('\n'), "{out}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+        document
+    );
+
+    let (json, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "export", "--format", "json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(json, out);
+
+    let backup = tmp.path().join("backup.json");
+    let (summary, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "export", "--all", "-o", backup.to_str().unwrap()],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        summary.trim(),
+        format!(
+            "exported 2 projects: 2 tasks, 1 event, 1 link, 1 thread, 1 message, 1 cursor → {}",
+            backup.display()
+        )
+    );
+    assert_eq!(fs::read_to_string(&backup).unwrap(), out);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            &fs::read_to_string(&backup).unwrap()
+        )
+        .unwrap(),
+        document
+    );
+
+    let requests = server.join().unwrap();
+    assert!(requests[0].starts_with("GET /export HTTP/1.1\r\n"));
+    assert!(requests[1].starts_with("GET /export HTTP/1.1\r\n"));
+    assert!(requests[2].starts_with("GET /export?all=true HTTP/1.1\r\n"));
+}
+
+#[test]
+fn service_import_round_trips_an_export_file_and_renders_the_reply() {
+    let tmp = TempDir::new().unwrap();
+    let document = transfer_document();
+    let reply = transfer_reply(true);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", serde_json::to_string_pretty(&document).unwrap()),
+            ("200 OK", reply.clone()),
+            ("200 OK", reply.clone()),
+        ],
+    );
+    let backup = tmp.path().join("backup.json");
+    let (_, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "export", "-o", backup.to_str().unwrap()],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "import", backup.to_str().unwrap()],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        vec![
+            "alpha: 2 tasks, 1 event, 1 link, 1 thread, 1 message, 1 cursor written",
+            "beta: 0 tasks, 0 events, 0 links, 0 threads, 0 messages, 0 cursors written",
+        ]
+    );
+
+    let (json, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "service",
+            "import",
+            backup.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap()
+    );
+
+    let requests = server.join().unwrap();
+    assert!(requests[0].starts_with("GET /export HTTP/1.1\r\n"));
+    for request in &requests[1..] {
+        assert!(request.starts_with("POST /import HTTP/1.1\r\n"));
+        let body: serde_json::Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap())
+                .unwrap();
+        assert_eq!(body["export"], document);
+        assert_eq!(body["dry_run"], false);
+        assert_eq!(body["replace"], false);
+    }
+}
+
+#[test]
+fn service_import_reads_stdin_and_passes_dry_run_and_replace() {
+    let tmp = TempDir::new().unwrap();
+    let document = transfer_document();
+    let (socket, server) =
+        fake_server(tmp.path(), vec![("200 OK", transfer_reply(false))]);
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "import", "-", "--dry-run", "--replace"],
+        &document.to_string(),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("would be written"), "{out}");
+    let request = server.join().unwrap().remove(0);
+    let body: serde_json::Value =
+        serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["export"], document);
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["replace"], true);
+}
+
+#[test]
+fn service_import_refusal_exits_nonzero_with_the_existing_key() {
+    let tmp = TempDir::new().unwrap();
+    let backup = tmp.path().join("backup.json");
+    fs::write(&backup, transfer_document().to_string()).unwrap();
+    let message = "project \"alpha\": task key \"task-one\" already exists; use replace to overwrite it";
+    let refusal = serde_json::json!({
+        "error": {"code": "conflict", "message": message}
+    })
+    .to_string();
+    let (socket, server) = fake_server(tmp.path(), vec![("409 Conflict", refusal)]);
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "import", backup.to_str().unwrap()],
+        "",
+    );
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains(message), "{err}");
+    assert!(err.contains("task-one"), "{err}");
+    server.join().unwrap();
+}
+
+const STATUS_BODY: &str = r#"{"version":"0.1.0","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"proj","name":"proj","root":"/x/proj"},"project_error":null,"cache":{"projects":2,"files":1,"functions":0}}"#;
 
 #[test]
 fn service_status_sends_the_root_header_and_renders() {
@@ -1652,7 +1926,7 @@ fn service_status_sends_the_root_header_and_renders() {
     let (out, err, code) =
         run_with_socket(tmp.path(), &socket, &["service", "status"], "");
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("specdev-server 0.1.0 (api v1)"), "{out}");
+    assert!(out.contains("specdev-server 0.1.0 on"), "{out}");
     assert!(
         out.contains("model: ready on metal, loaded in 911 ms"),
         "{out}"
@@ -1678,7 +1952,7 @@ fn service_status_sends_the_root_header_and_renders() {
     assert_eq!(json["socket"], socket.display().to_string());
 
     let requests = server.join().unwrap();
-    assert!(requests[0].starts_with("GET /v1/status HTTP/1.1\r\n"));
+    assert!(requests[0].starts_with("GET /status HTTP/1.1\r\n"));
     let cwd = tmp.path().canonicalize().unwrap();
     assert!(
         requests[0].contains(&format!("specdev-root: {}\r\n", cwd.display())),
@@ -1723,7 +1997,7 @@ fn service_health_reports_components_and_exit_status() {
             vec!["server: up (specdev-server 0.3.0, uptime 7s)", last_line,]
         );
         let requests = server.join().unwrap();
-        assert!(requests[0].starts_with("GET /v1/health HTTP/1.1\r\n"));
+        assert!(requests[0].starts_with("GET /health HTTP/1.1\r\n"));
     }
 
     let tmp = TempDir::new().unwrap();
@@ -1777,7 +2051,7 @@ fn decide_posts_stdin_and_renders_answers() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), "ready: true (0.80, conf 0.60)");
     let sent = server.join().unwrap().remove(0);
-    assert!(sent.starts_with("POST /v1/decide HTTP/1.1\r\n"), "{sent}");
+    assert!(sent.starts_with("POST /decide HTTP/1.1\r\n"), "{sent}");
     let body: serde_json::Value =
         serde_json::from_str(sent.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body["state"], "tests pass");
@@ -2476,7 +2750,7 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
         )
     };
     let (line, coder, body) = request(0);
-    assert_eq!(line, "POST /v1/mail/send HTTP/1.1");
+    assert_eq!(line, "POST /mail/send HTTP/1.1");
     assert!(!coder, "sent as orch");
     assert_eq!(
         body,
@@ -2485,7 +2759,7 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
         )
     );
     let (line, coder, body) = request(1);
-    assert_eq!(line, "POST /v1/mail/send HTTP/1.1");
+    assert_eq!(line, "POST /mail/send HTTP/1.1");
     assert!(coder, "SPECDEV_AGENT names the caller");
     assert_eq!(
         body,
@@ -2494,7 +2768,7 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
         )
     );
     let (line, coder, body) = request(2);
-    assert_eq!(line, "GET /v1/mail/message/mabc12 HTTP/1.1");
+    assert_eq!(line, "GET /mail/message/mabc12 HTTP/1.1");
     assert!(coder);
     assert_eq!(body, None, "a read sends no body");
     let (_, _, body) = request(3);
@@ -2505,11 +2779,11 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
         ),
         "answered to the sender of the message the server returned"
     );
-    assert_eq!(request(4).0, "GET /v1/mail/message/mxyz01 HTTP/1.1");
-    assert_eq!(request(6).0, "GET /v1/mail/thread/tabcde HTTP/1.1");
-    assert_eq!(request(7).0, "GET /v1/mail/inbox?wait=5 HTTP/1.1");
-    assert_eq!(request(8).0, "GET /v1/mail/inbox?wait=0 HTTP/1.1");
-    assert_eq!(request(9).0, "POST /v1/mail/close HTTP/1.1");
+    assert_eq!(request(4).0, "GET /mail/message/mxyz01 HTTP/1.1");
+    assert_eq!(request(6).0, "GET /mail/thread/tabcde HTTP/1.1");
+    assert_eq!(request(7).0, "GET /mail/inbox?wait=5 HTTP/1.1");
+    assert_eq!(request(8).0, "GET /mail/inbox?wait=0 HTTP/1.1");
+    assert_eq!(request(9).0, "POST /mail/close HTTP/1.1");
     assert_eq!(request(9).2, Some(json!({"thread": "tabcde"})));
 
     // Nothing reaches the server without a name, with a bad one, or with
@@ -2603,7 +2877,7 @@ fn msg_send_preserves_qualified_recipients_and_refuses_unknown_projects() {
 
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests[0].starts_with("POST /v1/mail/send HTTP/1.1\r\n"));
+    assert!(requests[0].starts_with("POST /mail/send HTTP/1.1\r\n"));
     assert_eq!(
         task_request_json(&requests[0]),
         serde_json::json!({
@@ -2611,7 +2885,7 @@ fn msg_send_preserves_qualified_recipients_and_refuses_unknown_projects() {
             "subject": "cross-project"
         })
     );
-    assert!(requests[1].starts_with("POST /v1/mail/send HTTP/1.1\r\n"));
+    assert!(requests[1].starts_with("POST /mail/send HTTP/1.1\r\n"));
 
     for address in ["Coder", "coder@", "@other", "coder@Bad", "coder@a@b"] {
         let (out, err, code) = msg_with_env(
@@ -2677,7 +2951,7 @@ fn events_reindex_posts_and_prints_what_the_server_read() {
     assert_eq!(requests.len(), 2);
     for request in &requests {
         assert!(
-            request.starts_with("POST /v1/events/reindex HTTP/1.1\r\n"),
+            request.starts_with("POST /events/reindex HTTP/1.1\r\n"),
             "{request}"
         );
         assert!(
@@ -3024,7 +3298,7 @@ fn check_uses_stored_scope_baseline_and_staged_changes() {
     assert!(
         requests
             .iter()
-            .all(|request| request.starts_with("GET /v1/tasks HTTP/1.1\r\n"))
+            .all(|request| request.starts_with("GET /tasks HTTP/1.1\r\n"))
     );
 }
 
@@ -3238,7 +3512,7 @@ fn task_new_posts_the_task_and_names_the_caller() {
         )
     };
     let (line, worker2, worker1, operator, body) = request(0);
-    assert_eq!(line, "POST /v1/tasks HTTP/1.1");
+    assert_eq!(line, "POST /tasks HTTP/1.1");
     assert!(worker2 && !worker1 && !operator);
     assert_eq!(
         body,
@@ -3258,7 +3532,7 @@ fn task_new_posts_the_task_and_names_the_caller() {
         })
     );
     let (line, worker2, worker1, operator, body) = request(1);
-    assert_eq!(line, "POST /v1/tasks HTTP/1.1");
+    assert_eq!(line, "POST /tasks HTTP/1.1");
     assert!(worker1 && !worker2 && !operator);
     assert_eq!(
         body,
@@ -3276,7 +3550,7 @@ fn task_new_posts_the_task_and_names_the_caller() {
         })
     );
     let (line, worker2, worker1, operator, _) = request(2);
-    assert_eq!(line, "POST /v1/tasks HTTP/1.1");
+    assert_eq!(line, "POST /tasks HTTP/1.1");
     assert!(operator && !worker2 && !worker1);
 }
 
@@ -3370,15 +3644,15 @@ fn task_show_prints_fields_and_passes_json_through() {
             .0
             .to_string()
     };
-    assert!(request(0).starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
-    assert!(request(1).starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
+    assert!(request(0).starts_with("GET /tasks/k7f3 HTTP/1.1\r\n"));
+    assert!(request(1).starts_with("GET /tasks/k7f3 HTTP/1.1\r\n"));
     assert!(request(2).starts_with(
-        "GET /v1/tasks/k7f3?fields=title,body,labels,version HTTP/1.1\r\n"
+        "GET /tasks/k7f3?fields=title,body,labels,version HTTP/1.1\r\n"
     ));
     assert!(request(3).starts_with(
-        "GET /v1/tasks/k7f3?fields=title,body,labels,version HTTP/1.1\r\n"
+        "GET /tasks/k7f3?fields=title,body,labels,version HTTP/1.1\r\n"
     ));
-    assert!(request(4).starts_with("GET /v1/tasks/zzzz HTTP/1.1\r\n"));
+    assert!(request(4).starts_with("GET /tasks/zzzz HTTP/1.1\r\n"));
     for head in (0..5).map(request) {
         assert!(head.contains("\r\nspecdev-agent: operator\r\n"), "{head}");
     }
@@ -3453,11 +3727,11 @@ fn task_list_sends_filters_and_prints_one_line_per_task() {
     let query = "status=in-progress&kind=feature&priority=p1&label=task-store&assignee=worker-2";
     for request in requests.iter().take(2) {
         assert!(
-            request.starts_with(&format!("GET /v1/tasks?{query} HTTP/1.1\r\n")),
+            request.starts_with(&format!("GET /tasks?{query} HTTP/1.1\r\n")),
             "{request}"
         );
     }
-    assert!(requests[2].starts_with("GET /v1/tasks HTTP/1.1\r\n"));
+    assert!(requests[2].starts_with("GET /tasks HTTP/1.1\r\n"));
     for request in &requests {
         assert!(
             request.contains("\r\nspecdev-agent: worker-2\r\n"),
@@ -3554,7 +3828,7 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
         )
     };
     let (line, body) = request(0);
-    assert_eq!(line, "POST /v1/tasks/k7f3/set HTTP/1.1");
+    assert_eq!(line, "POST /tasks/k7f3/set HTTP/1.1");
     assert_eq!(
         body,
         serde_json::json!({
@@ -3566,7 +3840,7 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
         })
     );
     let (line, body) = request(1);
-    assert_eq!(line, "POST /v1/tasks/k7f3/set HTTP/1.1");
+    assert_eq!(line, "POST /tasks/k7f3/set HTTP/1.1");
     assert_eq!(
         body,
         serde_json::json!({
@@ -3717,9 +3991,9 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 17, "{requests:#?}");
     let request = |index: usize| task_request_parts(&requests[index]);
-    assert_eq!(request(0).0, "POST /v1/tasks HTTP/1.1");
-    assert_eq!(request(1).0, "GET /v1/tasks/k7f3 HTTP/1.1");
-    assert_eq!(request(2).0, "POST /v1/tasks/k7f3/approve HTTP/1.1");
+    assert_eq!(request(0).0, "POST /tasks HTTP/1.1");
+    assert_eq!(request(1).0, "GET /tasks/k7f3 HTTP/1.1");
+    assert_eq!(request(2).0, "POST /tasks/k7f3/approve HTTP/1.1");
     assert_eq!(
         request(2).1,
         serde_json::json!({"version": 1, "note": "go ahead"})
@@ -3852,13 +4126,13 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 11, "{requests:#?}");
     let request = |index: usize| task_request_parts(&requests[index]);
-    assert_eq!(request(0).0, "GET /v1/tasks/k7f3 HTTP/1.1");
-    assert_eq!(request(1).0, "POST /v1/tasks/k7f3/approve HTTP/1.1");
+    assert_eq!(request(0).0, "GET /tasks/k7f3 HTTP/1.1");
+    assert_eq!(request(1).0, "POST /tasks/k7f3/approve HTTP/1.1");
     assert_eq!(
         request(1).1,
         serde_json::json!({"version": 3, "note": "go ahead"})
     );
-    assert_eq!(request(3).0, "POST /v1/tasks/k7f3/scope HTTP/1.1");
+    assert_eq!(request(3).0, "POST /tasks/k7f3/scope HTTP/1.1");
     assert_eq!(
         request(3).1,
         serde_json::json!({
@@ -3877,7 +4151,7 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
             "reason": "covered elsewhere"
         })
     );
-    assert_eq!(request(7).0, "POST /v1/tasks/k7f3/move HTTP/1.1");
+    assert_eq!(request(7).0, "POST /tasks/k7f3/move HTTP/1.1");
     assert_eq!(
         request(7).1,
         serde_json::json!({
@@ -3886,9 +4160,9 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
             "reason": "waiting on review"
         })
     );
-    assert_eq!(request(8).0, "GET /v1/tasks/k7f3 HTTP/1.1");
-    assert_eq!(request(9).0, "GET /v1/tasks/k7f3 HTTP/1.1");
-    assert_eq!(request(10).0, "POST /v1/tasks/k7f3/move HTTP/1.1");
+    assert_eq!(request(8).0, "GET /tasks/k7f3 HTTP/1.1");
+    assert_eq!(request(9).0, "GET /tasks/k7f3 HTTP/1.1");
+    assert_eq!(request(10).0, "POST /tasks/k7f3/move HTTP/1.1");
     assert_eq!(
         request(10).1,
         serde_json::json!({
@@ -4121,13 +4395,13 @@ fn task_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
         )
     };
     let (line, body) = request(0);
-    assert_eq!(line, "POST /v1/tasks/k7f3/comment HTTP/1.1");
+    assert_eq!(line, "POST /tasks/k7f3/comment HTTP/1.1");
     assert_eq!(
         body,
         serde_json::json!({"kind": "report", "body": "Ready for review."})
     );
     let (line, body) = request(1);
-    assert_eq!(line, "POST /v1/tasks/k7f3/comment HTTP/1.1");
+    assert_eq!(line, "POST /tasks/k7f3/comment HTTP/1.1");
     assert_eq!(
         body,
         serde_json::json!({
@@ -4205,13 +4479,13 @@ fn task_link_adds_and_removes_the_requested_relationship() {
         )
     };
     let (line, body) = request(0);
-    assert_eq!(line, "POST /v1/tasks/k7f3/link HTTP/1.1");
+    assert_eq!(line, "POST /tasks/k7f3/link HTTP/1.1");
     assert_eq!(
         body,
         serde_json::json!({"version": 3, "to": "m2q9", "kind": "blocks", "remove": false})
     );
     let (line, body) = request(1);
-    assert_eq!(line, "POST /v1/tasks/k7f3/link HTTP/1.1");
+    assert_eq!(line, "POST /tasks/k7f3/link HTTP/1.1");
     assert_eq!(
         body,
         serde_json::json!({"version": 4, "to": "a2b3", "kind": "relates", "remove": true})
@@ -4292,7 +4566,7 @@ fn task_log_prints_one_compact_line_per_event() {
     assert_eq!(requests.len(), 2);
     for request in requests {
         assert!(
-            request.starts_with("GET /v1/tasks/k7f3/events HTTP/1.1\r\n"),
+            request.starts_with("GET /tasks/k7f3/events HTTP/1.1\r\n"),
             "{request}"
         );
     }
@@ -4377,9 +4651,9 @@ fn task_brief_prints_the_working_fields_and_last_comments() {
     assert_eq!(requests.len(), 4);
     for (index, request) in requests.iter().enumerate() {
         let expected = if index % 2 == 0 {
-            "GET /v1/tasks/k7f3 HTTP/1.1\r\n"
+            "GET /tasks/k7f3 HTTP/1.1\r\n"
         } else {
-            "GET /v1/tasks/k7f3/events HTTP/1.1\r\n"
+            "GET /tasks/k7f3/events HTTP/1.1\r\n"
         };
         assert!(request.starts_with(expected), "{request}");
     }
@@ -4427,7 +4701,7 @@ fn task_advance_reports_a_move_conflict_with_the_server_current_version() {
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].starts_with("GET "));
-    assert!(requests[1].starts_with("POST /v1/tasks/k7f3/move "));
+    assert!(requests[1].starts_with("POST /tasks/k7f3/move "));
 }
 
 #[test]
@@ -4518,10 +4792,7 @@ fn task_new_builds_one_validated_markdown_body_from_each_source() {
         .iter()
         .zip([template, explicit, explicit, stdin_body])
     {
-        assert!(
-            request.starts_with("POST /v1/tasks HTTP/1.1\r\n"),
-            "{request}"
-        );
+        assert!(request.starts_with("POST /tasks HTTP/1.1\r\n"), "{request}");
         let body = task_request_json(request);
         assert_eq!(body["body"], expected);
         assert_eq!(body["goal"], "");
@@ -4651,10 +4922,10 @@ fn task_edit_applies_ordered_pairs_and_reapplies_once_after_a_conflict() {
     );
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 4);
-    assert!(requests[0].starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
-    assert!(requests[1].starts_with("POST /v1/tasks/k7f3/set HTTP/1.1\r\n"));
-    assert!(requests[2].starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
-    assert!(requests[3].starts_with("POST /v1/tasks/k7f3/set HTTP/1.1\r\n"));
+    assert!(requests[0].starts_with("GET /tasks/k7f3 HTTP/1.1\r\n"));
+    assert!(requests[1].starts_with("POST /tasks/k7f3/set HTTP/1.1\r\n"));
+    assert!(requests[2].starts_with("GET /tasks/k7f3 HTTP/1.1\r\n"));
+    assert!(requests[3].starts_with("POST /tasks/k7f3/set HTTP/1.1\r\n"));
     assert_eq!(task_request_json(&requests[1])["version"], 3);
     let retry = task_request_json(&requests[3]);
     assert_eq!(retry["version"], 5);

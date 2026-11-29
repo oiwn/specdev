@@ -27,7 +27,7 @@ There is no local model and nothing to download. Code stats and every other rout
 
 The server reads `OPENROUTER_API_KEY` after loading those files. The key stays in the server process: the CLI never sees it, and every decision goes through the socket.
 
-With no key, `/v1/status` reports `decider.configured: false` and `decide` returns `decider_unconfigured`; the rest of the server works. Set the key and restart to enable decisions. The model is pinned to `typesafe/jev-1.14`; the `-latest` alias is not used.
+With no key, `/status` reports `decider.configured: false` and `decide` returns `decider_unconfigured`; the rest of the server works. Set the key and restart to enable decisions. The model is pinned to `typesafe/jev-1.14`; the `-latest` alias is not used.
 
 Decision support is **experimental**. Results are probabilities and confidence, advisory only: they never approve, block, or change a task, and we are still finding the places where decisions fit into the workflow.
 
@@ -48,7 +48,32 @@ surrealkit sync             # apply database/schema/*.surql
 
 Sync makes the database match the files and deletes every definition that is missing from them, so the namespace and database must be specdev's alone; check with `--dry-run` first. Run `surrealkit sync` after the schema changes that add the `project` table, the task body and pipeline fields, and qualified mail names; the server never applies or migrates schema itself. It does not need a restart afterwards: it only sends queries.
 
-`GET /v1/health` performs a real health and version round trip. `specdev service health` prints the server and store on separate lines and exits non-zero unless the store is connected.
+`GET /health` performs a real health and version round trip. `specdev service health` prints the server and store on separate lines and exits non-zero unless the store is connected.
+
+### Export and import
+
+`specdev service export` writes a portable JSON backup of the caller's project; `--all` includes every stored project. Without `-o <FILE>` the document goes to stdout, pretty-printed with a trailing newline. With `-o`, the file is replaced atomically and text output is a one-line count summary. `--format json` always prints the document itself; `--format toon` emits the document in TOON.
+
+The file contains the format version and export watermark, plus each project's metadata, tasks, task events, task links, mail threads, messages, and read cursors. Task, event, and cursor record keys, thread and message ids, and task-link endpoints are preserved so an import can recreate the rows and their links exactly. It does not contain call-log JSONL files, code-stat caches, or trusted filesystem roots, and it includes message bodies, so keep it private.
+
+`specdev service import <FILE|->` reads a backup from a file or stdin (`-`) and sends it to the new store. `--dry-run` validates the whole restore and reports counts without writing; `--replace` overwrites records with the same keys. Without `--replace`, a clash refuses the import and names the first existing key. Text output has one line per project; `--format json` prints the server's reply. Both transfer commands allow ten minutes for the server to answer.
+
+To move a store, for example from SurrealDB Cloud to a Raspberry Pi:
+
+```sh
+specdev service export --all -o store-export.json
+
+# With the new store's SURREALDB_* settings, apply its schema first.
+surrealkit sync --dry-run
+surrealkit sync
+
+# Put the new store's SURREALDB_* settings in the server's .env, then restart.
+specdev service stop
+specdev service start
+
+specdev service import store-export.json --dry-run
+specdev service import store-export.json
+```
 
 ## Tasks
 
@@ -60,7 +85,7 @@ Every write goes through one repository (`crates/server/src/task.rs`). A change 
 
 Projects are stored records keyed by a stable slug (`database/schema/project.surql`). Each has a display `name`, `description`, lifecycle `status` (`active`, `paused`, or `archived`), optional `remote`, and timestamps. This store identity is separate from the trusted-root identity: `specdev init --slug <SLUG>` records the slug for a git root, and the server ensures a project record on the root's first store request if none exists. New records start `active`; existing metadata is unchanged. Slugs are 1–32 lowercase letters, digits, or hyphens, without edge hyphens.
 
-`GET /v1/projects` lists every stored project. `GET /v1/projects/{slug}` reads one, and `POST /v1/projects/{slug}/set` patches its name, description, status, or remote. A trusted caller may read or update any stored project; an unknown slug is 404, an invalid slug or patch is 422, and the slug itself cannot be changed. The CLI side is `specdev project list|show|set` (see [CLI reference](../skills/specdev/references/cli.md#projects)).
+`GET /projects` lists every stored project. `GET /projects/{slug}` reads one, and `POST /projects/{slug}/set` patches its name, description, status, or remote. A trusted caller may read or update any stored project; an unknown slug is 404, an invalid slug or patch is 422, and the slug itself cannot be changed. The CLI side is `specdev project list|show|set` (see [CLI reference](../skills/specdev/references/cli.md#projects)).
 
 ## Mailbox
 
@@ -77,16 +102,16 @@ Threads are the mailboxes: an orchestrator starts a thread with a worker (or pos
 - **The JSONL files are the source.** The CLI and the server append one event envelope per call, request and mail write to `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (see [call log](commands.md#call-log)).
 - **The `event` table is a copy** (`database/schema/event.surql`, schemaless). Every 2 seconds a background reader loads new lines into it, keyed by the envelope's `id`, and records how far it has read each file in `event_offset` in the same transaction. Lines without `v` and `id` (from before the envelope) are skipped.
 - **Never in the way:** the reader takes no lock a request needs, gives up a store call after 30 s, and retries a refused batch line by line.
-- **Rebuild:** `POST /v1/events/reindex` (CLI: `specdev events reindex`) clears both tables and loads every file again, so dropping `event` loses nothing.
-- **Delivery is pull-only:** `GET /v1/mail/inbox?wait=<secs>` is a long poll. The server asks the store again every second until something new arrives or the wait ends (at most 3,600 seconds); a shutdown ends it at once. `SPECDEV_SERVER_TIMEOUT_SECONDS` bounds `decide` only, never this route.
+- **Rebuild:** `POST /events/reindex` (CLI: `specdev events reindex`) clears both tables and loads every file again, so dropping `event` loses nothing.
+- **Delivery is pull-only:** `GET /mail/inbox?wait=<secs>` is a long poll. The server asks the store again every second until something new arrives or the wait ends (at most 3,600 seconds); a shutdown ends it at once. `SPECDEV_SERVER_TIMEOUT_SECONDS` bounds `decide` only, never this route.
 
 ```sh
 curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" -H "specdev-agent: orch" \
   -H 'content-type: application/json' \
   -d '{"to":"coder","subject":"Unit 2","task":"k7f3","body":"implement unit 2"}' \
-  http://localhost/v1/mail/send
+  http://localhost/mail/send
 curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" -H "specdev-agent: coder" \
-  "http://localhost/v1/mail/inbox?wait=30"
+  "http://localhost/mail/inbox?wait=30"
 ```
 
 Without store settings the store-backed routes answer `503 store_unconfigured`; when the store cannot be reached they answer `502 store`.
@@ -105,7 +130,9 @@ Callers send their working directory in the `specdev-root` header; the `specdev`
 
 The header must be an absolute path without `.` or `..` parts and is never rewritten. A path spelled through a symlink (`/tmp/x` for `/private/tmp/x`) must match the spelling `init` recorded. The server reads the trust file on every request and never writes it.
 
-## API (v1)
+## API
+
+The CLI and server are released together; there is no route versioning.
 
 Every error is an HTTP status plus `{"error": {"code": "...", "message": "..."}}`:
 
@@ -121,40 +148,42 @@ Every error is an HTTP status plus `{"error": {"code": "...", "message": "..."}}
 
 Routes:
 
-- `GET /v1/status`: version, API generation, the decider (pinned model, whether it is configured, calls, last duration, last and total cost in USD, the last error), the pre-0.3 local-model shape for older CLIs, the decide queue, and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive while a call runs.
-- `GET /v1/health`: server version and uptime, plus the store state: `connected` with the SurrealDB version and round-trip milliseconds, `unconfigured`, or `error` with a message. Always answers 200; the CLI derives its exit status from the component states.
-- `GET /v1/project`: the resolved trusted-root identity (`id` is the slug, plus `name` and `root`); needs the root header. This is not the stored project metadata record.
-- `POST /v1/project/reset`: drops the project's code-stat cache, which rebuilds on the next request; needs the root header and returns the resolved identity.
-- `GET /v1/projects`: every stored project, ordered by slug; needs the root header and ensures the caller's project record.
-- `GET /v1/projects/{slug}`: one stored project by slug; needs the root header.
-- `POST /v1/projects/{slug}/set` `{"name"?, "description"?, "status"?, "remote"?}`: patches stored metadata; `remote: null` clears it. Needs the root header and at least one field.
-- `POST /v1/code/stats`: `{"paths": ["src", "build.rs"]}`; needs the root header. Paths are files or directories relative to the header's directory and must stay inside the project (no absolute paths, no `..`, no symlink escapes; a missing path is a 400). Directories are walked for `.rs` files, skipping `target/`, dot-directories, and symlinks. Returns `{"files": [{"path", "functions": [{"name", "line", "complexity", "nesting", "length"}], "parse_error"}]}`: raw metrics, no thresholds. A file that doesn't parse is a finding with `parse_error`, not a failure.
-- `POST /v1/shutdown`: stops the server gracefully; requests in flight finish first.
-- `POST /v1/decide`: a state string plus up to 8 boolean, choice, or score questions; returns per question `type`, probabilities, `top`, confidence, `legend` when the model supplies one, and a `score` for numeric options. The server maps `boolean` to the model's `noul`; answers stay probabilities, never generated text. Results are advisory; they do not authorize actions or change task state. Limits: 64 KiB body, 16 KiB state, 4 KiB instructions per question, 2 to 16 criteria.
-- `POST /v1/mail/send` `{"to", "body", "kind"?, "thread"?, "subject"?, "task"?, "reply_to"?}`: needs the root and agent headers. Without `thread` it starts a thread (`subject` required, `task` optional) whose first message this is; with `thread` it posts into that thread and takes no `subject` or `task`. `to` is `name` or `name@slug`, or empty for all participants when posting; a new thread belongs to the recipient's project, and a new recipient joins an existing thread. Returns `{"id", "thread"}`.
-- `GET /v1/mail/message/{id}`: the message, its thread, and the thread's message count; marks the message seen for the reader.
-- `GET /v1/mail/thread/{id}`: the thread, its messages oldest first, and the ids the reader had not seen; marks the thread seen.
-- `GET /v1/mail/inbox?wait=<secs>`: `{"threads": [{"thread", "unseen", "latest"}]}`, newest activity first; a long poll with `wait`.
-- `POST /v1/mail/close` `{"thread"}`: closes the thread (its project's `orch` only) and returns it.
-- `POST /v1/tasks` (a new draft: `title`, `kind`, optional `priority`, `risk`, `labels`, `parent`, `source`, `scope`, `body`) returns the task; `GET /v1/tasks?status=&kind=&priority=&label=&assignee=&updated_since=` returns `{"tasks"}`, newest change first. Every task route needs the root header; the agent header names the actor (`operator` without it).
-- `GET /v1/tasks/{id}[?fields=a,b]`: `{"task", "links"}`, the task limited to the named fields when given.
-- `POST /v1/tasks/{id}/set` `{"version", "patch"}`: patches task fields, including the complete Markdown `body`, and returns the task at its new version.
-- `POST /v1/tasks/{id}/approve` `{"version", "note"}`: records a draft approval note and returns the updated task.
-- `POST /v1/tasks/{id}/scope` `{"version", "add", "remove", "reason"}`: changes implementation scope with a recorded reason and returns the updated task.
-- `POST /v1/tasks/{id}/move` `{"version", "status", "stage"?, "reason"?, "max_attempts"?, "baseline"?, "accept"?}`: makes one legal move and returns the task plus its `from` position. `reason` is required for blocked or dropped, `accept` for done, `max_attempts` caps a verify → fix repair, and `baseline` records files already changed when ready work starts.
-- `POST /v1/tasks/{id}/link` `{"version", "to", "kind", "remove"?}`: adds or removes a directed link and returns the source task at its new version. Versioned task writes return 409 `conflict` with the current version on a stale write.
-- `POST /v1/tasks/{id}/comment` `{"kind", "body"}` returns the timeline event; `GET /v1/tasks/{id}/events` returns `{"events"}`, oldest first.
-- `POST /v1/events/reindex`: rebuilds the `event` table from the JSONL files and returns the counts loaded, skipped and failed.
+- `GET /status`: version, the decider (pinned model, whether it is configured, calls, last duration, last and total cost in USD, the last error), the pre-0.3 local-model shape for older CLIs, the decide queue, and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive while a call runs.
+- `GET /health`: server version and uptime, plus the store state: `connected` with the SurrealDB version and round-trip milliseconds, `unconfigured`, or `error` with a message. Always answers 200; the CLI derives its exit status from the component states.
+- `GET /project`: the resolved trusted-root identity (`id` is the slug, plus `name` and `root`); needs the root header. This is not the stored project metadata record.
+- `POST /project/reset`: drops the project's code-stat cache, which rebuilds on the next request; needs the root header and returns the resolved identity.
+- `GET /projects`: every stored project, ordered by slug; needs the root header and ensures the caller's project record.
+- `GET /projects/{slug}`: one stored project by slug; needs the root header.
+- `POST /projects/{slug}/set` `{"name"?, "description"?, "status"?, "remote"?}`: patches stored metadata; `remote: null` clears it. Needs the root header and at least one field.
+- `POST /code/stats`: `{"paths": ["src", "build.rs"]}`; needs the root header. Paths are files or directories relative to the header's directory and must stay inside the project (no absolute paths, no `..`, no symlink escapes; a missing path is a 400). Directories are walked for `.rs` files, skipping `target/`, dot-directories, and symlinks. Returns `{"files": [{"path", "functions": [{"name", "line", "complexity", "nesting", "length"}], "parse_error"}]}`: raw metrics, no thresholds. A file that doesn't parse is a finding with `parse_error`, not a failure.
+- `POST /shutdown`: stops the server gracefully; requests in flight finish first.
+- `POST /decide`: a state string plus up to 8 boolean, choice, or score questions; returns per question `type`, probabilities, `top`, confidence, `legend` when the model supplies one, and a `score` for numeric options. The server maps `boolean` to the model's `noul`; answers stay probabilities, never generated text. Results are advisory; they do not authorize actions or change task state. Limits: 64 KiB body, 16 KiB state, 4 KiB instructions per question, 2 to 16 criteria.
+- `POST /mail/send` `{"to", "body", "kind"?, "thread"?, "subject"?, "task"?, "reply_to"?}`: needs the root and agent headers. Without `thread` it starts a thread (`subject` required, `task` optional) whose first message this is; with `thread` it posts into that thread and takes no `subject` or `task`. `to` is `name` or `name@slug`, or empty for all participants when posting; a new thread belongs to the recipient's project, and a new recipient joins an existing thread. Returns `{"id", "thread"}`.
+- `GET /mail/message/{id}`: the message, its thread, and the thread's message count; marks the message seen for the reader.
+- `GET /mail/thread/{id}`: the thread, its messages oldest first, and the ids the reader had not seen; marks the thread seen.
+- `GET /mail/inbox?wait=<secs>`: `{"threads": [{"thread", "unseen", "latest"}]}`, newest activity first; a long poll with `wait`.
+- `POST /mail/close` `{"thread"}`: closes the thread (its project's `orch` only) and returns it.
+- `POST /tasks` (a new draft: `title`, `kind`, optional `priority`, `risk`, `labels`, `parent`, `source`, `scope`, `body`) returns the task; `GET /tasks?status=&kind=&priority=&label=&assignee=&updated_since=` returns `{"tasks"}`, newest change first. Every task route needs the root header; the agent header names the actor (`operator` without it).
+- `GET /tasks/{id}[?fields=a,b]`: `{"task", "links"}`, the task limited to the named fields when given.
+- `POST /tasks/{id}/set` `{"version", "patch"}`: patches task fields, including the complete Markdown `body`, and returns the task at its new version.
+- `POST /tasks/{id}/approve` `{"version", "note"}`: records a draft approval note and returns the updated task.
+- `POST /tasks/{id}/scope` `{"version", "add", "remove", "reason"}`: changes implementation scope with a recorded reason and returns the updated task.
+- `POST /tasks/{id}/move` `{"version", "status", "stage"?, "reason"?, "max_attempts"?, "baseline"?, "accept"?}`: makes one legal move and returns the task plus its `from` position. `reason` is required for blocked or dropped, `accept` for done, `max_attempts` caps a verify → fix repair, and `baseline` records files already changed when ready work starts.
+- `POST /tasks/{id}/link` `{"version", "to", "kind", "remove"?}`: adds or removes a directed link and returns the source task at its new version. Versioned task writes return 409 `conflict` with the current version on a stale write.
+- `POST /tasks/{id}/comment` `{"kind", "body"}` returns the timeline event; `GET /tasks/{id}/events` returns `{"events"}`, oldest first.
+- `POST /events/reindex`: rebuilds the `event` table from the JSONL files and returns the counts loaded, skipped and failed.
+- `GET /export[?all=true]`: a portable backup of the trusted caller's project, or every stored project with `all=true`.
+- `POST /import` `{"export", "dry_run"?, "replace"?}`: validates and restores a backup, returning per-project counts and whether rows were written.
 
 Check it by hand with curl:
 
 ```sh
-curl --unix-socket ~/.specdev/specdev-server.sock http://localhost/v1/status
-curl --unix-socket ~/.specdev/specdev-server.sock http://localhost/v1/health
-curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" http://localhost/v1/project
+curl --unix-socket ~/.specdev/specdev-server.sock http://localhost/status
+curl --unix-socket ~/.specdev/specdev-server.sock http://localhost/health
+curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" http://localhost/project
 curl --unix-socket ~/.specdev/specdev-server.sock -H 'content-type: application/json' \
   -d '{"state":"tests pass","questions":{"ready":{"type":"boolean","instructions":"Is it ready?"}}}' \
-  http://localhost/v1/decide
+  http://localhost/decide
 ```
 
 ## Cache
@@ -169,7 +198,7 @@ Metrics: cyclomatic complexity is 1 per function plus each `if`, `while`, `for`,
 
 Each request is its own connection, and the server handles many at once. One worker thread runs decisions, one call at a time, behind a bounded queue; the queue is also the rate guard for OpenRouter. Queue overflow is a retryable 503; expired or abandoned queued work is skipped. A running upstream call finishes normally and can delay shutdown.
 
-An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. That deadline is the decide request's; the inbox long poll is bounded by its own `wait` and by shutdown. OpenRouter failures (bad key, rate limit, timeout, malformed reply) are a 502 `upstream` with the upstream status and a short body snippet; they do not stop the server. Every successful call logs `usage.cost` at `info`, and the running total is on `/v1/status`.
+An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. That deadline is the decide request's; the inbox long poll is bounded by its own `wait` and by shutdown. OpenRouter failures (bad key, rate limit, timeout, malformed reply) are a 502 `upstream` with the upstream status and a short body snippet; they do not stop the server. Every successful call logs `usage.cost` at `info`, and the running total is on `/status`.
 
 ## Settings
 

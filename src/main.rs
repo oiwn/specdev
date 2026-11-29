@@ -186,6 +186,26 @@ enum ServiceCommands {
     Status,
     /// Check the server and its remote store; exits non-zero if either is down
     Health,
+    /// Export the caller's project, or every project, as a portable JSON backup
+    Export {
+        /// Include every stored project instead of only the caller's
+        #[arg(long)]
+        all: bool,
+        /// Write the backup atomically to this file instead of stdout
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Import a portable JSON backup from a file, or stdin with `-`
+    Import {
+        /// Export file, or `-` for stdin
+        file: PathBuf,
+        /// Validate and report counts without writing any rows
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite records with the same keys instead of refusing a clash
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, PartialEq)]
@@ -279,6 +299,14 @@ fn main() {
             ServiceCommands::Stop => service::stop(format),
             ServiceCommands::Status => service::status(format),
             ServiceCommands::Health => service::health(format),
+            ServiceCommands::Export { all, output } => {
+                service::export(all, output.as_deref(), format)
+            }
+            ServiceCommands::Import {
+                file,
+                dry_run,
+                replace,
+            } => service::import(&file, dry_run, replace, format),
         },
         Commands::Decide => service::decide(format),
         Commands::Msg { agent, command } => {
@@ -448,6 +476,52 @@ mod tests {
             cli(&["service", "health"]).unwrap(),
             Commands::Service {
                 command: ServiceCommands::Health
+            }
+        );
+    }
+
+    #[test]
+    fn parses_service_export() {
+        assert_eq!(
+            cli(&["service", "export"]).unwrap(),
+            Commands::Service {
+                command: ServiceCommands::Export {
+                    all: false,
+                    output: None,
+                }
+            }
+        );
+        assert_eq!(
+            cli(&["service", "export", "--all", "-o", "backup.json"]).unwrap(),
+            Commands::Service {
+                command: ServiceCommands::Export {
+                    all: true,
+                    output: Some("backup.json".into()),
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn parses_service_import() {
+        assert_eq!(
+            cli(&["service", "import", "backup.json"]).unwrap(),
+            Commands::Service {
+                command: ServiceCommands::Import {
+                    file: "backup.json".into(),
+                    dry_run: false,
+                    replace: false,
+                }
+            }
+        );
+        assert_eq!(
+            cli(&["service", "import", "-", "--dry-run", "--replace"]).unwrap(),
+            Commands::Service {
+                command: ServiceCommands::Import {
+                    file: "-".into(),
+                    dry_run: true,
+                    replace: true,
+                }
             }
         );
     }

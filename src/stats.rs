@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use specdev_api::v1::{self, CodeStats, CodeStatsRequest, FileMetrics};
+use specdev_api::routes::{self, CodeStats, CodeStatsRequest, FileMetrics};
 
 use crate::Error;
 use crate::config::{Config, StatsRust};
@@ -30,7 +30,8 @@ pub fn run(root: &Path, paths: &[PathBuf], format: Format) -> Result<(), Error> 
     if request.paths.is_empty() {
         request.paths.push(".".to_string());
     }
-    let stats: CodeStats = Client::from_env()?.post(v1::CODE_STATS, &request)?;
+    let stats: CodeStats =
+        Client::from_env()?.post(routes::CODE_STATS, &request)?;
     output::emit(&StatsReport::new(stats, &cfg.stats.rust), format)
 }
 
@@ -168,7 +169,7 @@ impl Report for StatsReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use specdev_api::v1::FnMetrics;
+    use specdev_api::routes::FnMetrics;
 
     fn metrics(complexity: u32, nesting: u32, length: u32) -> FileMetrics {
         FileMetrics {

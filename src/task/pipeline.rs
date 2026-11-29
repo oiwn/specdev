@@ -59,12 +59,12 @@ pub(crate) trait StoreClient: TaskClient {
     }
 
     fn task(&self, id: &str) -> Result<Task, String> {
-        self.get::<TaskView>(&specdev_api::v1::TASK.replace("{id}", id))
+        self.get::<TaskView>(&specdev_api::routes::TASK.replace("{id}", id))
             .map(|view| view.task)
     }
 
     fn events(&self, id: &str) -> Result<TaskEvents, String> {
-        self.get(&specdev_api::v1::TASK_EVENTS.replace("{id}", id))
+        self.get(&specdev_api::routes::TASK_EVENTS.replace("{id}", id))
     }
 }
 
@@ -112,7 +112,7 @@ where
     }
     let changed = change(&task).map_err(|error| error.to_string())?;
     super::validate_body(&changed, config).map_err(|error| error.to_string())?;
-    let path = specdev_api::v1::TASK_SET.replace("{id}", id);
+    let path = specdev_api::routes::TASK_SET.replace("{id}", id);
     let request = SetRequest {
         version: task.version,
         patch: super::body_patch(changed),
@@ -208,7 +208,7 @@ pub(crate) fn comment_stored<C: StoreClient + ?Sized>(
         .map_err(|error| error.to_string())?;
     let request = CommentRequest { kind, body };
     client.post::<_, Value>(
-        &specdev_api::v1::TASK_COMMENT.replace("{id}", id),
+        &specdev_api::routes::TASK_COMMENT.replace("{id}", id),
         &request,
     )?;
     fetch_stored(client, id)
@@ -463,7 +463,10 @@ pub(super) fn approve(
         note: note.to_string(),
     };
     let reply: Value = client
-        .post(&specdev_api::v1::TASK_APPROVE.replace("{id}", id), &request)
+        .post(
+            &specdev_api::routes::TASK_APPROVE.replace("{id}", id),
+            &request,
+        )
         .map_err(|error| conflict_error(error, id, task.version))?;
     let changed = mutation_task(&reply)?;
     let line = format!("{} v{}: draft approved", changed.id, changed.version);
@@ -498,7 +501,10 @@ pub(super) fn scope(
         reason: reason.to_string(),
     };
     let reply: Value = client
-        .post(&specdev_api::v1::TASK_SCOPE.replace("{id}", id), &request)
+        .post(
+            &specdev_api::routes::TASK_SCOPE.replace("{id}", id),
+            &request,
+        )
         .map_err(|error| conflict_error(error, id, task.version))?;
     let changed = mutation_task(&reply)?;
     let verb = if remove { "rm" } else { "add" };
@@ -850,7 +856,7 @@ fn send_move<C: StoreClient + ?Sized>(
     };
     let reply: Value = client
         .post(
-            &specdev_api::v1::TASK_MOVE.replace("{id}", &task.id),
+            &specdev_api::routes::TASK_MOVE.replace("{id}", &task.id),
             &request,
         )
         .map_err(|error| {

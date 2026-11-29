@@ -16,12 +16,12 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use specdev_api::pipeline::{self, Position};
+use specdev_api::routes;
 use specdev_api::task::{
     ApproveRequest, CommentRequest, Link, LinkRequest, ListQuery, MAX_BODY,
     MAX_COMMENT, MAX_TITLE, MoveRequest, NewTask, ScopeRequest, SetRequest, Stage,
     Status, Task, TaskEvent, TaskPatch, valid_task_id,
 };
-use specdev_api::v1;
 
 // Re-exported for the HTTP repository wiring.
 pub use surreal::SurrealTasks;
@@ -214,7 +214,7 @@ pub(crate) fn check_task_id(id: &str) -> Result<(), TaskError> {
 }
 
 pub(crate) fn check_name(name: &str, what: &str) -> Result<(), TaskError> {
-    if v1::valid_agent(name) {
+    if routes::valid_agent(name) {
         Ok(())
     } else {
         Err(TaskError::Invalid(format!(

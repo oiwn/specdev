@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use specdev_api::v1::{ErrorBody, code};
+use specdev_api::routes::{ErrorBody, code};
 
 use crate::Error;
 

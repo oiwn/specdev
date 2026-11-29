@@ -23,8 +23,8 @@ use std::time::Instant;
 
 use specdev_api::calllog;
 use specdev_api::event::{self, CliCall, Data, Envelope, Outcome, Project, Source};
+use specdev_api::routes;
 use specdev_api::trust;
-use specdev_api::v1;
 
 use crate::Error;
 use crate::config::Config;
@@ -151,7 +151,7 @@ fn actor(explicit: Option<&str>) -> String {
     explicit
         .map(str::to_string)
         .or(env)
-        .filter(|name| v1::valid_agent(name))
+        .filter(|name| routes::valid_agent(name))
         .unwrap_or_else(|| event::OPERATOR.to_string())
 }
 

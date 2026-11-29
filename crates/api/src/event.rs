@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::routes::MessageKind;
 use crate::task::{EventKind, LinkKind};
-use crate::v1::MessageKind;
 
 /// The envelope's version ([`Envelope::v`]).
 pub const VERSION: u32 = 1;
@@ -614,7 +614,7 @@ mod tests {
             }),
             Kind::ServerRequest => Data::ServerRequest(ServerRequest {
                 method: "GET".into(),
-                path: "/v1/mail/inbox".into(),
+                path: "/mail/inbox".into(),
                 status: 200,
                 body_bytes: None,
             }),
@@ -708,17 +708,17 @@ mod tests {
     fn server_data_holds_sizes_and_ids_only() {
         let request = ServerRequest {
             method: "POST".into(),
-            path: "/v1/mail/send".into(),
+            path: "/mail/send".into(),
             status: 422,
             body_bytes: Some(41),
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
-            json!({"method": "POST", "path": "/v1/mail/send", "status": 422, "body_bytes": 41})
+            json!({"method": "POST", "path": "/mail/send", "status": 422, "body_bytes": 41})
         );
         // No body: no field.
         let bare: ServerRequest = serde_json::from_value(json!({
-            "method": "GET", "path": "/v1/status", "status": 200
+            "method": "GET", "path": "/status", "status": 200
         }))
         .unwrap();
         assert!(bare.body_bytes.is_none());

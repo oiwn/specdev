@@ -37,6 +37,6 @@ New ideas for the track go here; "refresh the track" moves them into the track f
 
 ## Next
 
-Task-store batch (units 8–14 of `specs/tracks/task-store.md`) landed 2026-11-28 and waits for the operator's review and commit; then unit 15 (sync the schema, try it live on the cloud, switch to the Pi). The Markdown task drafts named below no longer apply: tasks live only in the store now.
+The road to 0.5.2 is `specs/tracks/release-0-5-2.md` (compressed 2026-11-29): next is unit 1, store export and import (stored task `5ozm`), then the schema pass, the TUI package, and the move to the Pi. The task-store batch (2026-11-28) and the 2026-11-29 fixes wait for the operator's review and commit. The Markdown task drafts named below no longer apply: tasks live only in the store now.
 
 Operator: commit 0049–0051 (closed). Then review drafts 0045 (answered remarks), 0048 (tui-realm refactor), and 0047 (approval string proposed), review and commit (0043 and 0044 closed), then publish 0.5 (specdev-service track unit "publish 0.5 — operator"). Agent: work the insights track's first unit, "skill close-out recipes".

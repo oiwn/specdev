@@ -28,10 +28,10 @@ use crate::task::cache::{Cache, StoreClient, TaskClient};
 /// where the cursor is.
 const FILES_HINT: &str =
     "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
-const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit · d delete remark · q quit";
-const ITEM_HINT: &str = "↑↓ item · c comment item · e edit · d delete remark · ← or Esc leave list · q quit";
-const TASK_BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · c ^^^ · a comment · m advance · q quit";
-const TASK_ITEM_HINT: &str = "↑↓ item · space tick · c ^^^ · a comment · m advance · ← or Esc leave list · q quit";
+const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit";
+const ITEM_HINT: &str = "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit";
+const TASK_BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · m advance · q quit";
+const TASK_ITEM_HINT: &str = "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · m advance · ← or Esc leave list · q quit";
 
 /// The terminal the tests draw on: wide enough for every hint behind a
 /// notice, tall enough for a page of blocks and the whole composer.
@@ -161,15 +161,16 @@ impl StoreClient for MemoryStore {
         if state.fail {
             return Err("server unavailable".into());
         }
-        let reply = if path.split('?').next() == Some(specdev_api::v1::TASKS) {
+        let reply = if path.split('?').next() == Some(specdev_api::routes::TASKS) {
             json!({ "tasks": [state.task.clone()] })
-        } else if path == specdev_api::v1::TASK.replace("{id}", &state.task.id) {
+        } else if path == specdev_api::routes::TASK.replace("{id}", &state.task.id)
+        {
             json!(TaskView {
                 task: state.task.clone(),
                 links: Vec::new(),
             })
         } else if path
-            == specdev_api::v1::TASK_EVENTS.replace("{id}", &state.task.id)
+            == specdev_api::routes::TASK_EVENTS.replace("{id}", &state.task.id)
         {
             json!(TaskEvents {
                 events: state.events.clone(),
@@ -196,7 +197,7 @@ impl StoreClient for MemoryStore {
             return Err("server unavailable".into());
         }
         let reply = if path
-            == specdev_api::v1::TASK_SET.replace("{id}", &state.task.id)
+            == specdev_api::routes::TASK_SET.replace("{id}", &state.task.id)
         {
             let request: SetRequest = serde_json::from_value(body).unwrap();
             if request.version != state.task.version {
@@ -210,7 +211,8 @@ impl StoreClient for MemoryStore {
                 state.task.body = body;
             }
             json!({ "task": state.task.clone() })
-        } else if path == specdev_api::v1::TASK_MOVE.replace("{id}", &state.task.id)
+        } else if path
+            == specdev_api::routes::TASK_MOVE.replace("{id}", &state.task.id)
         {
             let request: MoveRequest = serde_json::from_value(body).unwrap();
             if request.version != state.task.version {
@@ -228,7 +230,7 @@ impl StoreClient for MemoryStore {
             state.task.stage = request.stage;
             json!({ "task": state.task.clone(), "from": from })
         } else if path
-            == specdev_api::v1::TASK_COMMENT.replace("{id}", &state.task.id)
+            == specdev_api::routes::TASK_COMMENT.replace("{id}", &state.task.id)
         {
             let request: CommentRequest = serde_json::from_value(body).unwrap();
             state.task.updated += 1;
@@ -527,6 +529,17 @@ impl Harness {
             .unwrap_or_default()
     }
 
+    /// Foreground color of the first cell of `needle` on the drawn screen.
+    fn fg_of(&mut self, needle: &str) -> Option<ratatui::style::Color> {
+        let buffer = self.draw();
+        (0..buffer.area.height).find_map(|y| {
+            let row = row_text(&buffer, y, 0..buffer.area.width);
+            let at = row.find(needle)?;
+            let x = row[..at].chars().count() as u16;
+            Some(buffer[(x, y)].fg)
+        })
+    }
+
     /// The text inside the view's cursor frame: the selected block, or in
     /// item mode the picked item with its remarks. Empty when nothing in
     /// the view is framed, i.e. the files pane has the focus.
@@ -801,7 +814,7 @@ fn space_ticks_and_unticks_the_stored_checkbox_with_its_version() {
     store.set_delay(Duration::from_millis(80));
     h.key(KeyCode::Char(' '));
     assert!(h.model.store_pending());
-    assert!(h.bar().contains("saving…"), "{}", h.bar());
+    assert!(h.bar().contains("saving 1…"), "{}", h.bar());
     h.settle_store();
     assert!(h.screen().contains("[x] one"));
     assert_eq!(
@@ -816,7 +829,7 @@ fn space_ticks_and_unticks_the_stored_checkbox_with_its_version() {
     assert_eq!(posts.len(), 2);
     assert_eq!(
         posts[0].0,
-        specdev_api::v1::TASK_SET.replace("{id}", "k7f3")
+        specdev_api::routes::TASK_SET.replace("{id}", "k7f3")
     );
     assert_eq!(posts[0].1["version"], 3);
     assert_eq!(posts[1].1["version"], 4);
@@ -881,7 +894,7 @@ fn stored_advance_can_choose_a_legal_branch() {
     assert_eq!(posts.len(), 1);
     assert_eq!(
         posts[0].0,
-        specdev_api::v1::TASK_MOVE.replace("{id}", "k7f3")
+        specdev_api::routes::TASK_MOVE.replace("{id}", "k7f3")
     );
     assert_eq!(posts[0].1["version"], 3);
     assert_eq!(posts[0].1["stage"], "fix");
@@ -918,6 +931,176 @@ fn a_stored_remark_lands_as_a_caret_line() {
 }
 
 #[test]
+fn enter_rewords_and_d_deletes_a_stored_remark_through_versioned_writes() {
+    let project = grouped();
+    let mut task = stored_task();
+    task.body = task
+        .body
+        .replace("- [ ] one\n", "- [ ] one\n  ^^^ old note\n");
+    let browser = online_browser(&project, task.clone());
+    let store = MemoryStore::new(task);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+
+    h.key(KeyCode::Enter);
+    assert!(h.shows_box("edit remark"));
+    assert_eq!(h.typed(), "old note");
+    h.type_text(" plus");
+    h.key(KeyCode::Enter);
+    h.settle_store();
+    assert!(store.body().contains("  ^^^ old note plus\n"));
+    assert_eq!(store.posts()[0].1["version"], 3);
+
+    h.ch('c');
+    assert!(h.shows_box("comment on item"));
+    assert_eq!(h.typed(), "", "c adds even when a remark is open");
+    h.key(KeyCode::Esc);
+    h.ch('d');
+    assert!(h.shows_box("delete remark"));
+    h.ch('y');
+    h.settle_store();
+    assert!(!store.body().contains("^^^ old note plus"));
+    assert_eq!(store.posts()[1].1["version"], 4);
+    assert_eq!(
+        store.posts()[1].0,
+        specdev_api::routes::TASK_SET.replace("{id}", "k7f3")
+    );
+}
+
+#[test]
+fn enter_on_a_stored_answer_adds_a_follow_up_below_it() {
+    let project = grouped();
+    let mut task = stored_task();
+    task.body = format!("{}\npara\n\n^^^ asked\n\n&&& answered\n", task.body);
+    let browser = online_browser(&project, task.clone());
+    let store = MemoryStore::new(task);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    // Land on the last block, the answer marker.
+    let last = h
+        .model
+        .task_view()
+        .unwrap()
+        .body_doc()
+        .unwrap()
+        .blocks
+        .len()
+        - 1;
+    for _ in 0..last {
+        h.key(KeyCode::Down);
+    }
+    assert_eq!(h.framed(), "&&& answered");
+    h.key(KeyCode::Enter);
+    assert!(h.shows_box("comment"));
+    assert!(h.screen().contains("│ para"));
+    h.type_text("follow-up");
+    h.key(KeyCode::Enter);
+    h.settle_store();
+    assert!(store.body().contains("&&& answered\n\n^^^ follow-up\n"));
+}
+
+#[test]
+fn d_refuses_an_answered_stored_remark() {
+    let project = grouped();
+    let mut task = stored_task();
+    task.body = task
+        .body
+        .replace("- [ ] one\n", "- [ ] one\n  ^^^ asked\n  &&& answered\n");
+    let browser = online_browser(&project, task.clone());
+    let store = MemoryStore::new(task);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    h.ch('d');
+    assert!(!h.shows_box("delete remark"));
+    assert!(h.bar().contains("answered remarks stay"), "{}", h.bar());
+    assert!(store.posts().is_empty());
+}
+
+#[test]
+fn a_stored_edit_is_muted_while_pending_and_normal_after_confirmation() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    store.set_delay(Duration::from_millis(300));
+
+    h.ch('c');
+    h.type_text("pending note");
+    h.key(KeyCode::Enter);
+    assert!(h.screen().contains("^^^ pending note"));
+    assert!(h.bar().contains("saving 1…"), "{}", h.bar());
+    assert_eq!(h.fg_of("^^^ pending note"), h.model.theme.muted.fg);
+    h.settle_store();
+    assert_eq!(h.fg_of("^^^ pending note"), h.model.theme.remark.fg);
+    assert!(h.bar().contains("saved"), "{}", h.bar());
+}
+
+#[test]
+fn a_refused_stored_edit_reverts_to_the_last_confirmed_body() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    store.set_fail(true);
+
+    h.ch('c');
+    h.type_text("must roll back");
+    h.key(KeyCode::Enter);
+    assert!(h.screen().contains("^^^ must roll back"));
+    h.settle_store();
+    assert!(!h.screen().contains("^^^ must roll back"));
+    assert_eq!(h.model.stored_view().unwrap().task.body, stored_task().body);
+    assert!(h.bar().contains("server unavailable"), "{}", h.bar());
+}
+
+#[test]
+fn two_quick_stored_ticks_queue_and_rebase_in_order() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    store.set_delay(Duration::from_millis(150));
+
+    h.key(KeyCode::Char(' '));
+    h.key(KeyCode::Char(' '));
+    assert_eq!(h.model.store_pending_count(), 2);
+    assert!(h.bar().contains("saving 2…"), "{}", h.bar());
+    assert!(!h.bar().contains("saving…"), "the second edit was refused");
+    h.settle_store();
+    let posts = store.posts();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[0].1["version"], 3);
+    assert_eq!(posts[1].1["version"], 4);
+    assert_eq!(store.body(), stored_task().body);
+    assert!(h.screen().contains("[ ] one"));
+}
+
+#[test]
 fn a_stored_comment_uses_the_comment_composer_and_timeline() {
     let project = grouped();
     let browser = online_browser(&project, stored_task());
@@ -938,7 +1121,7 @@ fn a_stored_comment_uses_the_comment_composer_and_timeline() {
     assert_eq!(posts.len(), 1);
     assert_eq!(
         posts[0].0,
-        specdev_api::v1::TASK_COMMENT.replace("{id}", "k7f3")
+        specdev_api::routes::TASK_COMMENT.replace("{id}", "k7f3")
     );
     assert_eq!(posts[0].1["kind"], "comment");
     assert_eq!(posts[0].1["body"], "looks good");
@@ -1323,10 +1506,14 @@ fn esc_keeps_the_draft_and_c_reopens_it_on_the_same_block() {
         "para one\n\n^^^ check this\n\npara two\n"
     );
     assert_eq!(h.bar(), bar("remark added: check this", BLOCK_HINT));
-    // The draft is spent: `c` now reopens the saved remark for editing.
-    h.ch('c');
+    // Enter rewords the saved remark; `c` still adds a distinct new one.
+    h.key(KeyCode::Enter);
     assert!(h.shows_box("edit remark"));
     assert_eq!(h.typed(), "check this");
+    h.key(KeyCode::Esc);
+    h.ch('c');
+    assert!(h.shows_box("comment"));
+    assert_eq!(h.typed(), "");
 }
 
 #[test]
@@ -1342,10 +1529,11 @@ fn a_draft_belongs_to_its_block() {
 }
 
 #[test]
-fn e_rewords_a_remark_in_place() {
+fn enter_and_e_reword_a_remark_in_place() {
     let mut h = Harness::on("para\n\n^^^ old note\n\nnext\n");
-    // `e` on the block edits the remark under it, and quotes the block.
-    h.ch('e');
+    // Enter on the block edits the remark under it, and quotes the block.
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Enter);
     assert!(h.shows_box("edit remark"));
     assert_eq!(h.typed(), "old note");
     assert_eq!(h.bar(), "Enter save · Esc keeps the draft");
@@ -1384,26 +1572,25 @@ fn e_in_item_mode_edits_the_items_remark() {
         "- one\n  ^^^ item note2\n- two\n\ntail\n"
     );
     assert_eq!(h.bar(), bar("remark updated: item note2", ITEM_HINT));
-    // Off the items, the list itself has no remark to edit or delete: the
-    // notice points at item mode.
+    // Off the items, Enter/`e` composes on the list itself; delete still
+    // points at item mode because only items own these remarks.
     h.ch('<');
     h.ch('e');
-    assert!(!h.composing());
-    assert_eq!(
-        h.bar(),
-        bar("pick an item with → to edit its remark", BLOCK_HINT)
-    );
+    assert!(h.shows_box("comment"));
+    assert_eq!(h.typed(), "");
+    h.key(KeyCode::Esc);
     h.ch('d');
     assert!(!h.shows_box("delete remark"));
     assert_eq!(
         h.bar(),
         bar("pick an item with → to delete its remark", BLOCK_HINT)
     );
-    // A block without any remark says so.
+    // A block without a remark: Enter starts a new remark, just like `c`.
     h.key(KeyCode::Down);
     assert_eq!(h.framed(), "tail");
-    h.ch('e');
-    assert_eq!(h.bar(), bar("no ^^^ remark here to edit", BLOCK_HINT));
+    h.key(KeyCode::Enter);
+    assert!(h.shows_box("comment"));
+    assert_eq!(h.typed(), "");
 }
 
 #[test]
@@ -1474,7 +1661,7 @@ fn d_refuses_an_answered_remark_and_says_when_there_is_none() {
     assert_eq!(
         h.bar(),
         bar(
-            "answered remarks stay; edit it, or let the agent compress the dialogue",
+            "answered remarks stay; add a follow-up, or let the agent compress the dialogue",
             BLOCK_HINT
         )
     );
@@ -1490,23 +1677,28 @@ fn d_refuses_an_answered_remark_and_says_when_there_is_none() {
 }
 
 #[test]
-fn c_on_an_open_remark_reopens_it_instead_of_stacking() {
+fn c_adds_a_remark_while_enter_rewords_the_open_one() {
     let mut h = Harness::on("para\n\n^^^ open note\n\nnext\n");
     h.ch('c');
-    // The block has an open remark: `c` edits it instead of adding one.
-    assert!(h.shows_box("edit remark"));
+    // `c` always adds; it does not silently turn into an edit.
+    assert!(h.shows_box("comment"));
     assert!(h.screen().contains("│ para"));
+    assert_eq!(h.typed(), "");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    assert!(h.shows_box("edit remark"));
     assert_eq!(h.typed(), "open note");
     h.key(KeyCode::Esc);
-    // Once answered, `c` adds a follow-up and `e` still rewords the question.
+    // Once answered, Enter and its `e` alias add a follow-up instead.
     let mut h = Harness::on("para\n\n^^^ asked\n&&& answered\n\nnext\n");
-    h.ch('c');
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Enter);
     assert!(h.shows_box("comment"));
     assert_eq!(h.typed(), "");
     h.key(KeyCode::Esc);
     h.ch('e');
-    assert!(h.shows_box("edit remark"));
-    assert_eq!(h.typed(), "asked");
+    assert!(h.shows_box("comment"));
+    assert_eq!(h.typed(), "");
 }
 
 #[test]
@@ -1643,12 +1835,11 @@ fn help_opens_on_question_and_any_key_closes_it() {
         "  → or l     files → view → list items (> also steps in)",
         "  ← or h     list items → view → files (< also steps out)",
         "  [ / ]      previous / next group (tracks / tasks / specs)",
-        "  Enter/g    focus view (files) · comment (view)",
-        "  c          comment (reopens an open remark)",
-        "  e          edit the ^^^ remark of the block or item",
-        "  d          view: delete a remark",
+        "  Enter/g    focus view (files) · Enter acts on the view thread",
+        "  Enter/e    reword an open ^^^ · follow up after &&& · add if none",
+        "  c          add a new ^^^ to the block or item",
+        "  d          delete the newest unanswered ^^^ (confirms)",
         "  space      stored task: tick / untick a checkbox",
-        "  c          stored task: add ^^^ to the block",
         "  a          stored task: add a timeline comment",
         "  m          stored task: advance (choose a legal target)",
         "  r / s      jump to tracks / specs",
@@ -1739,16 +1930,17 @@ fn read_only_targets_refuse_with_a_notice_and_stay_unwritten() {
         bar("remarks inside code blocks are ignored by scan", BLOCK_HINT)
     );
 
-    // An answer has no remark of its own to edit. (Commenting on it follows
-    // up on the block above: `enter_on_an_answer_follows_up_after_it`.)
+    // An answer has no remark of its own to edit: Enter/`e` follows up on
+    // the block above instead.
     let mut h = Harness::on("para\n\n^^^ note\n\n&&& answer\n\nnext\n");
     h.key(KeyCode::Right);
     h.key(KeyCode::Down);
     h.key(KeyCode::Down);
     assert_eq!(h.framed(), "&&& answer");
     h.ch('e');
-    assert!(!h.composing());
-    assert_eq!(h.bar(), bar("no ^^^ remark here to edit", BLOCK_HINT));
+    assert!(h.shows_box("comment"));
+    assert!(h.screen().contains("│ para"));
+    assert_eq!(h.typed(), "");
 
     // A marker with no block above it has nothing to attach to, and one
     // under a block that can't carry remarks goes by that block's rule.

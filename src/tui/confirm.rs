@@ -63,7 +63,8 @@ impl ConfirmPopup {
     pub fn bar(pending: &Pending) -> (String, &'static str) {
         match pending {
             Pending::Quit => ("quit? y / n".to_string(), "y quit · n or Esc stays"),
-            Pending::Delete(_, original) => (
+            Pending::Delete(_, original)
+            | Pending::DeleteStored { original, .. } => (
                 format!("delete \"^^^ {}\"?", short(remark_text(original))),
                 "y delete · n or Esc keeps it",
             ),
@@ -172,7 +173,9 @@ impl AppComponent<Msg, NoUserEvent> for ConfirmPopup {
 fn title(pending: &Pending) -> String {
     match pending {
         Pending::Quit => " quit ".to_string(),
-        Pending::Delete(..) => " delete remark ".to_string(),
+        Pending::Delete(..) | Pending::DeleteStored { .. } => {
+            " delete remark ".to_string()
+        }
         Pending::Advance { id, .. } => format!(" advance {id} "),
     }
 }
@@ -181,7 +184,7 @@ fn title(pending: &Pending) -> String {
 fn question(pending: &Pending) -> String {
     match pending {
         Pending::Quit => "Quit specdev tui?".to_string(),
-        Pending::Delete(_, original) => {
+        Pending::Delete(_, original) | Pending::DeleteStored { original, .. } => {
             format!("Delete \"^^^ {}\"?", short(remark_text(original)))
         }
         Pending::Advance {

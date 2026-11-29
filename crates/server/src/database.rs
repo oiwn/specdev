@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use specdev_api::v1::StoreHealth;
+use specdev_api::routes::StoreHealth;
 use surrealdb::Surreal;
 use surrealdb::engine::any::{Any, connect};
 use surrealdb::opt::auth::{Database as DatabaseAuth, Namespace, Root};
@@ -89,6 +89,25 @@ impl Database {
         Self {
             configuration,
             client: Arc::new(Mutex::new(None)),
+            writes: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// A lazy database facade over an already connected in-memory client.
+    /// Route and transfer scenarios use the real repositories and this same
+    /// retrying path without touching a configured remote store.
+    #[cfg(test)]
+    pub(crate) fn memory(client: Surreal<Any>) -> Self {
+        Self {
+            configuration: Configuration::Ready(Settings {
+                host: "mem://".into(),
+                namespace: "specdev".into(),
+                database: "test".into(),
+                username: String::new(),
+                password: String::new(),
+                auth_level: AuthLevel::Root,
+            }),
+            client: Arc::new(Mutex::new(Some(client))),
             writes: Arc::new(Semaphore::new(1)),
         }
     }

@@ -18,12 +18,12 @@ use std::time::Instant;
 use axum::http::HeaderMap;
 use specdev_api::calllog;
 use specdev_api::event::{self, Data, Envelope, Outcome, Source};
+use specdev_api::routes::{self, Message};
 use specdev_api::task::{
     ApproveRequest, CommentRequest, LinkRequest, MoveRequest, NewTask,
     ScopeRequest, SetRequest, Status, Task, TaskEvent, valid_task_id,
 };
 use specdev_api::trust;
-use specdev_api::v1::{self, Message};
 use specdev_api::{AGENT_HEADER, ROOT_HEADER};
 
 use crate::mail::{MailError, NewThread, Post, Posted};
@@ -65,7 +65,7 @@ impl Mark {
 pub struct Failure {
     /// The HTTP status.
     pub status: u16,
-    /// Its error code (`specdev_api::v1::code`).
+    /// Its error code (`specdev_api::routes::code`).
     pub code: &'static str,
 }
 
@@ -96,7 +96,7 @@ impl Trace {
                 .or(root.clone())
                 .unwrap_or_default(),
             actor: header(headers, AGENT_HEADER)
-                .filter(|name| v1::valid_agent(name))
+                .filter(|name| routes::valid_agent(name))
                 .unwrap_or_else(|| event::OPERATOR.to_string()),
             project: root.as_deref().and_then(project),
             on: true,
@@ -465,13 +465,13 @@ fn task_id(id: &str) -> String {
 /// A mail id for an event, when `id` has the shape of one. Where an id
 /// belongs a request may carry any text, and that text stays out.
 fn mail_id(kind: char, id: &str) -> Option<String> {
-    v1::valid_mail_id(kind, id).then(|| id.to_string())
+    routes::valid_mail_id(kind, id).then(|| id.to_string())
 }
 
 /// An agent address for an event, when `address` is a bare name or a
 /// qualified `name@slug`.
 fn agent(address: &str) -> String {
-    if v1::valid_address(address) {
+    if routes::valid_address(address) {
         address.to_string()
     } else {
         String::new()
@@ -483,11 +483,11 @@ fn agent(address: &str) -> String {
 impl From<&TaskError> for Failure {
     fn from(error: &TaskError) -> Self {
         let (status, code) = match error {
-            TaskError::NotFound(_) => (404, v1::code::NOT_FOUND),
-            TaskError::Invalid(_) => (422, v1::code::INVALID),
-            TaskError::Conflict { .. } => (409, v1::code::CONFLICT),
-            TaskError::Unconfigured => (503, v1::code::STORE_UNCONFIGURED),
-            TaskError::Store(_) => (502, v1::code::STORE),
+            TaskError::NotFound(_) => (404, routes::code::NOT_FOUND),
+            TaskError::Invalid(_) => (422, routes::code::INVALID),
+            TaskError::Conflict { .. } => (409, routes::code::CONFLICT),
+            TaskError::Unconfigured => (503, routes::code::STORE_UNCONFIGURED),
+            TaskError::Store(_) => (502, routes::code::STORE),
         };
         Self { status, code }
     }
@@ -715,7 +715,7 @@ fn append(event: &Envelope) {
 mod tests {
     use serde_json::json;
     use specdev_api::event::Kind;
-    use specdev_api::v1::MessageKind;
+    use specdev_api::routes::MessageKind;
 
     use super::*;
     use crate::testkit::scenario;
@@ -1099,11 +1099,23 @@ mod tests {
         );
 
         for (error, status, code) in [
-            (TaskError::NotFound("x".into()), 404, v1::code::NOT_FOUND),
-            (TaskError::Invalid("x".into()), 422, v1::code::INVALID),
-            (TaskError::Conflict { current: 3 }, 409, v1::code::CONFLICT),
-            (TaskError::Unconfigured, 503, v1::code::STORE_UNCONFIGURED),
-            (TaskError::Store("x".into()), 502, v1::code::STORE),
+            (
+                TaskError::NotFound("x".into()),
+                404,
+                routes::code::NOT_FOUND,
+            ),
+            (TaskError::Invalid("x".into()), 422, routes::code::INVALID),
+            (
+                TaskError::Conflict { current: 3 },
+                409,
+                routes::code::CONFLICT,
+            ),
+            (
+                TaskError::Unconfigured,
+                503,
+                routes::code::STORE_UNCONFIGURED,
+            ),
+            (TaskError::Store("x".into()), 502, routes::code::STORE),
         ] {
             let failure = Failure::from(&error);
             assert_eq!((failure.status, failure.code), (status, code));
@@ -1160,7 +1172,10 @@ mod tests {
             assert_eq!(events[0].outcome, Outcome::Ok);
             assert_eq!(events[1].kind, Kind::TaskSet);
             assert_eq!(events[1].outcome, Outcome::Refused);
-            assert_eq!(events[1].error_code.as_deref(), Some(v1::code::CONFLICT));
+            assert_eq!(
+                events[1].error_code.as_deref(),
+                Some(routes::code::CONFLICT)
+            );
             assert!(!events[0].summary.contains("Private title"));
             assert!(!events[1].summary.contains("Private title"));
         });
@@ -1183,7 +1198,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut trace = Trace::start(&headers);
         trace.sink = keeping(events.clone());
-        trace.request(trace.mark(), "GET", "/v1/status", 200, None, None);
+        trace.request(trace.mark(), "GET", "/status", 200, None, None);
         let event = written(&events).remove(0);
         // No request id sent and no agent named: a fresh id, the operator.
         assert!(event::valid_request_id(&event.request), "{}", event.request);
@@ -1197,7 +1212,7 @@ mod tests {
         );
         assert_eq!(event.id.len(), "0000000000000-xxxxxxxxxx".len());
         assert_eq!(event.at.len(), "2026-11-25T16:41:01.123Z".len());
-        assert_eq!(event.summary, "GET /v1/status");
+        assert_eq!(event.summary, "GET /status");
 
         // The CLI's id is kept when it has the shape of one, else replaced.
         headers.insert(calllog::SESSION_HEADER, "s1".parse().unwrap());
@@ -1222,11 +1237,11 @@ mod tests {
     #[test]
     fn a_request_is_one_line_with_its_size_and_never_its_body() {
         let (trace, events) = captured("orch");
-        trace.request(trace.mark(), "GET", "/v1/mail/inbox", 200, None, None);
+        trace.request(trace.mark(), "GET", "/mail/inbox", 200, None, None);
         trace.request(
             trace.mark(),
             "POST",
-            "/v1/mail/send",
+            "/mail/send",
             422,
             Some(41),
             Some("invalid_request"),
@@ -1240,17 +1255,17 @@ mod tests {
         assert_eq!(
             lines,
             [
-                (Kind::ServerRequest, "GET /v1/mail/inbox".into()),
+                (Kind::ServerRequest, "GET /mail/inbox".into()),
                 (
                     Kind::ServerRequest,
-                    "POST /v1/mail/send → 422 invalid_request".into()
+                    "POST /mail/send → 422 invalid_request".into()
                 ),
                 (Kind::ServerRequest, "GET /nope → 404".into()),
             ]
         );
         assert_eq!(
             data(&events[0]),
-            json!({"method": "GET", "path": "/v1/mail/inbox", "status": 200})
+            json!({"method": "GET", "path": "/mail/inbox", "status": 200})
         );
         assert_eq!(data(&events[1])["body_bytes"], 41);
         assert_eq!(
@@ -1465,7 +1480,7 @@ mod tests {
         // A kind that is no mail event is named.
         let other = Data::ServerRequest(event::ServerRequest {
             method: "GET".into(),
-            path: "/v1/status".into(),
+            path: "/status".into(),
             status: 200,
             body_bytes: None,
         });

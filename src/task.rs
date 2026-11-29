@@ -18,12 +18,12 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use specdev_api::routes;
 use specdev_api::task::{
     CommentRequest, EventKind, Kind, LinkKind, LinkRequest, ListQuery, MAX_BODY,
     MAX_COMMENT, NewTask, Priority, Risk, SetRequest, Status, Task, TaskEvent,
     TaskEvents, TaskList, TaskPatch, TaskView,
 };
-use specdev_api::v1;
 
 use crate::Error;
 use crate::config::Config;
@@ -336,11 +336,11 @@ pub fn run(
                 plan: String::new(),
                 acceptance: String::new(),
             };
-            let reply: Value = client.post(v1::TASKS, &request)?;
+            let reply: Value = client.post(routes::TASKS, &request)?;
             output::emit(&CreatedReport::new(reply)?, format)
         }
         TaskCommands::Show { id, field } => {
-            let path = v1::TASK.replace("{id}", &id);
+            let path = routes::TASK.replace("{id}", &id);
             if field.is_empty() {
                 let reply: Value = client.get(&path)?;
                 output::emit(&ShowReport::new(reply)?, format)
@@ -446,7 +446,7 @@ pub fn run(
             }
             let request = SetRequest { version, patch };
             let reply: Value = client
-                .post(&v1::TASK_SET.replace("{id}", &id), &request)
+                .post(&routes::TASK_SET.replace("{id}", &id), &request)
                 .map_err(|err| conflict_error(err, &id, version))?;
             output::emit(&SetReport::new(reply, fields)?, format)
         }
@@ -475,8 +475,8 @@ pub fn run(
         TaskCommands::Comment { id, kind, body } => {
             let body = comment_body(body)?;
             let request = CommentRequest { kind, body };
-            let reply: Value =
-                client.post(&v1::TASK_COMMENT.replace("{id}", &id), &request)?;
+            let reply: Value = client
+                .post(&routes::TASK_COMMENT.replace("{id}", &id), &request)?;
             output::emit(&CommentReport::new(reply, id, kind), format)
         }
         TaskCommands::Link {
@@ -493,18 +493,19 @@ pub fn run(
                 remove,
             };
             let reply: Value = client
-                .post(&v1::TASK_LINK.replace("{id}", &id), &request)
+                .post(&routes::TASK_LINK.replace("{id}", &id), &request)
                 .map_err(|err| conflict_error(err, &id, version))?;
             output::emit(&LinkReport::new(reply, id, to, kind, remove), format)
         }
         TaskCommands::Log { id } => {
-            let reply: Value = client.get(&v1::TASK_EVENTS.replace("{id}", &id))?;
+            let reply: Value =
+                client.get(&routes::TASK_EVENTS.replace("{id}", &id))?;
             output::emit(&EventsReport::new(reply)?, format)
         }
         TaskCommands::Brief { id, last } => {
-            let view: TaskView = client.get(&v1::TASK.replace("{id}", &id))?;
+            let view: TaskView = client.get(&routes::TASK.replace("{id}", &id))?;
             let history: TaskEvents =
-                client.get(&v1::TASK_EVENTS.replace("{id}", &id))?;
+                client.get(&routes::TASK_EVENTS.replace("{id}", &id))?;
             output::emit(&BriefReport::new(view, history, last), format)
         }
     }
@@ -575,7 +576,7 @@ fn edit_pairs(
 }
 
 fn fetch_task(client: &Client, id: &str) -> Result<Task, Error> {
-    let view: TaskView = client.get(&v1::TASK.replace("{id}", id))?;
+    let view: TaskView = client.get(&routes::TASK.replace("{id}", id))?;
     Ok(view.task)
 }
 
@@ -584,7 +585,7 @@ fn fetch_task(client: &Client, id: &str) -> Result<Task, Error> {
 /// apply all of its store rules to the same snapshot.
 pub(crate) fn load_tasks() -> Result<Vec<Task>, Error> {
     let client = Client::from_env()?;
-    let reply: Value = client.get(v1::TASKS)?;
+    let reply: Value = client.get(routes::TASKS)?;
     Ok(decode::<TaskList>(&reply)?.tasks)
 }
 
@@ -643,7 +644,7 @@ where
     }
     let body = change(&task)?;
     validate_body(&body, config)?;
-    let path = v1::TASK_SET.replace("{id}", id);
+    let path = routes::TASK_SET.replace("{id}", id);
     let request = SetRequest {
         version: task.version,
         patch: body_patch(body),
@@ -682,7 +683,7 @@ fn agent_name(explicit: Option<&str>) -> Result<String, Error> {
                 .filter(|name| !name.is_empty())
         })
         .unwrap_or_else(|| "operator".into());
-    if !v1::valid_agent(&name) {
+    if !routes::valid_agent(&name) {
         return Err(Error::Usage(format!(
             "agent names match [a-z0-9-]{{1,32}}; {name:?} does not"
         )));
@@ -709,9 +710,9 @@ fn list_path(query: &ListQuery) -> String {
         }
     }
     if params.is_empty() {
-        v1::TASKS.into()
+        routes::TASKS.into()
     } else {
-        format!("{}?{}", v1::TASKS, params.join("&"))
+        format!("{}?{}", routes::TASKS, params.join("&"))
     }
 }
 
@@ -1426,7 +1427,7 @@ mod tests {
         };
         assert_eq!(
             list_path(&query),
-            "/v1/tasks?status=in-progress&kind=feature&priority=p1&label=task%20store%26x&assignee=worker-2&updated_since=42"
+            "/tasks?status=in-progress&kind=feature&priority=p1&label=task%20store%26x&assignee=worker-2&updated_since=42"
         );
         assert_eq!(
             list_path(&ListQuery {
@@ -1437,7 +1438,7 @@ mod tests {
                 assignee: None,
                 updated_since: None,
             }),
-            v1::TASKS
+            routes::TASKS
         );
     }
 

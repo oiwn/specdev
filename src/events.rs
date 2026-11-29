@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use serde::Serialize;
-use specdev_api::v1::{EVENTS_REINDEX, Reindex};
+use specdev_api::routes::{EVENTS_REINDEX, Reindex};
 
 use crate::Error;
 use crate::output::{self, Format, Report};

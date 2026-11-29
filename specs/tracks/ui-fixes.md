@@ -31,12 +31,21 @@ Make specdev's CLI output and TUI easy to read at a glance: grouped, aligned, co
 - **Cheaper refresh:** ask only for tasks changed since the last snapshot (the cache already tracks `since`), and fetch the open task's events only when its version moved.
 - Moving the store to the Pi on the LAN (see the task-store switch task) cuts the latency itself; this unit is about not making the operator wait on it.
 
-### Edit and delete remarks on stored tasks
+### Remark threads: Enter continues the thread
 
-**Goal:** `e` and `d` work on a stored task as they do in a Markdown file.
+**Goal:** one key does the right thing on any remark thread, in Markdown files and stored tasks alike.
 
-- **Now:** `e` says "stored-task remarks are added with c" and `d` does nothing useful, so a misplaced or mistyped `^^^` can't be fixed from the TUI (operator 2026-11-29: "unable to edit").
-- **Target:** `e` rewords the target's last `^^^` and `d` deletes it (with the confirm from `[tui] confirm_delete`), through the same versioned body write as `c`, reusing `Doc::replace_remark` and the delete path.
+- **Now:** on a stored task `e` says "stored-task remarks are added with c" and `d` does nothing useful, so a misplaced or mistyped `^^^` can't be fixed (operator 2026-11-29: "unable to edit"; expected Enter to edit).
+- **Rule (operator, 2026-11-29):** a target's `^^^`/`&&&` lines are a thread, and only its newest line is live. Your newest `^^^`, unanswered: Enter rewords it. An `&&&` is newest: Enter opens a follow-up `^^^` below it, because editing an answered remark rewrites the past. Older lines are read-only; an `&&&` is never edited.
+- `c` adds a new remark; `d` deletes only your newest unanswered `^^^` (with the confirm from `[tui] confirm_delete`).
+- Stored tasks write through the same versioned body write as `c`, reusing `Doc::replace_remark` and the delete path.
+
+### Task list: slug and status dot
+
+**Goal:** the left pane names a stored task in a few characters and shows its state at a glance.
+
+- **Now:** the full title fills the pane.
+- **Target:** `● <slug>`, with the dot colored by status: draft gray, ready blue, in-progress yellow (plus a dim stage letter: i, v, r, f), approval magenta, blocked red, done and dropped dim. The title and status line stay in the right pane's header. Needs the task slug (release-0-5-2, schema unit).
 
 ### skill check output
 

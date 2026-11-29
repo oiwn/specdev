@@ -43,6 +43,8 @@ pub struct DocView {
     rows: u16,
     /// Top row of each block on the layout canvas, from the last draw.
     tops: Vec<u16>,
+    /// One-based source lines shown by an unconfirmed stored-task prediction.
+    muted: Vec<usize>,
 }
 
 impl DocView {
@@ -56,7 +58,13 @@ impl DocView {
             scroll: 0,
             rows: 0,
             tops: Vec::new(),
+            muted: Vec::new(),
         }
+    }
+
+    /// Gray predicted source lines until the store confirms their write.
+    pub fn set_muted_lines(&mut self, lines: &[usize]) {
+        self.muted = lines.to_vec();
     }
 
     /// Focused, or still drawn as the active pane under a popup: the model
@@ -76,6 +84,7 @@ impl DocView {
         self.item = None;
         self.scroll = 0;
         self.tops.clear();
+        self.muted.clear();
     }
 
     /// The open file, re-read from disk: the cursor stays on the same block,
@@ -96,11 +105,13 @@ impl DocView {
         };
         self.doc = Some(doc);
         self.sel = sel;
+        self.muted.clear();
     }
 
     /// The file is gone (deleted or unreadable): the view empties.
     pub fn clear(&mut self) {
         self.doc = None;
+        self.muted.clear();
     }
 
     /// What the cursor is on: the block, and the picked item in item mode.
@@ -200,11 +211,15 @@ impl DocView {
         let vb = &doc.blocks[index];
         let width = pane_width.saturating_sub(2) as usize;
         let src = |n: usize| doc.lines.get(n - 1).cloned().unwrap_or_default();
+        let muted = |n: usize| self.muted.contains(&n);
         let wrapped = |style: Style, hang: usize| -> Vec<Line<'static>> {
             vb.md
                 .lines
                 .clone()
-                .flat_map(|n| wrap(vec![Span::styled(src(n), style)], width, hang))
+                .flat_map(|n| {
+                    let style = if muted(n) { theme.muted } else { style };
+                    wrap(vec![Span::styled(src(n), style)], width, hang)
+                })
                 .collect()
         };
         let plain = if selected {
@@ -221,6 +236,9 @@ impl DocView {
         match &vb.md.kind {
             DocKind::FrontMatter => view(wrapped(theme.frontmatter, 2), plain),
             DocKind::Heading { level } => {
+                if vb.md.lines.clone().any(&muted) {
+                    return view(wrapped(theme.muted, 2), plain);
+                }
                 let indent = "  ".repeat(level.saturating_sub(1) as usize);
                 let hang = indent.len();
                 let mut spans = vec![Span::raw(indent)];
@@ -228,6 +246,9 @@ impl DocView {
                 view(wrap(spans, width, hang), plain)
             }
             DocKind::Paragraph { marker: None } => {
+                if vb.md.lines.clone().any(&muted) {
+                    return view(wrapped(theme.muted, 0), plain);
+                }
                 let spans = styled(&vb.md.inlines, Style::new(), theme);
                 view(wrap(spans, width, 0), plain)
             }
@@ -268,17 +289,25 @@ impl DocView {
                         }
                         (None, None) => ("- ".to_string(), Style::new()),
                     };
+                    let item_muted = muted(item.line);
+                    let style = if item_muted { theme.muted } else { style };
                     let indent = "  ".repeat(item.depth);
                     let hang = indent.len() + glyph.len();
                     let mut spans =
                         vec![Span::raw(indent.clone()), Span::styled(glyph, style)];
                     spans.extend(styled(&item.inlines, Style::new(), theme));
+                    if item_muted {
+                        for span in &mut spans[1..] {
+                            span.style = theme.muted;
+                        }
+                    }
                     lines.extend(wrap(spans, width, hang));
                     for (line, marker) in &item.markers {
                         let style = match marker {
                             Marker::Answer => theme.answer,
                             Marker::Remark => theme.remark,
                         };
+                        let style = if muted(*line) { theme.muted } else { style };
                         let text = format!("{indent}    {}", src(*line).trim());
                         let hang = indent.len() + 8;
                         lines.extend(wrap(
@@ -313,7 +342,10 @@ impl DocView {
                     .md
                     .lines
                     .clone()
-                    .map(|n| Line::styled(src(n), style))
+                    .map(|n| {
+                        let style = if muted(n) { theme.muted } else { style };
+                        Line::styled(src(n), style)
+                    })
                     .collect();
                 view(lines, plain)
             }
@@ -456,9 +488,8 @@ impl AppComponent<Msg, NoUserEvent> for DocView {
             }
             Key::Char('[') => Some(Msg::JumpGroup(-1)),
             Key::Char(']') => Some(Msg::JumpGroup(1)),
-            Key::Enter | Key::Char('g') | Key::Char('c') => {
-                Some(Msg::ComposeCursor)
-            }
+            Key::Enter => Some(Msg::EditCursor),
+            Key::Char('g') | Key::Char('c') => Some(Msg::ComposeCursor),
             Key::Char('e') => Some(Msg::EditCursor),
             _ => None,
         }
@@ -686,7 +717,7 @@ mod tests {
             (Key::Char('s'), Some(Msg::JumpTo(Group::Specs))),
             (Key::Char('['), Some(Msg::JumpGroup(-1))),
             (Key::Char(']'), Some(Msg::JumpGroup(1))),
-            (Key::Enter, Some(Msg::ComposeCursor)),
+            (Key::Enter, Some(Msg::EditCursor)),
             (Key::Char('g'), Some(Msg::ComposeCursor)),
             (Key::Char('c'), Some(Msg::ComposeCursor)),
             (Key::Char('e'), Some(Msg::EditCursor)),

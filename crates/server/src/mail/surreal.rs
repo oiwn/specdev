@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use specdev_api::v1::{
+use specdev_api::routes::{
     InboxThread, Message, MessageView, ORCHESTRATOR, Thread, ThreadStatus,
     ThreadView,
 };
@@ -847,7 +847,7 @@ async fn finish<T>(
 mod tests {
     use super::*;
     use crate::testkit::scenario;
-    use specdev_api::v1::{MessageKind, valid_mail_id};
+    use specdev_api::routes::{MessageKind, valid_mail_id};
 
     #[test]
     fn rows_become_records_with_their_short_id() {

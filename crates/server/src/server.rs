@@ -29,7 +29,7 @@ const MAX_SOCKET_PATH: usize = 103;
 const HELP: &str = "\
 specdev-server [serve|--version]
 
-serve (default): serve the v1 API over the user-only Unix socket
+serve (default): serve the API over the user-only Unix socket
 
 Clients: the specdev CLI (`specdev service start|stop|status`, `specdev stats`,
 `specdev decide`, `specdev msg`, `specdev events`).
@@ -202,7 +202,7 @@ async fn serve() -> Result<()> {
     Ok(())
 }
 
-/// Ctrl-C, SIGTERM, or `POST /v1/shutdown` (which notifies `requested`).
+/// Ctrl-C, SIGTERM, or `POST /shutdown` (which notifies `requested`).
 async fn shutdown_signal(requested: std::sync::Arc<tokio::sync::Notify>) {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate =

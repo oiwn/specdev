@@ -151,9 +151,8 @@ fn status_decide_errors_and_clean_shutdown_without_a_key() {
         for _ in 0..2 {
             let server = &server;
             scope.spawn(move || {
-                let (status, body) = server.get("/v1/status", "");
+                let (status, body) = server.get("/status", "");
                 assert_eq!(status, 200);
-                assert_eq!(body["api"], "v1");
                 assert_eq!(body["model"]["state"], "absent");
                 assert_eq!(body["model"]["device"], "openrouter");
                 assert_eq!(body["decider"]["configured"], false);
@@ -165,14 +164,14 @@ fn status_decide_errors_and_clean_shutdown_without_a_key() {
     });
 
     let (status, _, body) =
-        server.call("POST", "/v1/decide", "", r#"{"state":"x","questions":{}}"#);
+        server.call("POST", "/decide", "", r#"{"state":"x","questions":{}}"#);
     assert_eq!((status, error_code(&body)), (422, "invalid_request"));
-    let (status, _, body) = server.call("POST", "/v1/decide", "", "{not json");
+    let (status, _, body) = server.call("POST", "/decide", "", "{not json");
     assert_eq!((status, error_code(&body)), (400, "bad_request"));
 
     let request = json!({"state": "context", "questions": {"q": {"type": "boolean", "instructions": "ready?"}}});
     let (status, _, body) =
-        server.call("POST", "/v1/decide", "", &request.to_string());
+        server.call("POST", "/decide", "", &request.to_string());
     assert_eq!((status, error_code(&body)), (503, "decider_unconfigured"));
     assert!(
         body["error"]["message"]
@@ -180,7 +179,7 @@ fn status_decide_errors_and_clean_shutdown_without_a_key() {
             .unwrap()
             .contains("OPENROUTER_API_KEY")
     );
-    let (_, body) = server.get("/v1/status", "");
+    let (_, body) = server.get("/status", "");
     assert_eq!(body["decider"]["configured"], false);
     assert!(body["decider"]["error"].is_null());
 
@@ -196,7 +195,7 @@ fn status_decide_errors_and_clean_shutdown_without_a_key() {
 fn health_without_store_settings_is_unconfigured() {
     let home = tempfile::TempDir::new().unwrap();
     let server = Server::start(home.path());
-    let (status, body) = server.get("/v1/health", "");
+    let (status, body) = server.get("/health", "");
     assert_eq!(status, 200);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert!(body["uptime_s"].is_u64());
@@ -216,7 +215,7 @@ fn health_loads_store_settings_from_the_home_env_file() {
     )
     .unwrap();
     let server = Server::start(home.path());
-    let (status, body) = server.get("/v1/health", "");
+    let (status, body) = server.get("/health", "");
     assert_eq!(status, 200);
     assert_eq!(body["store"]["state"], "error");
     let message = body["store"]["message"].as_str().unwrap();
@@ -249,36 +248,66 @@ fn project_routes_require_a_trusted_root_and_name_a_missing_store() {
     let missing = (503, "store_unconfigured");
     let patch = r#"{"name":"Renamed","status":"paused"}"#;
 
-    let (status, _, reply) = server.call("GET", "/v1/projects", "", "");
+    let (status, _, reply) = server.call("GET", "/projects", "", "");
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
     let other = home.path().join("other");
-    let (status, _, reply) =
-        server.call("GET", "/v1/projects", &for_root(&other), "");
+    let (status, _, reply) = server.call("GET", "/projects", &for_root(&other), "");
     assert_eq!((status, error_code(&reply)), (403, "untrusted"));
 
-    let (status, _, reply) =
-        server.call("GET", "/v1/projects", &for_root(&root), "");
+    let (status, _, reply) = server.call("GET", "/projects", &for_root(&root), "");
     assert_eq!((status, error_code(&reply)), missing);
     let (status, _, reply) =
-        server.call("GET", "/v1/projects/other", &for_root(&root), "");
+        server.call("GET", "/projects/other", &for_root(&root), "");
     assert_eq!((status, error_code(&reply)), missing);
     let (status, _, reply) =
-        server.call("POST", "/v1/projects/other/set", &for_root(&root), patch);
+        server.call("POST", "/projects/other/set", &for_root(&root), patch);
     assert_eq!((status, error_code(&reply)), missing);
 
     let (status, _, reply) =
-        server.call("POST", "/v1/projects/Bad/set", &for_root(&root), patch);
+        server.call("POST", "/projects/Bad/set", &for_root(&root), patch);
     assert_eq!((status, error_code(&reply)), (422, "invalid_request"));
     let (status, _, reply) =
-        server.call("POST", "/v1/projects/other/set", &for_root(&root), "{}");
+        server.call("POST", "/projects/other/set", &for_root(&root), "{}");
     assert_eq!((status, error_code(&reply)), (422, "invalid_request"));
-    let (status, _, reply) = server.call(
-        "POST",
-        "/v1/projects/other/set",
-        &for_root(&root),
-        "{not json",
-    );
+    let (status, _, reply) =
+        server.call("POST", "/projects/other/set", &for_root(&root), "{not json");
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+}
+
+/// Transfer routes require the trusted root. Only import raises the body
+/// limit, including when call logging buffers the request before extraction.
+#[test]
+fn transfer_routes_scope_identity_and_give_import_its_own_body_limit() {
+    let home = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    let server = Server::start_with(home.path(), &[("SPECDEV_CALL_LOG", "1")]);
+    let for_root = format!("specdev-root: {}\r\n", root.display());
+    let backup = json!({
+        "export": {"format": 1, "exported_at": 0, "projects": []}
+    })
+    .to_string();
+
+    let (status, _, reply) = server.call("GET", "/export", "", "");
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    let (status, _, reply) = server.call("GET", "/export", &for_root, "");
+    assert_eq!((status, error_code(&reply)), (503, "store_unconfigured"));
+    let (status, _, reply) = server.call("POST", "/import", "", &backup);
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+
+    let mut large = serde_json::from_str::<Value>(&backup).unwrap();
+    large["padding"] = json!("x".repeat(70 * 1024));
+    let (status, _, reply) =
+        server.call("POST", "/import", &for_root, &large.to_string());
+    assert_eq!((status, &reply["projects"]), (200, &json!([])), "{reply:?}");
+
+    // The call-log middleware still enforces 64 KiB everywhere else.
+    let large_decide = json!({
+        "state": "x".repeat(70 * 1024),
+        "questions": {}
+    })
+    .to_string();
+    let (status, _, reply) = server.call("POST", "/decide", "", &large_decide);
+    assert_eq!((status, error_code(&reply)), (413, "bad_request"));
 }
 
 /// The mail routes as far as a server without a store goes: the agent
@@ -298,7 +327,7 @@ fn mail_routes_check_the_caller_and_name_a_missing_store() {
 
     // The agent header is required and must be a valid name.
     let (status, _, reply) =
-        server.call("POST", "/v1/mail/send", &for_root(&root), body);
+        server.call("POST", "/mail/send", &for_root(&root), body);
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
     assert!(
         reply["error"]["message"]
@@ -307,25 +336,25 @@ fn mail_routes_check_the_caller_and_name_a_missing_store() {
             .contains("specdev-agent")
     );
     let (status, _, reply) =
-        server.call("POST", "/v1/mail/send", &agent(&root, "Coder"), body);
+        server.call("POST", "/mail/send", &agent(&root, "Coder"), body);
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
 
     // The project comes from the root header, as on every route.
     let other = home.path().join("other");
     let (status, _, reply) =
-        server.call("POST", "/v1/mail/send", &agent(&other, "orch"), body);
+        server.call("POST", "/mail/send", &agent(&other, "orch"), body);
     assert_eq!((status, error_code(&reply)), (403, "untrusted"));
     let (status, _, reply) =
-        server.call("POST", "/v1/mail/send", "specdev-agent: orch\r\n", body);
+        server.call("POST", "/mail/send", "specdev-agent: orch\r\n", body);
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
 
     // A malformed body or query is refused before the store is asked.
     let (status, _, reply) =
-        server.call("POST", "/v1/mail/send", &agent(&root, "orch"), "{not json");
+        server.call("POST", "/mail/send", &agent(&root, "orch"), "{not json");
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
     for query in ["wait=abc", "wait=1&wait=2", "last=3", "wait=99999999"] {
         let (status, reply) =
-            server.get(&format!("/v1/mail/inbox?{query}"), &agent(&root, "orch"));
+            server.get(&format!("/mail/inbox?{query}"), &agent(&root, "orch"));
         assert_eq!(
             (status, error_code(&reply)),
             (400, "bad_request"),
@@ -334,13 +363,13 @@ fn mail_routes_check_the_caller_and_name_a_missing_store() {
     }
 
     // An id that is no mail id is not found without a store.
-    let (status, reply) = server.get("/v1/mail/thread/nope", &agent(&root, "orch"));
+    let (status, reply) = server.get("/mail/thread/nope", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), (404, "not_found"));
 
     // With everything in place, each route says the store is missing.
     let missing = (503, "store_unconfigured");
     let (status, _, reply) =
-        server.call("POST", "/v1/mail/send", &agent(&root, "orch"), body);
+        server.call("POST", "/mail/send", &agent(&root, "orch"), body);
     assert_eq!((status, error_code(&reply)), missing);
     assert!(
         reply["error"]["message"]
@@ -348,24 +377,22 @@ fn mail_routes_check_the_caller_and_name_a_missing_store() {
             .unwrap()
             .contains("SURREALDB_HOST")
     );
-    let (status, reply) =
-        server.get("/v1/mail/message/mabcde", &agent(&root, "orch"));
+    let (status, reply) = server.get("/mail/message/mabcde", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), missing, "message");
-    let (status, reply) =
-        server.get("/v1/mail/thread/tabcde", &agent(&root, "orch"));
+    let (status, reply) = server.get("/mail/thread/tabcde", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), missing, "thread");
-    let (status, reply) = server.get("/v1/mail/inbox", &agent(&root, "orch"));
+    let (status, reply) = server.get("/mail/inbox", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), missing, "inbox");
     let (status, _, reply) = server.call(
         "POST",
-        "/v1/mail/close",
+        "/mail/close",
         &agent(&root, "orch"),
         r#"{"thread":"tabcde"}"#,
     );
     assert_eq!((status, error_code(&reply)), missing, "close");
 
     // Only the five mail routes exist.
-    let (status, reply) = server.get("/v1/mail/nope", &agent(&root, "orch"));
+    let (status, reply) = server.get("/mail/nope", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), (404, "not_found"));
 }
 
@@ -387,42 +414,40 @@ fn task_routes_require_a_trusted_root_and_name_a_missing_store() {
 
     let other = home.path().join("other");
     let (status, _, reply) =
-        server.call("POST", "/v1/tasks", &agent(&other, "orch"), body);
+        server.call("POST", "/tasks", &agent(&other, "orch"), body);
     assert_eq!((status, error_code(&reply)), (403, "untrusted"));
-    let (status, reply) = server.get("/v1/tasks/a234", &agent(&other, "orch"));
+    let (status, reply) = server.get("/tasks/a234", &agent(&other, "orch"));
     assert_eq!((status, error_code(&reply)), (403, "untrusted"));
     let (status, _, reply) =
-        server.call("POST", "/v1/tasks", "specdev-agent: orch\r\n", body);
+        server.call("POST", "/tasks", "specdev-agent: orch\r\n", body);
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
     let (status, _, reply) =
-        server.call("POST", "/v1/tasks", &agent(&root, "Orch"), body);
+        server.call("POST", "/tasks", &agent(&root, "Orch"), body);
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
     let (status, _, reply) =
-        server.call("POST", "/v1/tasks", &for_root(&root), "{not json");
+        server.call("POST", "/tasks", &for_root(&root), "{not json");
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
 
     // Tasks may be worked by the operator: no agent header is not an error.
-    let (status, _, reply) =
-        server.call("POST", "/v1/tasks", &for_root(&root), body);
+    let (status, _, reply) = server.call("POST", "/tasks", &for_root(&root), body);
     assert_eq!((status, error_code(&reply)), missing);
     let (status, _, reply) =
-        server.call("POST", "/v1/tasks", &agent(&root, "orch"), body);
+        server.call("POST", "/tasks", &agent(&root, "orch"), body);
     assert_eq!((status, error_code(&reply)), missing);
 
-    let (status, reply) = server.get("/v1/tasks/a234", &agent(&root, "orch"));
+    let (status, reply) = server.get("/tasks/a234", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), missing, "get");
     let (status, reply) =
-        server.get("/v1/tasks?status=draft&label=api", &agent(&root, "orch"));
+        server.get("/tasks?status=draft&label=api", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), missing, "list");
     let (status, reply) =
-        server.get("/v1/tasks/a234?fields=short", &agent(&root, "orch"));
+        server.get("/tasks/a234?fields=short", &agent(&root, "orch"));
     assert_eq!(
         (status, error_code(&reply)),
         (422, "invalid_request"),
         "projection"
     );
-    let (status, reply) =
-        server.get("/v1/tasks?status=nope", &agent(&root, "orch"));
+    let (status, reply) = server.get("/tasks?status=nope", &agent(&root, "orch"));
     assert_eq!(
         (status, error_code(&reply)),
         (422, "invalid_request"),
@@ -431,31 +456,25 @@ fn task_routes_require_a_trusted_root_and_name_a_missing_store() {
 
     for (path, request) in [
         (
-            "/v1/tasks/a234/set",
+            "/tasks/a234/set",
             r#"{"version":1,"patch":{"title":"Renamed"}}"#,
         ),
+        ("/tasks/a234/approve", r#"{"version":1,"note":"approved"}"#),
         (
-            "/v1/tasks/a234/approve",
-            r#"{"version":1,"note":"approved"}"#,
-        ),
-        (
-            "/v1/tasks/a234/scope",
+            "/tasks/a234/scope",
             r#"{"version":1,"add":["src"],"reason":"a new boundary"}"#,
         ),
         (
-            "/v1/tasks/a234/move",
+            "/tasks/a234/move",
             r#"{"version":1,"status":"in-progress","stage":"implement"}"#,
         ),
         (
-            "/v1/tasks/a234/move",
+            "/tasks/a234/move",
             r#"{"version":1,"status":"done","accept":"every criterion passes"}"#,
         ),
+        ("/tasks/a234/comment", r#"{"kind":"report","body":"done"}"#),
         (
-            "/v1/tasks/a234/comment",
-            r#"{"kind":"report","body":"done"}"#,
-        ),
-        (
-            "/v1/tasks/a234/link",
+            "/tasks/a234/link",
             r#"{"version":1,"to":"b234","kind":"relates"}"#,
         ),
     ] {
@@ -463,8 +482,7 @@ fn task_routes_require_a_trusted_root_and_name_a_missing_store() {
             server.call("POST", path, &agent(&root, "orch"), request);
         assert_eq!((status, error_code(&reply)), missing, "{path}");
     }
-    let (status, reply) =
-        server.get("/v1/tasks/a234/events", &agent(&root, "orch"));
+    let (status, reply) = server.get("/tasks/a234/events", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), missing, "events");
 }
 
@@ -488,7 +506,7 @@ fn a_mail_route_on_an_unreachable_store_keeps_the_password() {
     );
     let (status, _, reply) = server.call(
         "POST",
-        "/v1/mail/send",
+        "/mail/send",
         &headers,
         r#"{"to":"coder","subject":"Unit 2","body":"go"}"#,
     );
@@ -514,17 +532,17 @@ fn project_comes_from_root_header_and_trust_file() {
     let server = Server::start(home.path());
     let header = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
 
-    let (status, body) = server.get("/v1/status", &header(&root.join("src")));
+    let (status, body) = server.get("/status", &header(&root.join("src")));
     assert_eq!(status, 200);
     assert_eq!(body["project"]["name"], "proj");
     assert_eq!(body["project"]["root"], root.display().to_string());
     assert!(body["project_error"].is_null());
 
-    let (status, body) = server.get("/v1/project", &header(&root));
+    let (status, body) = server.get("/project", &header(&root));
     assert_eq!((status, body["name"].as_str()), (200, Some("proj")));
 
     let other = home.path().join("other");
-    let (status, body) = server.get("/v1/project", &header(&other));
+    let (status, body) = server.get("/project", &header(&other));
     assert_eq!((status, error_code(&body)), (403, "untrusted"));
     assert!(
         body["error"]["message"]
@@ -532,7 +550,7 @@ fn project_comes_from_root_header_and_trust_file() {
             .unwrap()
             .contains("run `specdev init` in")
     );
-    let (_, body) = server.get("/v1/status", &header(&other));
+    let (_, body) = server.get("/status", &header(&other));
     assert!(body["project"].is_null());
     assert!(
         body["project_error"]
@@ -541,7 +559,7 @@ fn project_comes_from_root_header_and_trust_file() {
             .contains("not trusted")
     );
 
-    let (status, body) = server.get("/v1/project", "");
+    let (status, body) = server.get("/project", "");
     assert_eq!((status, error_code(&body)), (400, "bad_request"));
 }
 
@@ -557,24 +575,24 @@ fn cache_records_projects_and_reset_drops_one() {
     std::fs::write(home.path().join("trusted.toml"), trust).unwrap();
     let server = Server::start(home.path());
     let header = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
-    let projects = || server.get("/v1/status", "").1["cache"]["projects"].clone();
+    let projects = || server.get("/status", "").1["cache"]["projects"].clone();
 
     assert_eq!(projects(), 0);
 
     // Resolving a project records it once, however often it is asked for.
-    server.get("/v1/status", &header(&roots[0]));
-    server.get("/v1/project", &header(&roots[0]));
-    server.get("/v1/project", &header(&roots[1]));
+    server.get("/status", &header(&roots[0]));
+    server.get("/project", &header(&roots[0]));
+    server.get("/project", &header(&roots[1]));
     assert_eq!(projects(), 2);
 
     let (status, _, body) =
-        server.call("POST", "/v1/project/reset", &header(&roots[0]), "");
+        server.call("POST", "/project/reset", &header(&roots[0]), "");
     assert_eq!((status, body["name"].as_str()), (200, Some("one")));
     assert_eq!(projects(), 1);
 
     let other = home.path().join("other");
     let (status, _, body) =
-        server.call("POST", "/v1/project/reset", &header(&other), "");
+        server.call("POST", "/project/reset", &header(&other), "");
     assert_eq!((status, error_code(&body)), (403, "untrusted"));
 }
 
@@ -603,10 +621,10 @@ fn code_stats_are_cached_per_file_and_follow_edits() {
     let stats = |dir: &Path, paths: Value| {
         let body = json!({ "paths": paths }).to_string();
         let (status, _, body) =
-            server.call("POST", "/v1/code/stats", &header(dir), &body);
+            server.call("POST", "/code/stats", &header(dir), &body);
         (status, body)
     };
-    let cache = || server.get("/v1/status", "").1["cache"].clone();
+    let cache = || server.get("/status", "").1["cache"].clone();
 
     // A directory walk: sorted, `target/` skipped, raw metrics only.
     let (status, body) = stats(&root, json!(["."]));
@@ -666,7 +684,7 @@ fn code_stats_are_cached_per_file_and_follow_edits() {
     assert_eq!((status, error_code(&body)), (403, "untrusted"));
 
     // Reset drops the project's files.
-    server.call("POST", "/v1/project/reset", &header(&root), "");
+    server.call("POST", "/project/reset", &header(&root), "");
     assert_eq!(cache()["files"], 0);
 }
 
@@ -674,7 +692,7 @@ fn code_stats_are_cached_per_file_and_follow_edits() {
 fn shutdown_route_stops_the_server_and_removes_the_socket() {
     let home = tempfile::TempDir::new().unwrap();
     let mut server = Server::start(home.path());
-    let (status, _, body) = server.call("POST", "/v1/shutdown", "", "");
+    let (status, _, body) = server.call("POST", "/shutdown", "", "");
     assert_eq!((status, &body["stopping"]), (200, &json!(true)));
     let mut child = server.child.take().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -689,7 +707,7 @@ fn shutdown_route_stops_the_server_and_removes_the_socket() {
     assert!(!server.socket.exists(), "shutdown removes the socket");
 }
 
-/// `POST /v1/events/reindex` needs no headers. Without store settings it
+/// `POST /events/reindex` needs no headers. Without store settings it
 /// names the missing store; on an unreachable one the store's error comes
 /// back without the password. The server keeps serving and shuts down
 /// cleanly either way, although its background reader fails the same way
@@ -698,7 +716,7 @@ fn shutdown_route_stops_the_server_and_removes_the_socket() {
 fn events_reindex_names_a_missing_or_unreachable_store_and_the_server_stays_up() {
     let home = tempfile::TempDir::new().unwrap();
     let mut server = Server::start(home.path());
-    let (status, _, reply) = server.call("POST", "/v1/events/reindex", "", "");
+    let (status, _, reply) = server.call("POST", "/events/reindex", "", "");
     assert_eq!((status, error_code(&reply)), (503, "store_unconfigured"));
     assert!(
         reply["error"]["message"]
@@ -706,7 +724,7 @@ fn events_reindex_names_a_missing_or_unreachable_store_and_the_server_stays_up()
             .unwrap()
             .contains("SURREALDB_HOST")
     );
-    assert_eq!(server.get("/v1/status", "").0, 200);
+    assert_eq!(server.get("/status", "").0, 200);
     server.terminate();
 
     let home = tempfile::TempDir::new().unwrap();
@@ -720,11 +738,11 @@ fn events_reindex_names_a_missing_or_unreachable_store_and_the_server_stays_up()
     )
     .unwrap();
     let mut server = Server::start(home.path());
-    let (status, _, reply) = server.call("POST", "/v1/events/reindex", "", "");
+    let (status, _, reply) = server.call("POST", "/events/reindex", "", "");
     assert_eq!((status, error_code(&reply)), (502, "store"));
     let message = reply["error"]["message"].as_str().unwrap();
     assert!(!message.contains("not-a-real-secret"), "{message}");
-    assert_eq!(server.get("/v1/status", "").0, 200);
+    assert_eq!(server.get("/status", "").0, 200);
     server.terminate();
 }
 
@@ -742,17 +760,13 @@ fn stale_socket_is_replaced_and_a_second_server_is_refused() {
     child.wait().unwrap();
     assert!(socket.exists());
     let server = Server::start(home.path());
-    assert_eq!(server.get("/v1/status", "").0, 200);
+    assert_eq!(server.get("/status", "").0, 200);
 
     let Output { status, stderr, .. } = command(home.path()).output().unwrap();
     assert!(!status.success());
     let stderr = String::from_utf8_lossy(&stderr);
     assert!(stderr.contains("already running"), "{stderr}");
-    assert_eq!(
-        server.get("/v1/status", "").0,
-        200,
-        "first server unaffected"
-    );
+    assert_eq!(server.get("/status", "").0, 200, "first server unaffected");
 }
 
 #[test]
@@ -814,7 +828,7 @@ fn servers_started_together_on_a_stale_socket_leave_exactly_one() {
         assert!(Instant::now() < deadline, "winner never listened");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(winner.get("/v1/status", "").0, 200);
+    assert_eq!(winner.get("/status", "").0, 200);
 }
 
 /// Call-log lines under `home`, waiting up to 2 s for `count` of them
@@ -843,25 +857,25 @@ fn requests_are_events_that_share_the_caller_s_request_and_session() {
     let home = tempfile::TempDir::new().unwrap();
     let server = Server::start(home.path());
     let headers = "specdev-session: s1\r\nspecdev-request: rabcdef2345\r\n";
-    assert_eq!(server.get("/v1/status", headers).0, 200);
-    let (status, _, _) = server.call("POST", "/v1/decide", "", "{not json");
+    assert_eq!(server.get("/status", headers).0, 200);
+    let (status, _, _) = server.call("POST", "/decide", "", "{not json");
     assert_eq!(status, 400);
 
     let log = call_log(home.path(), 2);
     assert_eq!(log.len(), 2, "{log:?}");
     let line = |path: &str| log.iter().find(|l| l["data"]["path"] == path).unwrap();
-    let status_line = line("/v1/status");
+    let status_line = line("/status");
     assert_eq!(status_line["source"], "server");
     assert_eq!(status_line["kind"], "server.request");
     assert_eq!(status_line["v"], 1);
     assert_eq!(
         status_line["data"],
-        json!({"method": "GET", "path": "/v1/status", "status": 200})
+        json!({"method": "GET", "path": "/status", "status": 200})
     );
     assert_eq!(status_line["session"], "s1");
     assert_eq!(status_line["request"], "rabcdef2345");
     assert_eq!(status_line["outcome"], "ok");
-    assert_eq!(status_line["summary"], "GET /v1/status");
+    assert_eq!(status_line["summary"], "GET /status");
     assert!(status_line["ms"].is_u64());
     assert!(
         status_line["id"].as_str().is_some_and(|id| id.len() == 24),
@@ -870,7 +884,7 @@ fn requests_are_events_that_share_the_caller_s_request_and_session() {
 
     // No request id sent: a fresh one, so the request's own events still
     // join. A failure carries its code, and the body stays out.
-    let decide = line("/v1/decide");
+    let decide = line("/decide");
     assert!(
         decide["request"]
             .as_str()
@@ -880,7 +894,7 @@ fn requests_are_events_that_share_the_caller_s_request_and_session() {
     assert_eq!(decide["outcome"], "refused");
     assert_eq!(decide["error_code"], "bad_request");
     assert_eq!(decide["data"]["body_bytes"], 9);
-    assert_eq!(decide["summary"], "POST /v1/decide → 400 bad_request");
+    assert_eq!(decide["summary"], "POST /decide → 400 bad_request");
     assert!(!decide.to_string().contains("not json"), "{decide}");
 }
 
@@ -902,17 +916,17 @@ fn mail_operations_are_events_that_hold_no_body() {
         "to": "coder", "subject": "a private subject", "body": "a private body",
     })
     .to_string();
-    let (status, _, reply) = server.call("POST", "/v1/mail/send", &headers, &body);
+    let (status, _, reply) = server.call("POST", "/mail/send", &headers, &body);
     assert_eq!((status, error_code(&reply)), (503, "store_unconfigured"));
     let (_, _, reply) = server.call(
         "POST",
-        "/v1/mail/send",
+        "/mail/send",
         &headers,
         r#"{"thread":"tabcde","to":"orch","kind":"note","body":"x"}"#,
     );
     assert_eq!(error_code(&reply), "store_unconfigured");
     let (_, _, reply) =
-        server.call("POST", "/v1/mail/close", &headers, r#"{"thread":"tabcde"}"#);
+        server.call("POST", "/mail/close", &headers, r#"{"thread":"tabcde"}"#);
     assert_eq!(error_code(&reply), "store_unconfigured");
 
     let log = call_log(home.path(), 6);
@@ -931,11 +945,11 @@ fn mail_operations_are_events_that_hold_no_body() {
     assert_eq!(requests.len(), 3, "{log:?}");
     assert_eq!(
         requests[0]["data"],
-        json!({"method": "POST", "path": "/v1/mail/send", "status": 503, "body_bytes": body.len()})
+        json!({"method": "POST", "path": "/mail/send", "status": 503, "body_bytes": body.len()})
     );
     assert_eq!(
         requests[0]["summary"],
-        "POST /v1/mail/send → 503 store_unconfigured"
+        "POST /mail/send → 503 store_unconfigured"
     );
 
     // One event per operation, with lengths where prose was asked for.
@@ -967,7 +981,7 @@ fn mail_operations_are_events_that_hold_no_body() {
 fn call_log_off_writes_nothing() {
     let home = tempfile::TempDir::new().unwrap();
     let server = Server::start_with(home.path(), &[("SPECDEV_CALL_LOG", "0")]);
-    assert_eq!(server.get("/v1/status", "").0, 200);
+    assert_eq!(server.get("/status", "").0, 200);
     std::thread::sleep(Duration::from_millis(200));
     assert!(!home.path().join("logs").exists());
 }

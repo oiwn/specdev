@@ -1,5 +1,5 @@
-//! The `/v1` routes. Every error is an HTTP status plus
-//! `{"error": {"code", "message"}}` (see `specdev_api::v1::code`).
+//! The HTTP routes. Every error is an HTTP status plus
+//! `{"error": {"code", "message"}}` (see `specdev_api::routes::code`).
 
 use std::collections::HashSet;
 use std::ops::Deref;
@@ -16,22 +16,24 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 use specdev_api::calllog;
+use specdev_api::export::{Export, ImportRequest, ImportResponse};
 use specdev_api::project::{Project as StoredProject, ProjectList, ProjectPatch};
+use specdev_api::routes::{
+    self, CloseRequest, DecideRequest, ErrorBody, ErrorDetail, Inbox, MessageView,
+    Reindex, SendRequest, Sent, ThreadView, code,
+};
 use specdev_api::task::{
     ApproveRequest, CommentRequest, LinkRequest, ListQuery, MoveRequest, NewTask,
     ScopeRequest, SetRequest, Task, TaskEvent, TaskEvents, TaskList,
 };
 use specdev_api::trust::{self, IdentityError, Project};
-use specdev_api::v1::{
-    self, CloseRequest, DecideRequest, ErrorBody, ErrorDetail, Inbox, MessageView,
-    Reindex, SendRequest, Sent, ThreadView, code,
-};
 use tokio::sync::{Mutex, Notify};
 
 use crate::code::CodeError;
 use crate::database::Database;
 use crate::decide::DecideError;
 use crate::events::{EventError, Reader};
+use crate::export::{TransferError, export_store, import_store};
 use crate::mail::{
     Caller, MailError, MailRepo, NewThread, Post, check_message_id, check_name,
     check_new_thread, check_post_input, check_thread_id,
@@ -49,6 +51,9 @@ use crate::worker::Inference;
 
 /// Request bodies above this are refused before parsing.
 const BODY_LIMIT: usize = 65_536;
+/// A portable backup may contain hundreds of task bodies. Only `/import`
+/// gets this larger limit; every other route keeps [`BODY_LIMIT`].
+const IMPORT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 /// How often a waiting inbox asks the store again.
 const INBOX_RECHECK: Duration = Duration::from_secs(1);
@@ -70,7 +75,7 @@ pub struct App {
     /// Telemetry: the background reader of the event logs, and the rebuild.
     pub events: Arc<Reader>,
     pub started: Instant,
-    /// Notified by `POST /v1/shutdown`; `serve` waits on it.
+    /// Notified by `POST /shutdown`; `serve` waits on it.
     pub shutdown: Arc<Notify>,
 }
 
@@ -90,31 +95,36 @@ impl App {
 
 pub fn router(app: App) -> Router {
     Router::new()
-        .route(v1::STATUS, get(status))
-        .route(v1::HEALTH, get(health))
-        .route(v1::PROJECT, get(project))
-        .route(v1::PROJECT_RESET, post(reset))
-        .route(v1::PROJECTS, get(project_list))
-        .route(v1::PROJECT_RECORD, get(project_get))
-        .route(v1::PROJECT_SET, post(project_set))
-        .route(v1::DECIDE, post(decide))
-        .route(v1::CODE_STATS, post(code_stats))
-        .route(v1::MAIL_SEND, post(mail_send))
-        .route(v1::MAIL_MESSAGE, get(mail_message))
-        .route(v1::MAIL_THREAD, get(mail_thread))
-        .route(v1::MAIL_INBOX, get(mail_inbox))
-        .route(v1::MAIL_CLOSE, post(mail_close))
-        .route(v1::TASKS, post(task_create).get(task_list))
-        .route(v1::TASK, get(task_get))
-        .route(v1::TASK_SET, post(task_set))
-        .route(v1::TASK_APPROVE, post(task_approve))
-        .route(v1::TASK_SCOPE, post(task_scope))
-        .route(v1::TASK_MOVE, post(task_move))
-        .route(v1::TASK_COMMENT, post(task_comment))
-        .route(v1::TASK_EVENTS, get(task_history))
-        .route(v1::TASK_LINK, post(task_link))
-        .route(v1::EVENTS_REINDEX, post(events_reindex))
-        .route(v1::SHUTDOWN, post(shutdown))
+        .route(routes::STATUS, get(status))
+        .route(routes::HEALTH, get(health))
+        .route(routes::PROJECT, get(project))
+        .route(routes::PROJECT_RESET, post(reset))
+        .route(routes::PROJECTS, get(project_list))
+        .route(routes::PROJECT_RECORD, get(project_get))
+        .route(routes::PROJECT_SET, post(project_set))
+        .route(routes::DECIDE, post(decide))
+        .route(routes::CODE_STATS, post(code_stats))
+        .route(routes::MAIL_SEND, post(mail_send))
+        .route(routes::MAIL_MESSAGE, get(mail_message))
+        .route(routes::MAIL_THREAD, get(mail_thread))
+        .route(routes::MAIL_INBOX, get(mail_inbox))
+        .route(routes::MAIL_CLOSE, post(mail_close))
+        .route(routes::TASKS, post(task_create).get(task_list))
+        .route(routes::TASK, get(task_get))
+        .route(routes::TASK_SET, post(task_set))
+        .route(routes::TASK_APPROVE, post(task_approve))
+        .route(routes::TASK_SCOPE, post(task_scope))
+        .route(routes::TASK_MOVE, post(task_move))
+        .route(routes::TASK_COMMENT, post(task_comment))
+        .route(routes::TASK_EVENTS, get(task_history))
+        .route(routes::TASK_LINK, post(task_link))
+        .route(routes::EVENTS_REINDEX, post(events_reindex))
+        .route(routes::EXPORT, get(export_route))
+        .route(
+            routes::IMPORT,
+            post(import_route).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT)),
+        )
+        .route(routes::SHUTDOWN, post(shutdown))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn(log))
@@ -343,6 +353,23 @@ impl From<ProjectError> for MailError {
     }
 }
 
+impl From<TransferError> for ApiError {
+    fn from(error: TransferError) -> Self {
+        let message = error.to_string();
+        let (status, code) = match error {
+            TransferError::Format(_) | TransferError::Invalid(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            }
+            TransferError::Conflict(_) => (StatusCode::CONFLICT, code::CONFLICT),
+            TransferError::Unconfigured => {
+                (StatusCode::SERVICE_UNAVAILABLE, code::STORE_UNCONFIGURED)
+            }
+            TransferError::Store(_) => (StatusCode::BAD_GATEWAY, code::STORE),
+        };
+        Self::new(status, code, message)
+    }
+}
+
 impl From<EventError> for ApiError {
     fn from(error: EventError) -> Self {
         let message = error.to_string();
@@ -374,7 +401,7 @@ fn agent(headers: &HeaderMap) -> Result<String, ApiError> {
             "missing specdev-agent header; call the server through the specdev CLI with --as <name> or SPECDEV_AGENT",
         ));
     };
-    if !v1::valid_agent(&name) {
+    if !routes::valid_agent(&name) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             code::BAD_REQUEST,
@@ -412,7 +439,7 @@ fn mail_caller(app: &App, headers: &HeaderMap) -> Result<Identity, ApiError> {
 fn task_actor(headers: &HeaderMap) -> Result<String, ApiError> {
     let actor = header_text(headers, specdev_api::AGENT_HEADER)
         .unwrap_or_else(|| specdev_api::event::OPERATOR.to_string());
-    if !v1::valid_agent(&actor) {
+    if !routes::valid_agent(&actor) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             code::BAD_REQUEST,
@@ -451,6 +478,30 @@ fn task_identity(
     headers: &HeaderMap,
 ) -> Result<(Project, String), ApiError> {
     Ok((known_project(app, headers)?, task_actor(headers)?))
+}
+
+/// `GET /export` includes every project only for `?all=true`. The closed
+/// query vocabulary catches a typo that would otherwise widen a backup.
+fn export_all_param(query: Option<&str>) -> Result<bool, ApiError> {
+    let mut all = None;
+    for (name, value) in query_pairs(query)? {
+        if name != "all" {
+            return Err(bad_query(format!(
+                "unknown query parameter `{name}`; export takes `all` only"
+            )));
+        }
+        if all.is_some() {
+            return Err(bad_query("`all` is given more than once"));
+        }
+        all = Some(match value.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => {
+                return Err(bad_query("`all` must be `true` or `false`"));
+            }
+        });
+    }
+    Ok(all.unwrap_or(false))
 }
 
 /// `?fields=a,b` on a task read. Unknown query parameters are refused rather
@@ -654,7 +705,10 @@ fn known_project(app: &App, headers: &HeaderMap) -> Result<Project, IdentityErro
 
 /// Status never fails on identity: it reports the project or why there is
 /// none, so the CLI can show both.
-async fn status(State(app): State<App>, headers: HeaderMap) -> Json<v1::Status> {
+async fn status(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Json<routes::Status> {
     let (project, project_error) = match headers.get(specdev_api::ROOT_HEADER) {
         None => (None, None),
         Some(_) => match known_project(&app, &headers) {
@@ -662,9 +716,8 @@ async fn status(State(app): State<App>, headers: HeaderMap) -> Json<v1::Status> 
             Err(error) => (None, Some(error.to_string())),
         },
     };
-    Json(v1::Status {
+    Json(routes::Status {
         version: env!("CARGO_PKG_VERSION").into(),
-        api: v1::API.into(),
         model: app.inference.model(),
         decider: Some(app.inference.decider()),
         queue: app.inference.queue(),
@@ -676,8 +729,8 @@ async fn status(State(app): State<App>, headers: HeaderMap) -> Json<v1::Status> 
 
 /// Server liveness plus a real round trip to the task store. Store failures
 /// are data in a 200 response so one call always reports both components.
-async fn health(State(app): State<App>) -> Json<v1::Health> {
-    Json(v1::Health {
+async fn health(State(app): State<App>) -> Json<routes::Health> {
+    Json(routes::Health {
         version: env!("CARGO_PKG_VERSION").into(),
         uptime_s: app.started.elapsed().as_secs(),
         store: app.database.health().await,
@@ -702,7 +755,7 @@ async fn reset(
     Ok(Json(project))
 }
 
-/// `GET /v1/projects`: every stored project. The trusted root is ensured
+/// `GET /projects`: every stored project. The trusted root is ensured
 /// before the first project-store request in this process.
 async fn project_list(
     State(app): State<App>,
@@ -712,7 +765,7 @@ async fn project_list(
     Ok(Json(list_projects(&app, &project.id).await?))
 }
 
-/// `GET /v1/projects/{slug}`: any stored project, not only the caller's.
+/// `GET /projects/{slug}`: any stored project, not only the caller's.
 async fn project_get(
     State(app): State<App>,
     Path(slug): Path<String>,
@@ -722,7 +775,7 @@ async fn project_get(
     Ok(Json(get_project(&app, &project.id, &slug).await?))
 }
 
-/// `POST /v1/projects/{slug}/set`: patch editable project metadata.
+/// `POST /projects/{slug}/set`: patch editable project metadata.
 async fn project_set(
     State(app): State<App>,
     Path(slug): Path<String>,
@@ -763,10 +816,47 @@ async fn set_project(
     Ok(app.projects.update(slug, patch).await?)
 }
 
+/// `GET /export`: the caller's project by default, every project only when
+/// the trusted caller explicitly asks for `?all=true`.
+async fn export_route(
+    State(app): State<App>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<Export>, ApiError> {
+    let project = known_project(&app, &headers)?;
+    let all = export_all_param(uri.query())?;
+    export_scope(&app, &project.id, all).await
+}
+
+/// The route operation once identity is resolved. Keeping this separate lets
+/// the scenario test the same scoping path without process-global trust state.
+async fn export_scope(
+    app: &App,
+    project: &str,
+    all: bool,
+) -> Result<Json<Export>, ApiError> {
+    app.ensure_project(project).await?;
+    Ok(Json(
+        export_store(&app.database, (!all).then_some(project)).await?,
+    ))
+}
+
+/// `POST /import`: restore a portable backup. Identity is required, but the
+/// caller's project is not ensured: a dry run must not create even that row.
+async fn import_route(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Result<Json<ImportRequest>, JsonRejection>,
+) -> Result<Json<ImportResponse>, ApiError> {
+    known_project(&app, &headers)?;
+    let Json(request) = body?;
+    Ok(Json(import_store(&app.database, &request).await?))
+}
+
 async fn decide(
     State(app): State<App>,
     body: Result<Json<DecideRequest>, JsonRejection>,
-) -> Result<Json<v1::DecideResponse>, ApiError> {
+) -> Result<Json<routes::DecideResponse>, ApiError> {
     let Json(request) = body?;
     Ok(Json(app.inference.decide(request).await?))
 }
@@ -776,8 +866,8 @@ async fn decide(
 async fn code_stats(
     State(app): State<App>,
     headers: HeaderMap,
-    body: Result<Json<v1::CodeStatsRequest>, JsonRejection>,
-) -> Result<Json<v1::CodeStats>, ApiError> {
+    body: Result<Json<routes::CodeStatsRequest>, JsonRejection>,
+) -> Result<Json<routes::CodeStats>, ApiError> {
     let project = known_project(&app, &headers)?;
     let Json(request) = body?;
     // `known_project` accepted the header, so it is present and valid.
@@ -790,13 +880,13 @@ async fn code_stats(
 
 /// Stop the server gracefully: this reply and requests in flight finish
 /// first. Anyone who can reach the user-only socket may ask.
-async fn shutdown(State(app): State<App>) -> Json<v1::Shutdown> {
+async fn shutdown(State(app): State<App>) -> Json<routes::Shutdown> {
     tracing::info!("shutdown requested");
     app.shutdown.notify_one();
-    Json(v1::Shutdown { stopping: true })
+    Json(routes::Shutdown { stopping: true })
 }
 
-/// `POST /v1/mail/send`: a new thread, or a message into an existing one.
+/// `POST /mail/send`: a new thread, or a message into an existing one.
 async fn mail_send(
     State(app): State<App>,
     headers: HeaderMap,
@@ -808,7 +898,7 @@ async fn mail_send(
     Ok(Json(send(&app, &trace, caller.caller(), request).await?))
 }
 
-/// `GET /v1/mail/message/{id}`: the message, then seen for the reader.
+/// `GET /mail/message/{id}`: the message, then seen for the reader.
 async fn mail_message(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -819,7 +909,7 @@ async fn mail_message(
     Ok(Json(show(&app, &trace, who.caller(), &id).await?))
 }
 
-/// `GET /v1/mail/thread/{id}`: the thread with what was unseen, then the
+/// `GET /mail/thread/{id}`: the thread with what was unseen, then the
 /// whole thread seen for the reader.
 async fn mail_thread(
     State(app): State<App>,
@@ -831,7 +921,7 @@ async fn mail_thread(
     Ok(Json(read_thread(&app, &trace, who.caller(), &id).await?))
 }
 
-/// `GET /v1/mail/inbox`: open threads with unseen messages. With the query
+/// `GET /mail/inbox`: open threads with unseen messages. With the query
 /// `wait=<secs>`, the store is asked again every second until something
 /// arrives, the wait ends, or the server shuts down; the decide deadline
 /// never bounds it.
@@ -842,23 +932,23 @@ async fn mail_inbox(
 ) -> Result<Json<Inbox>, ApiError> {
     let who = mail_caller(&app, &headers)?;
     let wait = wait_param(uri.query())?;
-    if wait > v1::MAX_WAIT {
+    if wait > routes::MAX_WAIT {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             code::BAD_REQUEST,
-            format!("wait must be 0..={} seconds", v1::MAX_WAIT),
+            format!("wait must be 0..={} seconds", routes::MAX_WAIT),
         ));
     }
     Ok(Json(poll_inbox(&app, who.caller(), wait).await?))
 }
 
-/// `POST /v1/mail/close`: `orch` only.
+/// `POST /mail/close`: `orch` only.
 async fn mail_close(
     State(app): State<App>,
     headers: HeaderMap,
     Extension(trace): Extension<Trace>,
     body: Result<Json<CloseRequest>, JsonRejection>,
-) -> Result<Json<v1::Thread>, ApiError> {
+) -> Result<Json<routes::Thread>, ApiError> {
     let who = mail_caller(&app, &headers)?;
     let Json(request) = body?;
     Ok(Json(
@@ -866,7 +956,7 @@ async fn mail_close(
     ))
 }
 
-/// What `POST /v1/mail/send` does, once the caller is known. A message into
+/// What `POST /mail/send` does, once the caller is known. A message into
 /// an existing thread carries no subject or task. Each operation leaves one
 /// event, built from what was asked and what came back.
 async fn send(
@@ -930,7 +1020,7 @@ async fn send(
     })
 }
 
-/// What `GET /v1/mail/message/{id}` does: the message, then seen.
+/// What `GET /mail/message/{id}` does: the message, then seen.
 async fn show(
     app: &App,
     trace: &Trace,
@@ -949,7 +1039,7 @@ async fn show(
     Ok(view)
 }
 
-/// What `GET /v1/mail/thread/{id}` does: the thread with what was unseen,
+/// What `GET /mail/thread/{id}` does: the thread with what was unseen,
 /// then the whole thread seen.
 async fn read_thread(
     app: &App,
@@ -970,7 +1060,7 @@ async fn read_thread(
     Ok(view)
 }
 
-/// What `GET /v1/mail/inbox` does: ask until something new arrives, `wait`
+/// What `GET /mail/inbox` does: ask until something new arrives, `wait`
 /// seconds pass, or the server shuts down (which ends the poll at once).
 async fn poll_inbox(
     app: &App,
@@ -996,13 +1086,13 @@ async fn poll_inbox(
     Ok(Inbox { threads })
 }
 
-/// What `POST /v1/mail/close` does.
+/// What `POST /mail/close` does.
 async fn close_thread(
     app: &App,
     trace: &Trace,
     caller: Caller<'_>,
     thread: &str,
-) -> Result<v1::Thread, ApiError> {
+) -> Result<routes::Thread, ApiError> {
     Ok(trace
         .recorded(
             async {
@@ -1016,7 +1106,7 @@ async fn close_thread(
         .await?)
 }
 
-/// `POST /v1/tasks`: create a draft in the trusted project.
+/// `POST /tasks`: create a draft in the trusted project.
 async fn task_create(
     State(app): State<App>,
     headers: HeaderMap,
@@ -1032,7 +1122,7 @@ async fn task_create(
     Ok(Json(create_task(&app, &trace, caller, request).await?))
 }
 
-/// `GET /v1/tasks`: tasks matching all supplied filters.
+/// `GET /tasks`: tasks matching all supplied filters.
 async fn task_list(
     State(app): State<App>,
     headers: HeaderMap,
@@ -1045,7 +1135,7 @@ async fn task_list(
     }))
 }
 
-/// `GET /v1/tasks/{id}`: the task and its links, optionally projected.
+/// `GET /tasks/{id}`: the task and its links, optionally projected.
 async fn task_get(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -1059,7 +1149,7 @@ async fn task_get(
     ))
 }
 
-/// `POST /v1/tasks/{id}/set`: patch fields at the supplied version.
+/// `POST /tasks/{id}/set`: patch fields at the supplied version.
 async fn task_set(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -1076,7 +1166,7 @@ async fn task_set(
     Ok(Json(set_fields(&app, &trace, caller, &id, request).await?))
 }
 
-/// `POST /v1/tasks/{id}/approve`: record a draft approval note at the
+/// `POST /tasks/{id}/approve`: record a draft approval note at the
 /// supplied version.
 async fn task_approve(
     State(app): State<App>,
@@ -1096,7 +1186,7 @@ async fn task_approve(
     ))
 }
 
-/// `POST /v1/tasks/{id}/scope`: change implementation scope with a reason at
+/// `POST /tasks/{id}/scope`: change implementation scope with a reason at
 /// the supplied version.
 async fn task_scope(
     State(app): State<App>,
@@ -1116,7 +1206,7 @@ async fn task_scope(
     ))
 }
 
-/// `POST /v1/tasks/{id}/move`: change status and stage at the supplied
+/// `POST /tasks/{id}/move`: change status and stage at the supplied
 /// version.
 async fn task_move(
     State(app): State<App>,
@@ -1134,7 +1224,7 @@ async fn task_move(
     Ok(Json(transition(&app, &trace, caller, &id, request).await?))
 }
 
-/// `POST /v1/tasks/{id}/comment`: append a human-readable history entry.
+/// `POST /tasks/{id}/comment`: append a human-readable history entry.
 async fn task_comment(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -1151,7 +1241,7 @@ async fn task_comment(
     Ok(Json(add_comment(&app, &trace, caller, &id, request).await?))
 }
 
-/// `GET /v1/tasks/{id}/events`: the task's history, oldest first.
+/// `GET /tasks/{id}/events`: the task's history, oldest first.
 async fn task_history(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -1163,7 +1253,7 @@ async fn task_history(
     }))
 }
 
-/// `POST /v1/tasks/{id}/link`: add or remove a directed link. The repository
+/// `POST /tasks/{id}/link`: add or remove a directed link. The repository
 /// returns the updated source task, not a view.
 async fn task_link(
     State(app): State<App>,
@@ -1390,7 +1480,7 @@ async fn change_link(
         .await?)
 }
 
-/// `POST /v1/events/reindex`: rebuild the event table from the JSONL
+/// `POST /events/reindex`: rebuild the event table from the JSONL
 /// files. Anyone who can reach the user-only socket may ask: the table is
 /// a copy of the files, and rebuilding it changes no result.
 async fn events_reindex(State(app): State<App>) -> Result<Json<Reindex>, ApiError> {
@@ -1420,6 +1510,12 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 async fn log(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let body_limit = if method == axum::http::Method::POST && path == routes::IMPORT
+    {
+        IMPORT_BODY_LIMIT
+    } else {
+        BODY_LIMIT
+    };
     let logging = calllog::enabled();
     let trace = if logging {
         Trace::start(request.headers())
@@ -1430,11 +1526,11 @@ async fn log(request: Request, next: Next) -> Response {
 
     let (mut request, body_bytes) = if logging {
         let (parts, body) = request.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, BODY_LIMIT).await else {
+        let Ok(bytes) = axum::body::to_bytes(body, body_limit).await else {
             return ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 code::BAD_REQUEST,
-                format!("request body exceeds {BODY_LIMIT} bytes"),
+                format!("request body exceeds {body_limit} bytes"),
             )
             .into_response();
         };
@@ -1485,12 +1581,12 @@ mod tests {
     use axum::http::HeaderValue;
     use serde_json::json;
     use specdev_api::event::{Kind as TelemetryKind, Outcome};
+    use specdev_api::routes::{MessageKind, ThreadStatus};
     use specdev_api::task::{
         ApproveRequest, CommentRequest, EventKind, Kind, LinkKind, LinkRequest,
         ListQuery, MoveRequest, NewTask, Priority, Risk, ScopeRequest, SetRequest,
         Stage, Status, TaskPatch,
     };
-    use specdev_api::v1::{MessageKind, ThreadStatus};
     use surrealdb::Surreal;
     use surrealdb::engine::any::Any;
 
@@ -1634,6 +1730,7 @@ mod tests {
         );
         let db: Surreal<Any> = crate::testkit::memory_db(&schema).await;
         let mut app = app(Arc::new(SurrealMail::on(db.clone()))).await;
+        app.database = Database::memory(db.clone());
         app.projects = Arc::new(SurrealProjects::on(db.clone()));
         app.tasks = Arc::new(SurrealTasks::on(db.clone()));
         (app, db)
@@ -1854,6 +1951,55 @@ mod tests {
                 (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
             );
         });
+    }
+
+    #[test]
+    fn export_route_without_all_returns_only_the_callers_project() {
+        scenario(async {
+            let (app, _) = memory_app_and_db().await;
+            app.projects.ensure("caller", "Caller").await.unwrap();
+            app.projects.ensure("other", "Other").await.unwrap();
+            app.tasks
+                .create("caller", "orch", task_new("Caller task", "api"))
+                .await
+                .unwrap();
+            app.tasks
+                .create("other", "orch", task_new("Other task", "api"))
+                .await
+                .unwrap();
+
+            let scoped = export_scope(&app, "caller", false).await.unwrap().0;
+            assert_eq!(scoped.projects.len(), 1);
+            assert_eq!(scoped.projects[0].project.slug, "caller");
+            assert_eq!(scoped.projects[0].tasks.len(), 1);
+            assert_eq!(scoped.projects[0].tasks[0].task.title, "Caller task");
+
+            let all = export_scope(&app, "caller", true).await.unwrap().0;
+            assert_eq!(
+                all.projects
+                    .iter()
+                    .map(|project| project.project.slug.as_str())
+                    .collect::<Vec<_>>(),
+                ["caller", "other"]
+            );
+        });
+    }
+
+    #[test]
+    fn export_query_is_closed_and_defaults_to_the_callers_project() {
+        assert!(!export_all_param(None).unwrap());
+        assert!(!export_all_param(Some("all=false")).unwrap());
+        assert!(export_all_param(Some("all=true")).unwrap());
+        for query in [
+            "all",
+            "all=yes",
+            "all=1",
+            "all=true&all=false",
+            "projects=all",
+        ] {
+            let error = export_all_param(Some(query)).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{query}");
+        }
     }
 
     #[test]

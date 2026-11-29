@@ -342,7 +342,7 @@ pub struct Link {
     pub kind: LinkKind,
 }
 
-/// `POST /v1/tasks`: create a task. The server assigns its id, project,
+/// `POST /tasks`: create a task. The server assigns its id, project,
 /// initial status, timestamps, and version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewTask {
@@ -375,7 +375,7 @@ pub struct NewTask {
     pub acceptance: String,
 }
 
-/// `GET /v1/tasks`: filters are combined with AND. Omitted filters match
+/// `GET /tasks`: filters are combined with AND. Omitted filters match
 /// every task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListQuery {
@@ -433,14 +433,14 @@ pub struct TaskPatch {
     pub summary: Option<String>,
 }
 
-/// `POST /v1/tasks/{id}/set`: apply a patch if `version` is current.
+/// `POST /tasks/{id}/set`: apply a patch if `version` is current.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetRequest {
     pub version: u64,
     pub patch: TaskPatch,
 }
 
-/// `POST /v1/tasks/{id}/approve`: record the draft approval note if `version`
+/// `POST /tasks/{id}/approve`: record the draft approval note if `version`
 /// is current.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApproveRequest {
@@ -449,7 +449,7 @@ pub struct ApproveRequest {
     pub note: String,
 }
 
-/// `POST /v1/tasks/{id}/scope`: add and remove project-relative paths if
+/// `POST /tasks/{id}/scope`: add and remove project-relative paths if
 /// `version` is current, recording why the approved implementation changed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScopeRequest {
@@ -461,7 +461,7 @@ pub struct ScopeRequest {
     pub reason: String,
 }
 
-/// `POST /v1/tasks/{id}/move`: change status and optionally the active
+/// `POST /tasks/{id}/move`: change status and optionally the active
 /// stage if `version` is current.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MoveRequest {
@@ -483,7 +483,7 @@ pub struct MoveRequest {
     pub accept: Option<String>,
 }
 
-/// `POST /v1/tasks/{id}/comment`: append a human-readable event. Only
+/// `POST /tasks/{id}/comment`: append a human-readable event. Only
 /// kinds for which [`EventKind::is_comment`] is true are accepted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommentRequest {
@@ -492,7 +492,7 @@ pub struct CommentRequest {
     pub body: String,
 }
 
-/// `POST /v1/tasks/{id}/link`: add or remove a link if `version` is
+/// `POST /tasks/{id}/link`: add or remove a link if `version` is
 /// current.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinkRequest {
@@ -504,19 +504,19 @@ pub struct LinkRequest {
     pub remove: bool,
 }
 
-/// `GET /v1/tasks`: the matching tasks.
+/// `GET /tasks`: the matching tasks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskList {
     pub tasks: Vec<Task>,
 }
 
-/// `GET /v1/tasks/{id}/events`: the task's history.
+/// `GET /tasks/{id}/events`: the task's history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskEvents {
     pub events: Vec<TaskEvent>,
 }
 
-/// `GET /v1/tasks/{id}`: the task and its directed links.
+/// `GET /tasks/{id}`: the task and its directed links.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskView {
     pub task: Task,

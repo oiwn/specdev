@@ -19,11 +19,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use specdev_api::task::valid_task_id;
-use specdev_api::v1::{
+use specdev_api::routes::{
     self, InboxThread, MAX_BODY, MAX_SUBJECT, Message, MessageKind, ORCHESTRATOR,
     Thread, ThreadStatus,
 };
+use specdev_api::task::valid_task_id;
 
 pub use surreal::SurrealMail;
 
@@ -108,7 +108,7 @@ pub trait MailRepo: Send + Sync {
         &'a self,
         caller: Caller<'a>,
         id: &'a str,
-    ) -> BoxFuture<'a, Result<v1::MessageView, MailError>>;
+    ) -> BoxFuture<'a, Result<routes::MessageView, MailError>>;
 
     /// The thread, its messages oldest first, and the ids the caller had
     /// not seen.
@@ -116,7 +116,7 @@ pub trait MailRepo: Send + Sync {
         &'a self,
         caller: Caller<'a>,
         id: &'a str,
-    ) -> BoxFuture<'a, Result<v1::ThreadView, MailError>>;
+    ) -> BoxFuture<'a, Result<routes::ThreadView, MailError>>;
 
     /// Open threads with messages the caller hasn't seen, newest activity
     /// first.
@@ -246,7 +246,7 @@ pub(crate) fn qualify_address(
     address: &str,
     what: &str,
 ) -> Result<String, MailError> {
-    if !v1::valid_address(address) {
+    if !routes::valid_address(address) {
         return Err(MailError::Invalid(format!(
             "{what} is not a valid address ({address:?}): use name or name@slug, with a name matching [a-z0-9-]{{1,32}} and a slug matching [a-z0-9-]{{1,32}} without edge hyphens"
         )));
@@ -272,7 +272,7 @@ pub(crate) fn hidden(what: &str, id: &str) -> MailError {
 }
 
 pub(crate) fn check_name(name: &str, what: &str) -> Result<(), MailError> {
-    if v1::valid_agent(name) {
+    if routes::valid_agent(name) {
         Ok(())
     } else {
         Err(MailError::Invalid(format!(
@@ -308,7 +308,7 @@ fn check_length(text: &str, what: &str) -> Result<(), MailError> {
 }
 
 pub(crate) fn check_thread_id(id: &str) -> Result<(), MailError> {
-    if v1::valid_mail_id('t', id) {
+    if routes::valid_mail_id('t', id) {
         Ok(())
     } else {
         Err(hidden("thread", id))
@@ -316,7 +316,7 @@ pub(crate) fn check_thread_id(id: &str) -> Result<(), MailError> {
 }
 
 pub(crate) fn check_message_id(id: &str) -> Result<(), MailError> {
-    if v1::valid_mail_id('m', id) {
+    if routes::valid_mail_id('m', id) {
         Ok(())
     } else {
         Err(hidden("message", id))
@@ -638,7 +638,7 @@ mod tests {
             let drawn: std::collections::HashSet<String> =
                 (0..500).map(|_| ids.next(kind)).collect();
             for id in &drawn {
-                assert!(v1::valid_mail_id(kind, id), "{id}");
+                assert!(routes::valid_mail_id(kind, id), "{id}");
             }
             // Five base32 characters make 32^5 ids, so 500 random ones
             // repeat in about one run of 270; the repository retries a
@@ -663,9 +663,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(v1::valid_mail_id('m', &message.id), "{}", message.id);
+            assert!(routes::valid_mail_id('m', &message.id), "{}", message.id);
             assert!(
-                v1::valid_mail_id('t', &message.thread),
+                routes::valid_mail_id('t', &message.thread),
                 "{}",
                 message.thread
             );

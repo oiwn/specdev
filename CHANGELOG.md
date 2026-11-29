@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-29 — release 0.5.2
+
+- no API versioning (specdev_api::routes); specdev service export and import with a round-trip test and a cloud backup; TUI remark threads and instant writes with queued, rebased edits
+- Track `release-0-5-2`
+
 ## 2026-11-28 — task store
 
 - projects as records keyed by slug: project.surql, ProjectRepo with ensure on first use, /v1/projects routes, slug in the trust file, specdev init --slug and specdev project list/show/set

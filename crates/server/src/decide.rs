@@ -24,7 +24,7 @@
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use specdev_api::v1::DecideRequest;
+use specdev_api::routes::DecideRequest;
 
 /// Pinned OpenRouter model. The `~typesafe/jev-latest` alias is not pinned.
 pub const MODEL: &str = "typesafe/jev-1.14";

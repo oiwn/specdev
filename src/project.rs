@@ -9,7 +9,7 @@ use serde::Serialize;
 use specdev_api::project::{
     Project, ProjectList, ProjectPatch, ProjectStatus, valid_slug,
 };
-use specdev_api::v1;
+use specdev_api::routes;
 
 use crate::Error;
 use crate::output::{self, Format, Report};
@@ -88,7 +88,7 @@ pub fn parse_status(value: &str) -> Result<ProjectStatus, String> {
 }
 
 fn list(format: Format) -> Result<(), Error> {
-    let reply: ProjectList = Client::from_env()?.get(v1::PROJECTS)?;
+    let reply: ProjectList = Client::from_env()?.get(routes::PROJECTS)?;
     output::emit(&ListReport(reply), format)
 }
 
@@ -126,7 +126,7 @@ fn resolve_slug(slug: Option<&str>) -> Result<String, Error> {
 }
 
 fn project_path(slug: &str) -> String {
-    v1::PROJECT_RECORD.replace("{slug}", slug)
+    routes::PROJECT_RECORD.replace("{slug}", slug)
 }
 
 fn check_slug(slug: &str) -> Result<String, Error> {

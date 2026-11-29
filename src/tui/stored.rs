@@ -145,13 +145,23 @@ impl StoredTaskView {
     }
 
     fn replace(&mut self, task: Task, events: Vec<TaskEvent>) -> Doc {
+        let doc = self.set_task(task);
+        self.events = events;
+        self.rebuild_timeline();
+        doc
+    }
+
+    /// Mark predicted source lines without replacing the task again.
+    pub fn set_muted_lines(&mut self, lines: &[usize]) {
+        self.body.set_muted_lines(lines);
+    }
+
+    fn set_task(&mut self, task: Task) -> Doc {
         let outline = md::outline(&task.body);
         let doc = body_doc(&task.id, &task.body);
         self.checkboxes = checkbox_targets(&doc, &outline);
         self.header = header_lines(&task, &outline, &self.theme);
         self.task = Some(task);
-        self.events = events;
-        self.rebuild_timeline();
         self.doc = Some(doc.clone());
         doc
     }

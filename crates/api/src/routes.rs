@@ -1,22 +1,25 @@
-//! Bodies of the `/v1` routes. Breaking changes go to `/v2`; adding an
-//! optional field is not breaking.
+//! Bodies of the HTTP routes. The CLI and server are released together, so
+//! there is no route versioning.
 //!
-//! - `GET /v1/status` → [`Status`]
-//! - `GET /v1/health` → [`Health`]
-//! - `GET /v1/project` → [`Project`](crate::trust::Project) (needs the root header)
-//! - `POST /v1/project/reset` → [`Project`](crate::trust::Project): drops the
+//! - `GET /status` → [`Status`]
+//! - `GET /health` → [`Health`]
+//! - `GET /project` → [`Project`](crate::trust::Project) (needs the root header)
+//! - `POST /project/reset` → [`Project`](crate::trust::Project): drops the
 //!   project's cache (needs the root header)
-//! - `GET /v1/projects` → [`ProjectList`](crate::project::ProjectList)
-//! - `GET /v1/projects/{slug}` →
+//! - `GET /projects` → [`ProjectList`](crate::project::ProjectList)
+//! - `GET /projects/{slug}` →
 //!   [`Project`](crate::project::Project)
-//! - `POST /v1/projects/{slug}/set` [`ProjectPatch`](crate::project::ProjectPatch)
+//! - `POST /projects/{slug}/set` [`ProjectPatch`](crate::project::ProjectPatch)
 //!   → [`Project`](crate::project::Project)
-//! - `POST /v1/decide` [`DecideRequest`] → [`DecideResponse`]
-//! - `POST /v1/code/stats` [`CodeStatsRequest`] → [`CodeStats`] (needs the
+//! - `POST /decide` [`DecideRequest`] → [`DecideResponse`]
+//! - `POST /code/stats` [`CodeStatsRequest`] → [`CodeStats`] (needs the
 //!   root header)
-//! - `POST /v1/shutdown` → [`Shutdown`]: the server stops gracefully
-//! - `POST /v1/events/reindex` → [`Reindex`]: rebuilds the event table
+//! - `POST /shutdown` → [`Shutdown`]: the server stops gracefully
+//! - `POST /events/reindex` → [`Reindex`]: rebuilds the event table
 //!   from the JSONL files; needs no header
+//! - `GET /export` → [`Export`](crate::export::Export), optionally `?all=true`
+//! - `POST /import` [`ImportRequest`](crate::export::ImportRequest) →
+//!   [`ImportResponse`](crate::export::ImportResponse)
 //! - the task routes ([`TASKS`] and the constants after it): stored tasks,
 //!   their history, and links; every one needs the root header
 //! - the mail routes ([`MAIL_SEND`] and the constants after it): the agents'
@@ -29,61 +32,67 @@ use serde_json::{Map, Value};
 
 use crate::trust::Project;
 
-pub const STATUS: &str = "/v1/status";
-pub const HEALTH: &str = "/v1/health";
-pub const PROJECT: &str = "/v1/project";
-pub const PROJECT_RESET: &str = "/v1/project/reset";
+pub const STATUS: &str = "/status";
+pub const HEALTH: &str = "/health";
+pub const PROJECT: &str = "/project";
+pub const PROJECT_RESET: &str = "/project/reset";
 /// `GET`: every stored project ([`ProjectList`](crate::project::ProjectList)).
-pub const PROJECTS: &str = "/v1/projects";
+pub const PROJECTS: &str = "/projects";
 /// `GET`: one stored project by slug.
-pub const PROJECT_RECORD: &str = "/v1/projects/{slug}";
+pub const PROJECT_RECORD: &str = "/projects/{slug}";
 /// `POST`: patch one stored project's editable metadata.
-pub const PROJECT_SET: &str = "/v1/projects/{slug}/set";
-pub const DECIDE: &str = "/v1/decide";
-pub const CODE_STATS: &str = "/v1/code/stats";
-pub const SHUTDOWN: &str = "/v1/shutdown";
+pub const PROJECT_SET: &str = "/projects/{slug}/set";
+pub const DECIDE: &str = "/decide";
+pub const CODE_STATS: &str = "/code/stats";
+pub const SHUTDOWN: &str = "/shutdown";
 /// `POST`: rebuild the event table from the JSONL files in `~/.specdev/logs/`.
-pub const EVENTS_REINDEX: &str = "/v1/events/reindex";
+pub const EVENTS_REINDEX: &str = "/events/reindex";
+/// `GET`: a portable store backup. Without `?all=true`, only the trusted
+/// root's project is included.
+pub const EXPORT: &str = "/export";
+/// `POST`: restore an [`Export`](crate::export::Export), with optional
+/// `dry_run` and `replace` controls.
+pub const IMPORT: &str = "/import";
 
-pub const MAIL_SEND: &str = "/v1/mail/send";
+pub const MAIL_SEND: &str = "/mail/send";
 /// `GET`: the message, its thread, and the thread's message count. Marks the
 /// message seen for the reader.
-pub const MAIL_MESSAGE: &str = "/v1/mail/message/{id}";
+pub const MAIL_MESSAGE: &str = "/mail/message/{id}";
 /// `GET`: the thread, its messages oldest first, and the ids the reader had
 /// not seen. Marks the thread seen for the reader.
-pub const MAIL_THREAD: &str = "/v1/mail/thread/{id}";
+pub const MAIL_THREAD: &str = "/mail/thread/{id}";
 /// `GET` with the optional query `?wait=<secs>` (at most [`MAX_WAIT`]):
 /// open threads with messages the reader hasn't seen.
-pub const MAIL_INBOX: &str = "/v1/mail/inbox";
-pub const MAIL_CLOSE: &str = "/v1/mail/close";
+pub const MAIL_INBOX: &str = "/mail/inbox";
+pub const MAIL_CLOSE: &str = "/mail/close";
 
 /// `POST`: create a task ([`NewTask`](crate::task::NewTask)) and return the
 /// stored [`Task`](crate::task::Task). `GET`: list tasks matching an optional
 /// [`ListQuery`](crate::task::ListQuery).
-pub const TASKS: &str = "/v1/tasks";
+pub const TASKS: &str = "/tasks";
 /// `GET`: one task and its links ([`TaskView`](crate::task::TaskView)). The
 /// optional `?fields=a,b` limits which task fields are returned.
-pub const TASK: &str = "/v1/tasks/{id}";
+pub const TASK: &str = "/tasks/{id}";
 /// `POST`: patch editable fields if the supplied version is current
 /// ([`SetRequest`](crate::task::SetRequest)).
-pub const TASK_SET: &str = "/v1/tasks/{id}/set";
+pub const TASK_SET: &str = "/tasks/{id}/set";
 /// `POST`: record the draft approval note if the supplied version is current
 /// ([`ApproveRequest`](crate::task::ApproveRequest)).
-pub const TASK_APPROVE: &str = "/v1/tasks/{id}/approve";
+pub const TASK_APPROVE: &str = "/tasks/{id}/approve";
 /// `POST`: change implementation scope with a reason if the supplied version
 /// is current ([`ScopeRequest`](crate::task::ScopeRequest)).
-pub const TASK_SCOPE: &str = "/v1/tasks/{id}/scope";
+pub const TASK_SCOPE: &str = "/tasks/{id}/scope";
 /// `POST`: change status and optionally stage if the supplied version is
 /// current ([`MoveRequest`](crate::task::MoveRequest)).
-pub const TASK_MOVE: &str = "/v1/tasks/{id}/move";
+pub const TASK_MOVE: &str = "/tasks/{id}/move";
 /// `POST`: append a comment, report, review, approval, or remark
 /// ([`CommentRequest`](crate::task::CommentRequest)).
-pub const TASK_COMMENT: &str = "/v1/tasks/{id}/comment";
+pub const TASK_COMMENT: &str = "/tasks/{id}/comment";
 /// `GET`: the task's history ([`TaskEvents`](crate::task::TaskEvents)).
-pub const TASK_EVENTS: &str = "/v1/tasks/{id}/events";
+pub const TASK_EVENTS: &str = "/tasks/{id}/events";
 /// `POST`: add or remove a task link if the supplied version is current
 /// ([`LinkRequest`](crate::task::LinkRequest)).
-pub const TASK_LINK: &str = "/v1/tasks/{id}/link";
+pub const TASK_LINK: &str = "/tasks/{id}/link";
 
 /// `MAIL_MESSAGE` for one message.
 pub fn mail_message(id: &str) -> String {
@@ -95,8 +104,8 @@ pub fn mail_thread(id: &str) -> String {
     format!("{MAIL_THREAD_HEAD}{id}")
 }
 
-const MAIL_MESSAGE_HEAD: &str = "/v1/mail/message/";
-const MAIL_THREAD_HEAD: &str = "/v1/mail/thread/";
+const MAIL_MESSAGE_HEAD: &str = "/mail/message/";
+const MAIL_THREAD_HEAD: &str = "/mail/thread/";
 
 /// The orchestrator's name: it reads and writes every thread of the project
 /// and is the only one who closes them.
@@ -108,14 +117,10 @@ pub const MAX_BODY: usize = 2_000;
 /// Longest thread subject and task reference, in characters.
 pub const MAX_SUBJECT: usize = 200;
 
-/// API generation reported by [`Status::api`].
-pub const API: &str = "v1";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     /// `specdev-server` crate version.
     pub version: String,
-    pub api: String,
     /// The decision backend in the pre-0.3 shape, kept so older CLIs keep
     /// parsing; new clients read [`decider`](Self::decider).
     pub model: Model,
@@ -171,7 +176,7 @@ pub struct Shutdown {
     pub stopping: bool,
 }
 
-/// `POST /v1/events/reindex`: what a rebuild read. The table is a copy of
+/// `POST /events/reindex`: what a rebuild read. The table is a copy of
 /// the JSONL files, so rebuilding it changes no result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reindex {
@@ -369,7 +374,7 @@ impl MessageKind {
     }
 }
 
-/// `POST /v1/mail/send`. With `thread`, the message goes into that thread
+/// `POST /mail/send`. With `thread`, the message goes into that thread
 /// and `subject` and `task` stay empty; without one, the message starts a
 /// new thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -392,7 +397,7 @@ pub struct SendRequest {
     pub reply_to: Option<String>,
 }
 
-/// `GET /v1/mail/message/{id}`.
+/// `GET /mail/message/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageView {
     pub message: Message,
@@ -401,14 +406,14 @@ pub struct MessageView {
     pub count: usize,
 }
 
-/// `POST /v1/mail/send`.
+/// `POST /mail/send`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sent {
     pub id: String,
     pub thread: String,
 }
 
-/// `GET /v1/mail/thread/{id}`.
+/// `GET /mail/thread/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadView {
     pub thread: Thread,
@@ -428,7 +433,7 @@ pub struct InboxThread {
     pub latest: String,
 }
 
-/// `GET /v1/mail/inbox`: newest activity first.
+/// `GET /mail/inbox`: newest activity first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Inbox {
     pub threads: Vec<InboxThread>,
@@ -437,7 +442,7 @@ pub struct Inbox {
 /// Longest `wait` of the inbox's long poll, in seconds.
 pub const MAX_WAIT: u64 = 3_600;
 
-/// `POST /v1/mail/close`: `orch` only.
+/// `POST /mail/close`: `orch` only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CloseRequest {
     pub thread: String,
@@ -553,7 +558,7 @@ mod tests {
 
     #[test]
     fn status_from_a_server_without_a_cache_still_parses() {
-        let old = r#"{"version":"0.1.0","api":"v1","model":{"state":"absent","device":"cpu","active":false,"loads":0,"load_ms":0.0,"queue_wait_ms":0.0,"inference_ms":0.0,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":null,"project_error":null}"#;
+        let old = r#"{"version":"0.1.0","model":{"state":"absent","device":"cpu","active":false,"loads":0,"load_ms":0.0,"queue_wait_ms":0.0,"inference_ms":0.0,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":null,"project_error":null}"#;
         let status: Status = serde_json::from_str(old).unwrap();
         assert!(status.cache.is_none());
         assert!(status.decider.is_none(), "pre-0.3 server");
