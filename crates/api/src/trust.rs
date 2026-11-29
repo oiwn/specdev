@@ -7,6 +7,7 @@
 //! ```toml
 //! [[root]]
 //! path = "/Users/me/code/project"
+//! slug = "project"
 //! added = "2026-11-10"
 //! ```
 
@@ -19,7 +20,7 @@ pub const TRUST_FILE: &str = "trusted.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Project {
-    /// FNV-1a 64 of the root path, 16 hex digits. An id, not a secret.
+    /// The trusted root's slug, or one derived from its folder name.
     pub id: String,
     pub name: String,
     pub root: PathBuf,
@@ -39,17 +40,25 @@ pub enum IdentityError {
     NotGit(String),
     #[error("cannot read {0}")]
     TrustFile(String),
+    #[error(
+        "invalid project slug {slug:?} for {root}: expected [a-z0-9-]{{1,32}} without edge hyphens"
+    )]
+    InvalidSlug { slug: String, root: String },
 }
 
 #[derive(Deserialize)]
 struct File {
     #[serde(default)]
-    root: Vec<Entry>,
+    root: Vec<TrustedRoot>,
 }
 
-#[derive(Deserialize)]
-struct Entry {
-    path: PathBuf,
+/// One `[[root]]` in the trust file. An explicit slug keeps the project's
+/// identity when its checkout moves; without one the folder name supplies it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrustedRoot {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
 }
 
 /// `~/.specdev/trusted.toml`; `SPECDEV_HOME` moves `~/.specdev`.
@@ -60,7 +69,7 @@ pub fn trust_file() -> PathBuf {
 /// Trusted roots. A missing file means nothing is trusted yet. The server
 /// reads it on every request, so `specdev init` takes effect without a
 /// restart.
-pub fn load_trusted(file: &Path) -> Result<Vec<PathBuf>, IdentityError> {
+pub fn load_trusted(file: &Path) -> Result<Vec<TrustedRoot>, IdentityError> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -76,7 +85,7 @@ pub fn load_trusted(file: &Path) -> Result<Vec<PathBuf>, IdentityError> {
     let parsed: File = toml::from_str(&text).map_err(|err| {
         IdentityError::TrustFile(format!("{}: {err}", file.display()))
     })?;
-    Ok(parsed.root.into_iter().map(|entry| entry.path).collect())
+    Ok(parsed.root)
 }
 
 /// Resolve the header against the trusted roots: the project is the longest
@@ -84,7 +93,7 @@ pub fn load_trusted(file: &Path) -> Result<Vec<PathBuf>, IdentityError> {
 /// strictly and never rewritten.
 pub fn resolve(
     header: Option<&str>,
-    trusted: &[PathBuf],
+    trusted: &[TrustedRoot],
 ) -> Result<Project, IdentityError> {
     let value = header.ok_or(IdentityError::Missing)?.trim();
     if !value.starts_with('/') {
@@ -97,8 +106,8 @@ pub fn resolve(
     let path = Path::new(value);
     let root = trusted
         .iter()
-        .filter(|root| path.starts_with(root))
-        .max_by_key(|root| root.components().count())
+        .filter(|root| path.starts_with(&root.path))
+        .max_by_key(|root| root.path.components().count())
         .ok_or_else(|| IdentityError::NotTrusted {
             path: value.to_string(),
             trusted: if trusted.is_empty() {
@@ -106,22 +115,23 @@ pub fn resolve(
             } else {
                 trusted
                     .iter()
-                    .map(|root| root.display().to_string())
+                    .map(|root| root.path.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
             },
         })?;
-    if !root.join(".git").exists() {
-        return Err(IdentityError::NotGit(root.display().to_string()));
+    if !root.path.join(".git").exists() {
+        return Err(IdentityError::NotGit(root.path.display().to_string()));
     }
-    Ok(Project::at(root))
+    Project::resolve(&root.path, root.slug.as_deref())
 }
 
 impl Project {
-    /// The project of a root path: its id and name.
+    /// The project of an untrusted root path, for local call logging. Server
+    /// identity always goes through [`resolve`], which reports invalid slugs.
     pub fn at(root: &Path) -> Self {
         Self {
-            id: project_id(root),
+            id: derived_slug(root).unwrap_or_else(|_| "project".into()),
             name: root
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -129,17 +139,55 @@ impl Project {
             root: root.to_path_buf(),
         }
     }
+
+    fn resolve(root: &Path, slug: Option<&str>) -> Result<Self, IdentityError> {
+        let id = match slug {
+            Some(slug) => {
+                check_slug(slug, root)?;
+                slug.to_string()
+            }
+            None => derived_slug(root)?,
+        };
+        Ok(Self {
+            id,
+            name: root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            root: root.to_path_buf(),
+        })
+    }
 }
 
-/// FNV-1a 64 of the root path: stable across builds and Rust versions,
-/// unlike `DefaultHasher`.
-fn project_id(root: &Path) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in root.as_os_str().as_encoded_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+fn check_slug(slug: &str, root: &Path) -> Result<(), IdentityError> {
+    if crate::project::valid_slug(slug) {
+        Ok(())
+    } else {
+        Err(IdentityError::InvalidSlug {
+            slug: slug.into(),
+            root: root.display().to_string(),
+        })
     }
-    format!("{hash:016x}")
+}
+
+/// Lowercase the folder name, collapse every run outside `[a-z0-9]` to one
+/// hyphen, trim edge hyphens, and cut to the slug limit.
+fn derived_slug(root: &Path) -> Result<String, IdentityError> {
+    let name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut slug = String::new();
+    for character in name.to_lowercase().chars() {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            slug.push(character);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').chars().take(32).collect::<String>();
+    check_slug(&slug, root)?;
+    Ok(slug)
 }
 
 #[cfg(test)]
@@ -163,16 +211,23 @@ mod tests {
         format!("{}{rel}", fixture.root.display())
     }
 
+    fn trusted(root: &Path) -> Vec<TrustedRoot> {
+        vec![TrustedRoot {
+            path: root.to_path_buf(),
+            slug: None,
+        }]
+    }
+
     #[test]
     fn exact_root_and_subfolder_resolve_to_the_project() {
         let f = fixture();
-        let trusted = vec![f.root.clone()];
+        let trusted = trusted(&f.root);
         let exact = resolve(Some(&at(&f, "")), &trusted).unwrap();
         assert_eq!(exact.name, "specdev");
         assert_eq!(exact.root, f.root);
         let sub = resolve(Some(&at(&f, "/crates/server")), &trusted).unwrap();
         assert_eq!(sub, exact);
-        assert_eq!(exact.id.len(), 16);
+        assert_eq!(exact.id, "specdev");
     }
 
     #[test]
@@ -180,14 +235,79 @@ mod tests {
         let f = fixture();
         let project = Project::at(&f.root);
         assert_eq!(project.name, "specdev");
-        assert!(project.id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(project.id, "specdev");
         assert_eq!(
             project.id,
-            resolve(Some(&at(&f, "")), std::slice::from_ref(&f.root))
-                .unwrap()
-                .id
+            resolve(Some(&at(&f, "")), &trusted(&f.root)).unwrap().id
         );
         assert_eq!(Project::at(Path::new("/")).name, "");
+    }
+
+    #[test]
+    fn an_explicit_slug_is_the_project_id() {
+        let f = fixture();
+        let mut root = TrustedRoot {
+            path: f.root.clone(),
+            slug: Some("stable-project".into()),
+        };
+        let exact =
+            resolve(Some(&at(&f, "")), std::slice::from_ref(&root)).unwrap();
+        assert_eq!(exact.id, "stable-project");
+        assert_eq!(exact.name, "specdev");
+        assert_eq!(
+            resolve(Some(&at(&f, "/crates/server")), &[root.clone()])
+                .unwrap()
+                .id,
+            exact.id
+        );
+
+        root.slug = Some("Not_Valid".into());
+        assert!(matches!(
+            resolve(Some(&at(&f, "")), &[root]),
+            Err(IdentityError::InvalidSlug { .. })
+        ));
+    }
+
+    #[test]
+    fn two_checkouts_can_resolve_to_the_same_project() {
+        let f = fixture();
+        let other = f.root.with_file_name("moved-specdev");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        let trusted = [
+            TrustedRoot {
+                path: f.root.clone(),
+                slug: Some("specdev".into()),
+            },
+            TrustedRoot {
+                path: other.clone(),
+                slug: Some("specdev".into()),
+            },
+        ];
+        let here = resolve(Some(&at(&f, "")), &trusted).unwrap();
+        let there = resolve(Some(other.to_str().unwrap()), &trusted).unwrap();
+        assert_eq!(here.id, there.id);
+        assert_ne!(here.root, there.root);
+    }
+
+    #[test]
+    fn folder_names_become_bounded_lowercase_slugs() {
+        for (folder, expected) in [
+            ("Project.Name", "project-name"),
+            ("--Hello---World--", "hello-world"),
+            ("A_42--B", "a-42-b"),
+            ("already--valid", "already-valid"),
+            (&"a".repeat(33), "a".repeat(32).as_str()),
+        ] {
+            let root = Path::new("/checkout").join(folder);
+            assert_eq!(derived_slug(&root).unwrap(), expected, "{folder}");
+        }
+        for folder in ["---", "é", &format!("{}-tail", "a".repeat(31))] {
+            let root = Path::new("/checkout").join(folder);
+            assert!(matches!(
+                derived_slug(&root),
+                Err(IdentityError::InvalidSlug { .. })
+            ));
+        }
     }
 
     #[test]
@@ -195,15 +315,20 @@ mod tests {
         let f = fixture();
         let inner = f.root.join("crates/server");
         std::fs::create_dir(inner.join(".git")).unwrap();
-        let trusted = vec![f.root.clone(), inner.clone()];
+        let mut trusted = trusted(&f.root);
+        trusted.push(TrustedRoot {
+            path: inner.clone(),
+            slug: None,
+        });
         let project = resolve(Some(&at(&f, "/crates/server")), &trusted).unwrap();
         assert_eq!(project.root, inner);
+        assert_eq!(project.id, "server");
     }
 
     #[test]
     fn invalid_headers_are_errors() {
         let f = fixture();
-        let trusted = vec![f.root.clone()];
+        let trusted = trusted(&f.root);
         let err = |value: Option<&str>| resolve(value, &trusted).unwrap_err();
         assert_eq!(err(None), IdentityError::Missing);
         for relative in ["specdev", "./specdev", "~/code/specdev", "$PWD", ""] {
@@ -222,8 +347,7 @@ mod tests {
     fn trusted_root_without_git_is_not_a_project() {
         let f = fixture();
         std::fs::remove_dir(f.root.join(".git")).unwrap();
-        let err =
-            resolve(Some(&at(&f, "")), std::slice::from_ref(&f.root)).unwrap_err();
+        let err = resolve(Some(&at(&f, "")), &trusted(&f.root)).unwrap_err();
         assert!(matches!(err, IdentityError::NotGit(_)));
     }
 
@@ -242,12 +366,21 @@ mod tests {
         let file = tmp.path().join("trusted.toml");
         std::fs::write(
             &file,
-            "# mine\n[[root]]\npath = \"/a/b\"\nadded = \"2026-11-10\"\n\n[[root]]\npath = \"/c\"\nadded = \"2026-11-10\"\n",
+            "# mine\n[[root]]\npath = \"/a/b\"\nslug = \"stable-project\"\nadded = \"2026-11-10\"\n\n[[root]]\npath = \"/c\"\nadded = \"2026-11-10\"\n",
         )
         .unwrap();
         assert_eq!(
             load_trusted(&file).unwrap(),
-            vec![PathBuf::from("/a/b"), PathBuf::from("/c")]
+            vec![
+                TrustedRoot {
+                    path: PathBuf::from("/a/b"),
+                    slug: Some("stable-project".into()),
+                },
+                TrustedRoot {
+                    path: PathBuf::from("/c"),
+                    slug: None,
+                },
+            ]
         );
         std::fs::write(&file, "root = 3").unwrap();
         assert!(matches!(

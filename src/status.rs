@@ -280,7 +280,7 @@ impl Report for StatusReport {
     }
 }
 
-/// Count Markdown task checkboxes, ignoring code blocks. Returns (checked, total).
+/// Count Markdown checkboxes, ignoring code blocks. Returns (checked, total).
 pub fn count_checkboxes(content: &str) -> (usize, usize) {
     md::outline(content).checkbox_counts()
 }

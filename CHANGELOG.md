@@ -11,6 +11,17 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-28 — task store
+
+- projects as records keyed by slug: project.surql, ProjectRepo with ensure on first use, /v1/projects routes, slug in the trust file, specdev init --slug and specdev project list/show/set
+- task document and pipeline in the store: one Markdown body plus pipeline fields, shared transition table in specdev-api, server refuses illegal moves, a second in-progress task, ready without approval, and auto-blocks past the attempts cap; approve, scope and done-with-quote routes
+- specdev task on the store: new/show/list/edit/tick/set/scope/approve/advance/block/drop/done/comment/link/log/brief with gates over the body, versioned writes, conflict refetch, CHANGELOG on done; the Markdown task subsystem and its config are removed; issue is a hidden alias
+- check and scan on stored tasks: out-of-scope against the in-progress task's scope minus its baseline, ctx-task-inactive, remarks in stored bodies, one store-unreachable warning when down
+- mail across projects: name@slug addresses stored qualified, threads live in the recipient's project, unknown slugs refused, orch reads its project's threads, thread task as a record link; reads retried like writes
+- TUI stored tasks: dedicated view (header, status, body, timeline) and in-place editing through a background store worker (tick, remark, comment, gated advance), offline read-only
+- skills and docs teach the store pipeline: specdev skill and references, crew, orchestrator (inbox at start, orch@slug), docs/server.md; valid_request_id limited to base32
+- Track `task-store`
+
 ## 2026-11-25 — task store
 
 - server connects to SurrealDB Cloud (v4, wss); specdev service health reports server and store; service cargo feature removed

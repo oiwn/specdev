@@ -4,8 +4,8 @@
 //! telemetry events the routes write, not into the store.
 //!
 //! Rights are checked here, in the server: `orch` reads and writes every
-//! thread of the project and closes them; any other name reads and writes
-//! only threads it participates in, and for anything else gets "not found".
+//! thread of its own project and closes them; any participant may read and
+//! write a thread in any project, and for anything else gets "not found".
 //! A reader's own messages are never unseen.
 //!
 //! [`surreal`] is the only implementation: the remote store in the server,
@@ -19,6 +19,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use specdev_api::task::valid_task_id;
 use specdev_api::v1::{
     self, InboxThread, MAX_BODY, MAX_SUBJECT, Message, MessageKind, ORCHESTRATOR,
     Thread, ThreadStatus,
@@ -36,7 +37,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum MailError {
     #[error("{0}")]
     NotFound(String),
-    /// The request breaks a rule: the body cap, a bad name, a closed thread.
+    /// The request breaks a rule: the body cap, a bad address, a closed thread.
     #[error("{0}")]
     Invalid(String),
     /// The caller sees the thread but may not do this.
@@ -50,7 +51,8 @@ pub enum MailError {
     Store(String),
 }
 
-/// Who is calling and for which project: every operation is scoped to both.
+/// Who is calling and for which project: the caller's address and the
+/// project whose `orch` it is.
 #[derive(Debug, Clone, Copy)]
 pub struct Caller<'a> {
     pub project: &'a str,
@@ -60,7 +62,7 @@ pub struct Caller<'a> {
 /// A new thread and its first message.
 #[derive(Debug, Clone)]
 pub struct NewThread {
-    /// The first recipient; becomes a participant.
+    /// The first recipient, `name` or `name@slug`; becomes a participant.
     pub to: String,
     pub subject: String,
     pub task: Option<String>,
@@ -73,6 +75,7 @@ pub struct NewThread {
 pub struct Post {
     pub thread: String,
     /// A recipient added to the participants when new; empty for everyone.
+    /// Like a new thread's recipient, this is `name` or `name@slug`.
     pub to: String,
     pub kind: MessageKind,
     pub body: String,
@@ -80,9 +83,9 @@ pub struct Post {
     pub reply_to: Option<String>,
 }
 
-/// The closed set of mail operations. Names and bodies are checked here;
-/// ids that aren't mail ids are "not found"; every record stays inside the
-/// caller's project.
+/// The closed set of mail operations. Addresses and bodies are checked here;
+/// ids that aren't mail ids are "not found". A new thread belongs to its
+/// recipient's project; later messages stay in that project.
 pub trait MailRepo: Send + Sync {
     /// A new open thread with the caller and `to` as participants, holding
     /// the first message.
@@ -92,8 +95,8 @@ pub trait MailRepo: Send + Sync {
         new: NewThread,
     ) -> BoxFuture<'a, Result<Message, MailError>>;
 
-    /// A message in a thread the caller participates in. `to` joins the
-    /// thread; a closed thread refuses messages.
+    /// A message in a thread the caller may read. `to` joins the thread; a
+    /// closed thread refuses messages.
     fn post<'a>(
         &'a self,
         caller: Caller<'a>,
@@ -131,7 +134,8 @@ pub trait MailRepo: Send + Sync {
         through: i64,
     ) -> BoxFuture<'a, Result<(), MailError>>;
 
-    /// Close the thread. `orch` only; a closed thread stays as it is.
+    /// Close the thread. Only its project's `orch`; a closed thread stays as
+    /// it is.
     fn close<'a>(
         &'a self,
         caller: Caller<'a>,
@@ -223,9 +227,43 @@ pub fn now_ms() -> i64 {
     }
 }
 
-/// May `reader` see the thread?
-pub(crate) fn can_read(thread: &Thread, reader: &str) -> bool {
-    reader == ORCHESTRATOR || thread.participants.iter().any(|name| name == reader)
+/// The caller's address as stored on participants and messages.
+pub(crate) fn caller_address(caller: &Caller<'_>) -> String {
+    format!("{}@{}", caller.name, caller.project)
+}
+
+/// The project of an already-qualified address.
+pub(crate) fn address_project(address: &str) -> &str {
+    address
+        .rsplit_once('@')
+        .map_or(address, |(_, project)| project)
+}
+
+/// Validate an address and make it explicit. A bare name is local to the
+/// caller's project.
+pub(crate) fn qualify_address(
+    caller: &Caller<'_>,
+    address: &str,
+    what: &str,
+) -> Result<String, MailError> {
+    if !v1::valid_address(address) {
+        return Err(MailError::Invalid(format!(
+            "{what} is not a valid address ({address:?}): use name or name@slug, with a name matching [a-z0-9-]{{1,32}} and a slug matching [a-z0-9-]{{1,32}} without edge hyphens"
+        )));
+    }
+    Ok(if address.contains('@') {
+        address.to_string()
+    } else {
+        format!("{address}@{}", caller.project)
+    })
+}
+
+/// May `caller` see the thread? Participants may see it from any project;
+/// only the `orch` of the owning project sees every thread there.
+pub(crate) fn can_read(thread: &Thread, caller: &Caller<'_>) -> bool {
+    let reader = caller_address(caller);
+    thread.participants.iter().any(|name| name == &reader)
+        || (caller.name == ORCHESTRATOR && thread.project == caller.project)
 }
 
 /// "not found" for what the caller may not know exists.
@@ -291,11 +329,15 @@ pub(crate) fn check_new_thread(
     new: &NewThread,
 ) -> Result<(), MailError> {
     check_name(caller.name, "the caller")?;
-    check_name(&new.to, "the recipient")?;
+    qualify_address(caller, &new.to, "the recipient")?;
     check_length(&new.subject, "the subject")?;
     match new.task.as_deref() {
         None => Ok(()),
-        Some(task) => check_length(task, "the task reference"),
+        Some("") => Err(MailError::Invalid("the task reference is empty".into())),
+        Some(task) if valid_task_id(task) => Ok(()),
+        Some(task) => Err(MailError::Invalid(format!(
+            "the task reference is not a valid task id ({task:?}): task ids match [a-z2-7]{{4}}"
+        ))),
     }?;
     check_body(&new.body)
 }
@@ -307,7 +349,7 @@ pub(crate) fn check_post_input(
 ) -> Result<(), MailError> {
     check_name(caller.name, "the caller")?;
     if !post.to.is_empty() {
-        check_name(&post.to, "the recipient")?;
+        qualify_address(caller, &post.to, "the recipient")?;
     }
     check_body(&post.body)?;
     check_thread_id(&post.thread)?;
@@ -327,7 +369,7 @@ pub(crate) fn check_post(
     reply_found: bool,
     post: &Post,
 ) -> Result<Option<String>, MailError> {
-    if thread.project != caller.project || !can_read(thread, caller.name) {
+    if !can_read(thread, caller) {
         return Err(hidden("thread", &post.thread));
     }
     if thread.status == ThreadStatus::Closed {
@@ -355,18 +397,19 @@ pub(crate) fn thread_record(
     new: &NewThread,
     now: i64,
 ) -> Thread {
-    let mut participants = vec![caller.name.to_string()];
-    if new.to != caller.name {
+    let sender = caller_address(caller);
+    let mut participants = vec![sender.clone()];
+    if new.to != sender {
         participants.push(new.to.clone());
     }
     Thread {
         id: id.into(),
-        project: caller.project.into(),
+        project: address_project(&new.to).into(),
         subject: new.subject.clone(),
         task: new.task.clone(),
         participants,
         status: ThreadStatus::Open,
-        created_by: caller.name.into(),
+        created_by: sender,
         created: now,
         updated: now,
     }
@@ -386,14 +429,15 @@ impl Outgoing<'_> {
     pub(crate) fn record(
         &self,
         caller: &Caller<'_>,
+        project: &str,
         id: &str,
         now: i64,
     ) -> Message {
         Message {
             id: id.into(),
-            project: caller.project.into(),
+            project: project.into(),
             thread: self.thread.into(),
-            from: caller.name.into(),
+            from: caller_address(caller),
             to: self.to.into(),
             kind: self.kind,
             body: self.body.into(),
@@ -468,8 +512,41 @@ mod tests {
     /// A mailbox on a fresh SurrealDB in memory with the real schema. The
     /// client comes back for queries of the test's own.
     async fn mailbox() -> (SurrealMail, Surreal<Any>) {
-        let db = crate::testkit::memory_db(crate::testkit::MAIL_SCHEMA).await;
+        let schema = format!(
+            "{}\n{}\n{}",
+            crate::testkit::PROJECT_SCHEMA,
+            crate::testkit::MAIL_SCHEMA,
+            crate::testkit::TASK_SCHEMA
+        );
+        let db = crate::testkit::memory_db(&schema).await;
+        add_project(&db, "project").await;
+        add_task(&db, "project", "abcd").await;
         (SurrealMail::on(db.clone()), db)
+    }
+
+    async fn add_project(db: &Surreal<Any>, slug: &str) {
+        db.query(
+            "CREATE type::record('project', $slug) SET slug = $slug, name = $slug, \
+             description = '', status = 'active', created = 1, updated = 1",
+        )
+        .bind(json!({ "slug": slug }))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    }
+
+    async fn add_task(db: &Surreal<Any>, project: &str, short: &str) {
+        db.query(
+            "CREATE task SET short = $short, project = $project, title = 'Task', \
+             kind = 'feature', status = 'draft', priority = 'p2', risk = 'safe', \
+             labels = [], scope = [], body = '', created = 1, updated = 1, version = 1",
+        )
+        .bind(json!({ "short": short, "project": project }))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
     }
 
     /// Thread ids and message ids handed out in a fixed order, so a test
@@ -529,7 +606,7 @@ mod tests {
         NewThread {
             to: to.into(),
             subject: subject.into(),
-            task: Some("task-store/2".into()),
+            task: Some("abcd".into()),
             kind: MessageKind::Prompt,
             body: body.into(),
         }
@@ -592,8 +669,8 @@ mod tests {
                 "{}",
                 message.thread
             );
-            assert_eq!(message.from, "orch");
-            assert_eq!(message.to, "coder");
+            assert_eq!(message.from, "orch@project");
+            assert_eq!(message.to, "coder@project");
             assert_eq!(message.kind, MessageKind::Prompt);
             assert_eq!(message.body, "implement unit 2");
             assert_eq!(message.project, "project");
@@ -603,10 +680,10 @@ mod tests {
             let view = mail.thread(caller("coder"), &message.thread).await.unwrap();
             let thread = &view.thread;
             assert_eq!(thread.subject, "Unit 2");
-            assert_eq!(thread.task.as_deref(), Some("task-store/2"));
-            assert_eq!(thread.participants, ["orch", "coder"]);
+            assert_eq!(thread.task.as_deref(), Some("abcd"));
+            assert_eq!(thread.participants, ["orch@project", "coder@project"]);
             assert_eq!(thread.status, ThreadStatus::Open);
-            assert_eq!(thread.created_by, "orch");
+            assert_eq!(thread.created_by, "orch@project");
             assert_eq!(
                 (thread.created, thread.updated),
                 (message.created, message.created)
@@ -630,7 +707,7 @@ mod tests {
             assert_eq!(
                 stored,
                 [
-                    json!({"from": "orch", "to": "coder", "kind": "prompt", "body": "implement unit 2"})
+                    json!({"from": "orch@project", "to": "coder@project", "kind": "prompt", "body": "implement unit 2"})
                 ]
             );
 
@@ -646,7 +723,7 @@ mod tests {
                 .await
                 .unwrap();
             let view = mail.thread(caller("orch"), &own.thread).await.unwrap();
-            assert_eq!(view.thread.participants, ["orch"]);
+            assert_eq!(view.thread.participants, ["orch@project"]);
             assert_eq!(view.thread.task, None);
         });
     }
@@ -857,7 +934,7 @@ mod tests {
                     ..start("coder", "Unit 2", "x")
                 })
                 .await,
-                "the recipient is not a valid agent name (\"Coder\"): names match [a-z0-9-]{1,32}"
+                "the recipient is not a valid address (\"Coder\"): use name or name@slug, with a name matching [a-z0-9-]{1,32} and a slug matching [a-z0-9-]{1,32} without edge hyphens"
             );
             assert!(
                 mail.create_thread(
@@ -918,10 +995,13 @@ mod tests {
             let mut question = post(&first.thread, "tester", "which tests?");
             question.kind = MessageKind::Question;
             let posted = mail.post(caller("coder"), question).await.unwrap();
-            assert_eq!(posted.added.as_deref(), Some("tester"));
+            assert_eq!(posted.added.as_deref(), Some("tester@project"));
             let added = posted.message;
             let view = mail.thread(caller("tester"), &first.thread).await.unwrap();
-            assert_eq!(view.thread.participants, ["orch", "coder", "tester"]);
+            assert_eq!(
+                view.thread.participants,
+                ["orch@project", "coder@project", "tester@project"]
+            );
             assert_eq!(view.unseen, [first.id.as_str(), added.id.as_str()]);
             // Posting again to the same participant adds nothing.
             let again = mail
@@ -990,40 +1070,212 @@ mod tests {
             answered.reply_to = Some(other.id.clone());
             let reply = mail.post(caller("coder"), answered).await.unwrap().message;
             assert_eq!(reply.reply_to.as_deref(), Some(other.id.as_str()));
-            assert_eq!(reply.from, "coder");
+            assert_eq!(reply.from, "coder@project");
         });
     }
 
     #[test]
-    fn records_stay_inside_their_project() {
+    fn cross_project_mail_uses_participants_and_the_owning_orch() {
         scenario(async {
-            let (mail, _) = mailbox().await;
-            let here = mail
-                .create_thread(caller("orch"), start("coder", "Unit 2", "go"))
-                .await
-                .unwrap();
-            let there = Caller {
-                project: "other",
+            let (mail, db) = mailbox().await;
+            add_project(&db, "a").await;
+            add_project(&db, "b").await;
+            let a_worker = Caller {
+                project: "a",
+                name: "worker",
+            };
+            let a_orch = Caller {
+                project: "a",
                 name: "orch",
             };
+            let b_orch = Caller {
+                project: "b",
+                name: "orch",
+            };
+            let first = mail
+                .create_thread(
+                    a_worker,
+                    NewThread {
+                        to: "orch@b".into(),
+                        subject: "Across projects".into(),
+                        task: None,
+                        kind: MessageKind::Prompt,
+                        body: "please take a look".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.project, "b");
+            assert_eq!(first.from, "worker@a");
+            assert_eq!(first.to, "orch@b");
+
+            // The sender participates from another project; the recipient's
+            // orch owns the thread. Neither project's third agent may see it.
+            for reader in [a_worker, b_orch] {
+                let view = mail.thread(reader, &first.thread).await.unwrap();
+                assert_eq!(view.thread.project, "b");
+                assert_eq!(view.thread.participants, ["worker@a", "orch@b"]);
+            }
+            for reader in [
+                Caller {
+                    project: "a",
+                    name: "stranger",
+                },
+                Caller {
+                    project: "b",
+                    name: "stranger",
+                },
+            ] {
+                assert!(mail.inbox(reader).await.unwrap().is_empty());
+                assert!(matches!(
+                    mail.thread(reader, &first.thread).await,
+                    Err(MailError::NotFound(_))
+                ));
+                assert!(matches!(
+                    mail.message(reader, &first.id).await,
+                    Err(MailError::NotFound(_))
+                ));
+            }
             assert_eq!(
-                mail.thread(there, &here.thread)
-                    .await
-                    .unwrap_err()
-                    .to_string(),
-                format!("no such thread: {}", here.thread)
+                inbox_lines(&mail.inbox(b_orch).await.unwrap()),
+                [format!("{} 1 {}", first.thread, first.id)]
             );
-            assert!(matches!(
-                mail.message(there, &here.id).await,
-                Err(MailError::NotFound(_))
-            ));
-            assert!(mail.inbox(there).await.unwrap().is_empty());
-            // The same ids would be free there: project is part of every lookup.
-            assert!(
-                mail.post(there, post(&here.thread, "", "from another project"))
-                    .await
-                    .is_err()
+
+            // A reply stays in b, adds a's orch, and is new for the sender.
+            let reply = mail
+                .post(
+                    b_orch,
+                    Post {
+                        thread: first.thread.clone(),
+                        to: "orch@a".into(),
+                        kind: MessageKind::Report,
+                        body: "done".into(),
+                        reply_to: Some(first.id.clone()),
+                    },
+                )
+                .await
+                .unwrap()
+                .message;
+            assert_eq!(reply.project, "b");
+            assert_eq!(reply.from, "orch@b");
+            assert_eq!(reply.to, "orch@a");
+            assert_eq!(
+                inbox_lines(&mail.inbox(a_worker).await.unwrap()),
+                [format!("{} 1 {}", first.thread, reply.id)]
             );
+
+            // A foreign orch may participate but may not close; only b's orch
+            // owns the thread. Other participants are forbidden as before.
+            for reader in [a_orch, a_worker] {
+                assert!(matches!(
+                    mail.close(reader, &first.thread).await,
+                    Err(MailError::Forbidden(_))
+                ));
+            }
+            assert_eq!(
+                mail.close(b_orch, &first.thread).await.unwrap().status,
+                ThreadStatus::Closed
+            );
+        });
+    }
+
+    #[test]
+    fn unknown_recipient_projects_are_refused_without_writing() {
+        scenario(async {
+            let (mail, db) = mailbox().await;
+            let error = mail
+                .create_thread(
+                    caller("worker"),
+                    NewThread {
+                        to: "orch@missing".into(),
+                        subject: "Nowhere".into(),
+                        task: None,
+                        kind: MessageKind::Prompt,
+                        body: "x".into(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, MailError::Invalid(_)));
+            assert!(error.to_string().contains("missing"), "{error}");
+            assert_eq!(
+                (count(&db, "thread").await, count(&db, "message").await),
+                (0, 0)
+            );
+        });
+    }
+
+    #[test]
+    fn bare_addresses_are_local_and_tasks_resolve_in_the_thread_project() {
+        scenario(async {
+            let (mail, db) = mailbox().await;
+            add_project(&db, "a").await;
+            add_task(&db, "a", "wxyz").await;
+            add_task(&db, "a", "abcd").await;
+            let worker = Caller {
+                project: "project",
+                name: "worker",
+            };
+            let linked = mail
+                .create_thread(
+                    worker,
+                    NewThread {
+                        to: "orch@a".into(),
+                        subject: "Linked".into(),
+                        task: Some("wxyz".into()),
+                        kind: MessageKind::Prompt,
+                        body: "x".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            let view = mail.thread(worker, &linked.thread).await.unwrap();
+            assert_eq!(view.thread.project, "a");
+            assert_eq!(view.thread.task.as_deref(), Some("wxyz"));
+            assert_eq!(
+                rows(
+                    &db,
+                    &format!(
+                        "SELECT task.short AS task, task.project AS project FROM thread:{}",
+                        linked.thread
+                    )
+                )
+                .await,
+                [json!({"task": "wxyz", "project": "a"})]
+            );
+
+            let unknown = mail
+                .create_thread(
+                    worker,
+                    NewThread {
+                        to: "orch@a".into(),
+                        subject: "Unknown task".into(),
+                        task: Some("zzzz".into()),
+                        kind: MessageKind::Prompt,
+                        body: "x".into(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(unknown, MailError::Invalid(_)));
+            assert_eq!(unknown.to_string(), "no such task: zzzz");
+            assert_eq!(count(&db, "thread").await, 1);
+            assert_eq!(count(&db, "message").await, 1);
+
+            let a_worker = Caller {
+                project: "a",
+                name: "worker",
+            };
+            let local = mail
+                .create_thread(a_worker, start("tester", "Local", "x"))
+                .await
+                .unwrap();
+            assert_eq!(local.project, "a");
+            assert_eq!(local.from, "worker@a");
+            assert_eq!(local.to, "tester@a");
+            let view = mail.thread(a_worker, &local.thread).await.unwrap();
+            assert_eq!(view.thread.task.as_deref(), Some("abcd"));
+            assert_eq!(view.thread.participants, ["worker@a", "tester@a"]);
         });
     }
 
@@ -1045,7 +1297,7 @@ mod tests {
             c.unwrap();
             assert_eq!(
                 rows(&db, "SELECT reader, seen_at FROM cursor").await,
-                [json!({"reader": "coder", "seen_at": first.created})]
+                [json!({"reader": "coder@project", "seen_at": first.created})]
             );
         });
     }

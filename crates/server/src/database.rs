@@ -15,8 +15,8 @@ use surrealdb::types::{NotFoundError, QueryError};
 use tokio::sync::{Mutex, Semaphore};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const WRITE_ATTEMPTS: usize = 5;
-const WRITE_BACKOFF: [Duration; 4] = [
+const STORE_ATTEMPTS: usize = 5;
+const STORE_BACKOFF: [Duration; 4] = [
     Duration::from_millis(50),
     Duration::from_millis(100),
     Duration::from_millis(200),
@@ -31,8 +31,8 @@ pub enum ClientError {
     Message(String),
 }
 
-/// A write's connection failure, store failure, or domain refusal. Only a
-/// store failure classified as transient is retried.
+/// A store operation's connection failure, store failure, or domain refusal.
+/// Only a store failure classified as transient is retried.
 #[derive(Debug)]
 pub enum WriteError<E> {
     Client(ClientError),
@@ -159,7 +159,28 @@ impl Database {
             .await
             .expect("the database write gate is never closed");
         let db = self.client().await.map_err(WriteError::Client)?;
-        let result = retry_write(&mut operation, db).await;
+        let result = retry_store(&mut operation, db, "write").await;
+        if matches!(result, Err(WriteError::Store(_))) {
+            self.disconnect().await;
+        }
+        result
+    }
+
+    /// Run one whole store read on the shared client. Every retry calls
+    /// `operation` again, so a multi-query read starts over. Reads do not take
+    /// the write permit and may run alongside writes and each other.
+    pub async fn read<T, E, F, Fut>(
+        &self,
+        mut operation: F,
+    ) -> Result<T, WriteError<E>>
+    where
+        F: FnMut(Surreal<Any>) -> Fut + Send,
+        Fut: Future<Output = Result<T, WriteError<E>>> + Send,
+        T: Send,
+        E: Send,
+    {
+        let db = self.client().await.map_err(WriteError::Client)?;
+        let result = retry_store(&mut operation, db, "read").await;
         if matches!(result, Err(WriteError::Store(_))) {
             self.disconnect().await;
         }
@@ -184,7 +205,23 @@ impl Database {
             .acquire()
             .await
             .expect("the database write gate is never closed");
-        retry_write(&mut operation, client.clone()).await
+        retry_store(&mut operation, client.clone(), "write").await
+    }
+
+    /// The same ungated retry loop for a repository on an already connected
+    /// test client.
+    #[cfg(test)]
+    pub(crate) async fn read_on<T, E, F, Fut>(
+        client: &Surreal<Any>,
+        mut operation: F,
+    ) -> Result<T, WriteError<E>>
+    where
+        F: FnMut(Surreal<Any>) -> Fut + Send,
+        Fut: Future<Output = Result<T, WriteError<E>>> + Send,
+        T: Send,
+        E: Send,
+    {
+        retry_store(&mut operation, client.clone(), "read").await
     }
 
     /// Drop the cached client; the next operation reconnects.
@@ -271,11 +308,12 @@ impl Database {
     }
 }
 
-/// Retry only transient store failures, never a domain refusal. The caller
-/// holds the write permit for this whole loop.
-async fn retry_write<T, E, C, F, Fut>(
+/// Retry only transient store failures, never a domain refusal. Writes hold
+/// their permit for this whole loop; reads run it without the permit.
+async fn retry_store<T, E, C, F, Fut>(
     operation: &mut F,
     context: C,
+    operation_kind: &'static str,
 ) -> Result<T, WriteError<E>>
 where
     C: Clone + Send,
@@ -284,30 +322,32 @@ where
     T: Send,
     E: Send,
 {
-    for attempt in 1..=WRITE_ATTEMPTS {
+    for attempt in 1..=STORE_ATTEMPTS {
         match operation(context.clone()).await {
             Ok(value) => return Ok(value),
             Err(WriteError::Store(error)) if is_retryable(&error) => {
                 let reason = retry_reason(&error);
-                if attempt == WRITE_ATTEMPTS {
+                if attempt == STORE_ATTEMPTS {
                     tracing::warn!(
                         attempts = attempt,
+                        operation = operation_kind,
                         kind = error.details().kind_str(),
                         reason,
-                        "store write failed after retries"
+                        "store operation failed after retries"
                     );
                     return Err(WriteError::Store(error));
                 }
-                let backoff = WRITE_BACKOFF[attempt - 1];
+                let backoff = STORE_BACKOFF[attempt - 1];
                 let delay = backoff
                     + Duration::from_millis(jitter_ms(backoff.as_millis() as u64));
                 tracing::debug!(
                     attempt,
                     next_attempt = attempt + 1,
                     backoff_ms = delay.as_millis(),
+                    operation = operation_kind,
                     kind = error.details().kind_str(),
                     reason,
-                    "retrying store write"
+                    "retrying store operation"
                 );
                 tokio::time::sleep(delay).await;
             }
@@ -321,40 +361,43 @@ where
 /// structured errors. Cloud resource failures still arrive as messages, so
 /// keep a narrow message fallback for those known transient replies.
 fn is_retryable(error: &surrealdb::Error) -> bool {
-    if error.details().is_validation()
-        || error.details().is_thrown()
-        || error.to_string().to_ascii_lowercase().contains("assert")
+    // A failed ASSERT is a domain refusal even when its text happens to
+    // mention a transaction. Otherwise known transient replies win over the
+    // broad validation/thrown categories: SurrealDB has reported missing
+    // transactions through both, and the mail write must still retry them.
+    if error_chain(error)
+        .any(|error| error.to_string().to_ascii_lowercase().contains("assert"))
     {
-        return false;
-    }
-    if matches!(error.query_details(), Some(QueryError::TransactionConflict))
-        || matches!(error.not_found_details(), Some(NotFoundError::Transaction))
-    {
-        return true;
-    }
-    if error.details().is_not_found() {
         return false;
     }
     retry_reason(error).is_some()
 }
 
 fn retry_reason(error: &surrealdb::Error) -> Option<&'static str> {
-    if matches!(error.query_details(), Some(QueryError::TransactionConflict)) {
-        return Some("transaction_conflict");
-    }
-    if matches!(error.not_found_details(), Some(NotFoundError::Transaction)) {
-        return Some("transaction_not_found");
-    }
-    let message = error.to_string().to_ascii_lowercase();
-    [
-        ("isolate_memory", "isolate_memory"),
-        ("transaction not found", "transaction_not_found"),
-        ("transaction conflict", "transaction_conflict"),
-        ("can be retried", "can_be_retried"),
-        ("overloaded", "overloaded"),
-    ]
-    .into_iter()
-    .find_map(|(needle, reason)| message.contains(needle).then_some(reason))
+    error_chain(error).find_map(|error| {
+        if matches!(error.query_details(), Some(QueryError::TransactionConflict)) {
+            return Some("transaction_conflict");
+        }
+        if matches!(error.not_found_details(), Some(NotFoundError::Transaction)) {
+            return Some("transaction_not_found");
+        }
+        let message = error.to_string().to_ascii_lowercase();
+        [
+            ("isolate_memory", "isolate_memory"),
+            ("transaction not found", "transaction_not_found"),
+            ("transaction conflict", "transaction_conflict"),
+            ("can be retried", "can_be_retried"),
+            ("overloaded", "overloaded"),
+        ]
+        .into_iter()
+        .find_map(|(needle, reason)| message.contains(needle).then_some(reason))
+    })
+}
+
+fn error_chain(
+    error: &surrealdb::Error,
+) -> impl Iterator<Item = &surrealdb::Error> {
+    std::iter::successors(Some(error), |error| error.cause())
 }
 
 /// A small deterministic-per-process mixer avoids a random dependency. The
@@ -511,10 +554,28 @@ mod tests {
             "The transaction does not exist".into(),
             Some(NotFoundError::Transaction),
         )));
+        // The cloud has returned this transient failure under validation and
+        // beneath a context error; neither shape may bypass the retry loop.
+        assert!(is_retryable(&surrealdb::Error::validation(
+            "Transaction not found (store)".into(),
+            None,
+        )));
+        let wrapped = surrealdb::Error::internal("mail write failed".into())
+            .with_cause(surrealdb::Error::not_found(
+                "The transaction does not exist".into(),
+                Some(NotFoundError::Transaction),
+            ));
+        assert!(is_retryable(&wrapped));
+        assert_eq!(retry_reason(&wrapped), Some("transaction_not_found"));
         for error in [
             surrealdb::Error::validation("parse error".into(), None),
             surrealdb::Error::validation("ASSERT expression failed".into(), None),
             surrealdb::Error::internal("ASSERT expression failed".into()),
+            surrealdb::Error::thrown("ASSERT expression failed".into()),
+            surrealdb::Error::validation(
+                "ASSERT expression failed: Transaction not found".into(),
+                None,
+            ),
             surrealdb::Error::not_found(
                 "The record does not exist".into(),
                 Some(NotFoundError::Record {
@@ -547,7 +608,44 @@ mod tests {
             }
         };
         let result: Result<usize, WriteError<()>> =
-            retry_write(&mut operation, ()).await;
+            retry_store(&mut operation, (), "write").await;
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn a_read_retries_without_waiting_for_the_write_gate() {
+        let client = connect("mem://").await.unwrap();
+        let database = Database {
+            configuration: Configuration::Ready(settings()),
+            client: Arc::new(Mutex::new(Some(client))),
+            writes: Arc::new(Semaphore::new(1)),
+        };
+        let _permit = database
+            .writes
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the database write gate is never closed");
+        let mut attempts = 0;
+        let operation = |_| {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                if attempt < 3 {
+                    Err(WriteError::Store(surrealdb::Error::validation(
+                        "Transaction not found (store)".into(),
+                        None,
+                    )))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        };
+        let result: Result<usize, WriteError<()>> =
+            tokio::time::timeout(Duration::from_secs(2), database.read(operation))
+                .await
+                .expect("a read does not wait for the write gate");
         assert_eq!(result.unwrap(), 3);
         assert_eq!(attempts, 3);
     }
@@ -564,7 +662,7 @@ mod tests {
             }
         };
         let result: Result<(), WriteError<crate::task::TaskError>> =
-            retry_write(&mut operation, ()).await;
+            retry_store(&mut operation, (), "write").await;
         assert!(matches!(
             result,
             Err(WriteError::Refused(crate::task::TaskError::Conflict {

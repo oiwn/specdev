@@ -10,8 +10,9 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use specdev_api::task::{
-    CommentRequest, EventKind, Link, LinkRequest, ListQuery, MoveRequest, NewTask,
-    SetRequest, Task, TaskEvent, TaskPatch,
+    ApproveRequest, CommentRequest, EventKind, Link, LinkRequest, ListQuery,
+    MoveRequest, NewTask, ScopeRequest, SetRequest, Stage, Status, Task, TaskEvent,
+    TaskPatch,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
@@ -20,9 +21,10 @@ use surrealdb::method::Transaction;
 use tokio::sync::Semaphore;
 
 use super::{
-    BoxFuture, TaskError, TaskRepo, TaskView, check_comment, check_fields,
-    check_link_request, check_list, check_move, check_name, check_new_task,
-    check_set, check_task_id, hidden, next_task_id, position, project_task,
+    BoxFuture, TaskError, TaskRepo, TaskView, check_approval_status, check_approve,
+    check_comment, check_fields, check_link_request, check_list, check_move,
+    check_name, check_new_task, check_scope_request, check_scope_status, check_set,
+    check_task_id, check_transition, hidden, next_task_id, position, project_task,
     task_map, task_record,
 };
 use crate::database::{ClientError, Database, WriteError};
@@ -86,19 +88,6 @@ impl SurrealTasks {
         self
     }
 
-    async fn db(&self) -> Result<Surreal<Any>, TaskError> {
-        match &self.source {
-            Source::Lazy(database) => {
-                database.client().await.map_err(|error| match error {
-                    ClientError::Unconfigured => TaskError::Unconfigured,
-                    ClientError::Message(message) => TaskError::Store(message),
-                })
-            }
-            #[cfg(test)]
-            Source::Connected { client, .. } => Ok(client.clone()),
-        }
-    }
-
     async fn write<T, F, Fut>(&self, operation: F) -> Result<T, Refusal>
     where
         F: FnMut(Surreal<Any>) -> Fut + Send,
@@ -111,6 +100,22 @@ impl SurrealTasks {
             #[cfg(test)]
             Source::Connected { client, writes } => {
                 Database::write_on(writes, client, operation).await
+            }
+        }
+    }
+
+    async fn read<T, F, Fut>(&self, operation: F) -> Result<T, Refusal>
+    where
+        F: FnMut(Surreal<Any>) -> Fut + Send,
+        Fut: Future<Output = Result<T, Refusal>> + Send,
+        T: Send,
+        TaskError: Send,
+    {
+        match &self.source {
+            Source::Lazy(database) => database.read(operation).await,
+            #[cfg(test)]
+            Source::Connected { client, .. } => {
+                Database::read_on(client, operation).await
             }
         }
     }
@@ -166,11 +171,7 @@ impl SurrealTasks {
                     "parent": task.parent,
                     "source": task.source,
                     "scope": task.scope,
-                    "goal": task.goal,
-                    "plan": task.plan,
-                    "acceptance": task.acceptance,
-                    "review": task.review,
-                    "summary": task.summary,
+                    "body": task.body,
                     "at": now,
                 });
                 let mut response = tx.query(sql).bind(vars).await?.check()?;
@@ -322,6 +323,131 @@ impl SurrealTasks {
         .await
     }
 
+    async fn approve_task(
+        &self,
+        project: &str,
+        actor: &str,
+        id: &str,
+        request: &ApproveRequest,
+    ) -> Result<Task, Refusal> {
+        self.write(|db| async move {
+            let now = now_ms();
+            let tx = db.begin().await?;
+            let written = async {
+                let sql = "SELECT *, record::id(id) AS `key` FROM task \
+                       WHERE project = $project AND short = $short LIMIT 1";
+                let row =
+                    select_tx(&tx, sql, json!({ "project": project, "short": id }))
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| hidden(id))?;
+                let current = task_from_row(row)?;
+                if current.version != request.version {
+                    return Err(TaskError::Conflict {
+                        current: current.version,
+                    }
+                    .into());
+                }
+                check_approval_status(&current)?;
+                let (task, key) = update_versioned(
+                    &tx,
+                    project,
+                    id,
+                    request.version,
+                    "approval = $approval",
+                    json!({ "approval": request.note }),
+                    now,
+                )
+                .await?;
+                append_event(
+                    &tx,
+                    &key,
+                    now,
+                    actor,
+                    EventKind::DraftApproved,
+                    &request.note,
+                    None,
+                )
+                .await?;
+                Ok(task)
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
+    }
+
+    async fn write_scope(
+        &self,
+        project: &str,
+        actor: &str,
+        id: &str,
+        request: &ScopeRequest,
+    ) -> Result<Task, Refusal> {
+        self.write(|db| async move {
+            let now = now_ms();
+            let tx = db.begin().await?;
+            let written = async {
+                let sql = "SELECT *, record::id(id) AS `key` FROM task \
+                       WHERE project = $project AND short = $short LIMIT 1";
+                let row =
+                    select_tx(&tx, sql, json!({ "project": project, "short": id }))
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| hidden(id))?;
+                let current = task_from_row(row)?;
+                if current.version != request.version {
+                    return Err(TaskError::Conflict {
+                        current: current.version,
+                    }
+                    .into());
+                }
+                check_scope_status(&current)?;
+                for path in &request.remove {
+                    if !current.scope.contains(path) {
+                        return Err(TaskError::Invalid(format!(
+                            "cannot remove {path:?}: it is not in the task's scope"
+                        ))
+                        .into());
+                    }
+                }
+                let mut scope = current.scope.clone();
+                for path in &request.add {
+                    if !scope.contains(path) {
+                        scope.push(path.clone());
+                    }
+                }
+                scope.retain(|path| !request.remove.contains(path));
+                let (task, key) = update_versioned(
+                    &tx,
+                    project,
+                    id,
+                    request.version,
+                    "scope = $scope",
+                    json!({ "scope": scope }),
+                    now,
+                )
+                .await?;
+                append_event(
+                    &tx,
+                    &key,
+                    now,
+                    actor,
+                    EventKind::Scope,
+                    &request.reason,
+                    Some(json!({ "add": request.add, "remove": request.remove })),
+                )
+                .await?;
+                Ok(task)
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
+    }
+
     async fn move_task(
         &self,
         project: &str,
@@ -348,17 +474,93 @@ impl SurrealTasks {
                     }
                     .into());
                 }
-                let stage = match request.stage {
-                    Some(_stage) => ", stage = $stage".to_string(),
-                    None => ", stage = NONE".into(),
+                check_transition(&current, request)?;
+
+                let attempts_changed = current.status == Status::InProgress
+                    && current.stage == Some(Stage::Verify)
+                    && request.status == Status::InProgress
+                    && request.stage == Some(Stage::Fix);
+                let attempts = if attempts_changed {
+                    current.attempts.checked_add(1).ok_or_else(|| {
+                        TaskError::Invalid("the task attempt count overflowed".into())
+                    })?
+                } else {
+                    current.attempts
                 };
-                let assignments = format!("status = $status{stage}");
+                let auto_blocked = attempts_changed
+                    && request.max_attempts.is_some_and(|cap| attempts > cap);
+                let target_status = if auto_blocked {
+                    Status::Blocked
+                } else {
+                    request.status
+                };
+                let target_stage = if auto_blocked { None } else { request.stage };
+                let blocked_reason = if auto_blocked {
+                    Some(format!(
+                        "repair budget exhausted after {attempts} attempts"
+                    ))
+                } else if target_status == Status::Blocked {
+                    request.reason.clone()
+                } else {
+                    None
+                };
+
+                if current.status != Status::InProgress
+                    && target_status == Status::InProgress
+                {
+                    let sql = "SELECT short FROM task \
+                               WHERE project = $project AND status = 'in-progress' \
+                               AND short != $short LIMIT 1";
+                    let holder = select_tx(
+                        &tx,
+                        sql,
+                        json!({ "project": project, "short": id }),
+                    )
+                    .await?
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.get("short").and_then(Value::as_str).map(str::to_string));
+                    if let Some(holder) = holder {
+                        return Err(TaskError::Invalid(format!(
+                            "another task is already in progress in this project: {holder}"
+                        ))
+                        .into());
+                    }
+                }
+
+                let mut assignments = vec!["status = $status".to_string()];
+                if target_stage.is_some() {
+                    assignments.push("stage = $stage".to_string());
+                } else {
+                    assignments.push("stage = NONE".to_string());
+                }
+                if attempts_changed {
+                    assignments.push("attempts = $attempts".to_string());
+                }
+                if target_status == Status::Blocked {
+                    assignments.push("blocked_reason = $blocked_reason".to_string());
+                } else if current.status == Status::Blocked
+                    || current.blocked_reason.is_some()
+                {
+                    assignments.push("blocked_reason = NONE".to_string());
+                }
+                if current.status == Status::Draft
+                    && target_status == Status::Ready
+                {
+                    assignments.push("approved_scope = $approved_scope".to_string());
+                }
+                if current.status == Status::Ready
+                    && target_status == Status::InProgress
+                {
+                    assignments.push("baseline = $baseline".to_string());
+                }
                 let vars = json!({
-                    "project": project,
-                    "short": id,
-                    "version": request.version,
-                    "status": request.status.as_str(),
-                    "stage": request.stage.map(|stage| stage.as_str()),
+                    "status": target_status.as_str(),
+                    "stage": target_stage.map(|stage| stage.as_str()),
+                    "attempts": attempts,
+                    "blocked_reason": blocked_reason,
+                    "approved_scope": current.scope,
+                    "baseline": request.baseline.clone().unwrap_or_default(),
                     "at": now,
                 });
                 let (task, key) = update_versioned(
@@ -366,24 +568,39 @@ impl SurrealTasks {
                     project,
                     id,
                     request.version,
-                    &assignments,
+                    &assignments.join(", "),
                     vars,
                     now,
                 )
                 .await?;
-                append_event(
-                    &tx,
-                    &key,
-                    now,
-                    actor,
-                    EventKind::Transition,
-                    "",
-                    Some(json!({
-                        "from": position(current.status, current.stage),
-                        "to": position(request.status, request.stage),
-                    })),
-                )
-                .await?;
+
+                let from = position(current.status, current.stage);
+                let to = position(target_status, target_stage);
+                let (kind, body, data) = match target_status {
+                    Status::Done => (
+                        EventKind::Accepted,
+                        request.accept.as_deref().unwrap_or_default(),
+                        Some(json!({ "from": from })),
+                    ),
+                    Status::Blocked => (
+                        EventKind::Blocked,
+                        blocked_reason.as_deref().unwrap_or_default(),
+                        None,
+                    ),
+                    Status::Dropped => (
+                        EventKind::Dropped,
+                        request.reason.as_deref().unwrap_or_default(),
+                        None,
+                    ),
+                    _ => {
+                        let mut data = json!({ "from": from, "to": to });
+                        if attempts_changed {
+                            data["attempts"] = json!(attempts);
+                        }
+                        (EventKind::Transition, "", Some(data))
+                    }
+                };
+                append_event(&tx, &key, now, actor, kind, body, data).await?;
                 Ok(task)
             }
             .await;
@@ -613,8 +830,10 @@ impl TaskRepo for SurrealTasks {
             if let Some(fields) = fields {
                 check_fields(fields)?;
             }
-            let db = self.db().await?;
-            match self.load(&db, project, id, fields).await {
+            let result = self
+                .read(|db| async move { self.load(&db, project, id, fields).await })
+                .await;
+            match result {
                 Ok(view) => Ok(view),
                 Err(error) => Err(self.refused(error).await),
             }
@@ -628,8 +847,13 @@ impl TaskRepo for SurrealTasks {
     ) -> BoxFuture<'a, Result<Vec<Task>, TaskError>> {
         Box::pin(async move {
             check_list(&query)?;
-            let db = self.db().await?;
-            match self.load_list(&db, project, &query).await {
+            let result = self
+                .read(|db| {
+                    let query = query.clone();
+                    async move { self.load_list(&db, project, &query).await }
+                })
+                .await;
+            match result {
                 Ok(tasks) => Ok(tasks),
                 Err(error) => Err(self.refused(error).await),
             }
@@ -647,6 +871,40 @@ impl TaskRepo for SurrealTasks {
             check_task_id(id)?;
             check_set(actor, &request)?;
             match self.set_fields(project, actor, id, &request).await {
+                Ok(task) => Ok(task),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn approve<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        request: ApproveRequest,
+    ) -> BoxFuture<'a, Result<Task, TaskError>> {
+        Box::pin(async move {
+            check_task_id(id)?;
+            check_approve(actor, &request)?;
+            match self.approve_task(project, actor, id, &request).await {
+                Ok(task) => Ok(task),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn change_scope<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        request: ScopeRequest,
+    ) -> BoxFuture<'a, Result<Task, TaskError>> {
+        Box::pin(async move {
+            check_task_id(id)?;
+            check_scope_request(actor, &request)?;
+            match self.write_scope(project, actor, id, &request).await {
                 Ok(task) => Ok(task),
                 Err(error) => Err(self.refused(error).await),
             }
@@ -696,8 +954,10 @@ impl TaskRepo for SurrealTasks {
         Box::pin(async move {
             check_task_id(id)?;
             check_name(actor, "the caller")?;
-            let db = self.db().await?;
-            match self.load_events(&db, project, id).await {
+            let result = self
+                .read(|db| async move { self.load_events(&db, project, id).await })
+                .await;
+            match result {
                 Ok(events) => Ok(events),
                 Err(error) => Err(self.refused(error).await),
             }
@@ -747,6 +1007,9 @@ fn patch_assignment(
     if let Some(risk) = patch.risk {
         add("risk", json!(risk.as_str()));
     }
+    if let Some(grade) = &patch.grade {
+        add("grade", json!(grade));
+    }
     if let Some(labels) = &patch.labels {
         add("labels", json!(labels));
     }
@@ -762,20 +1025,8 @@ fn patch_assignment(
     if let Some(scope) = &patch.scope {
         add("scope", json!(scope));
     }
-    if let Some(goal) = &patch.goal {
-        add("goal", json!(goal));
-    }
-    if let Some(plan) = &patch.plan {
-        add("plan", json!(plan));
-    }
-    if let Some(acceptance) = &patch.acceptance {
-        add("acceptance", json!(acceptance));
-    }
-    if let Some(review) = &patch.review {
-        add("review", json!(review));
-    }
-    if let Some(summary) = &patch.summary {
-        add("summary", json!(summary));
+    if let Some(body) = &patch.body {
+        add("body", json!(body));
     }
     (assignments.join(", "), vars, fields)
 }
@@ -901,8 +1152,7 @@ fn task_statement(new: &NewTask) -> String {
     format!(
         "CREATE task SET short = $short, project = $project, title = $title, \
          kind = $kind, status = 'draft', priority = $priority, risk = $risk, \
-         labels = $labels{}{}, scope = $scope, goal = $goal, plan = $plan, \
-         acceptance = $acceptance, review = $review, summary = $summary, \
+         labels = $labels{}{}, scope = $scope, body = $body, \
          created = $at, updated = $at, version = 1",
         set("parent", new.parent.as_deref()),
         set("source", new.source.as_deref()),
@@ -926,6 +1176,9 @@ fn task_from_row(mut row: Value) -> Result<Task, TaskError> {
         .remove("short")
         .ok_or_else(|| unreadable("no short task id"))?;
     object.insert("id".into(), short);
+    for field in ["goal", "plan", "acceptance", "review", "summary"] {
+        object.insert(field.into(), Value::String(String::new()));
+    }
     serde_json::from_value(row).map_err(unreadable)
 }
 
@@ -1009,14 +1262,17 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
+    use specdev_api::pipeline::{self, Position};
     use specdev_api::task::{
-        CommentRequest, EventKind, Kind, LinkKind, LinkRequest, ListQuery,
-        MAX_COMMENT, MAX_TEXT, MAX_TITLE, MoveRequest, NewTask, Priority, Risk,
-        SetRequest, Stage, Status, TaskPatch, valid_task_id,
+        ApproveRequest, CommentRequest, EventKind, Kind, LinkKind, LinkRequest,
+        ListQuery, MAX_BODY, MAX_COMMENT, MAX_TITLE, MoveRequest, NewTask,
+        Priority, Risk, ScopeRequest, SetRequest, Stage, Status, TaskPatch,
+        valid_task_id,
     };
     use surrealdb::Surreal;
 
     use super::*;
+    use crate::task::is_open;
     use crate::testkit::scenario;
 
     /// A task repository on a fresh SurrealDB in memory with the real
@@ -1128,9 +1384,10 @@ mod tests {
             parent: None,
             source: None,
             scope: Vec::new(),
-            goal: String::new(),
-            plan: String::new(),
-            acceptance: String::new(),
+            body: "# Body\n".into(),
+            goal: "legacy goal".into(),
+            plan: "legacy plan".into(),
+            acceptance: "legacy acceptance".into(),
         }
     }
 
@@ -1140,11 +1397,13 @@ mod tests {
             kind: None,
             priority: None,
             risk: None,
+            grade: None,
             labels: None,
             assignee: None,
             parent: None,
             source: None,
             scope: None,
+            body: None,
             goal: None,
             plan: None,
             acceptance: None,
@@ -1162,7 +1421,90 @@ mod tests {
             version,
             status,
             stage,
+            reason: None,
+            max_attempts: None,
+            baseline: None,
+            accept: None,
         }
+    }
+
+    /// Put a test record at a pipeline position without spending moves getting
+    /// there. Status and stage literals come only from the closed API enums.
+    async fn seed_position(
+        db: &Surreal<Any>,
+        project: &str,
+        id: &str,
+        at: Position,
+        approved: bool,
+    ) {
+        let stage = at.stage.map_or_else(
+            || "NONE".to_string(),
+            |stage| format!("'{}'", stage.as_str()),
+        );
+        let approval = if approved { "$approval" } else { "NONE" };
+        let blocked_reason = if at.status == Status::Blocked {
+            "$blocked_reason"
+        } else {
+            "NONE"
+        };
+        let sql = format!(
+            "UPDATE task SET status = '{}', stage = {stage}, \
+             approval = {approval}, blocked_reason = {blocked_reason} \
+             WHERE project = $project AND short = $short",
+            at.status.as_str()
+        );
+        db.query(sql)
+            .bind(json!({
+                "project": project,
+                "short": id,
+                "approval": "approved",
+                "blocked_reason": "seeded block",
+            }))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    async fn start_task(
+        repo: &SurrealTasks,
+        db: &Surreal<Any>,
+        project: &str,
+        title: &str,
+    ) -> Task {
+        let created = repo.create(project, "orch", new(title)).await.unwrap();
+        seed_position(
+            db,
+            project,
+            &created.id,
+            Position {
+                status: Status::Draft,
+                stage: None,
+            },
+            true,
+        )
+        .await;
+        let ready = repo
+            .transition(
+                project,
+                "orch",
+                &created.id,
+                move_to(created.version, Status::Ready, None),
+            )
+            .await
+            .unwrap();
+        repo.transition(
+            project,
+            "orch",
+            &created.id,
+            move_to(ready.version, Status::InProgress, Some(Stage::Implement)),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn pos(value: &str) -> Position {
+        value.parse().unwrap()
     }
 
     fn ids(tasks: &[Task]) -> Vec<&str> {
@@ -1186,6 +1528,7 @@ mod tests {
                         parent: Some("a234".into()),
                         source: Some("specs/tracks/task-store.md".into()),
                         scope: vec!["crates/server".into()],
+                        body: "# Store tasks\n".into(),
                         goal: "One repository.".into(),
                         plan: "Copy the mailbox patterns.".into(),
                         acceptance: "The scenarios pass.".into(),
@@ -1198,6 +1541,10 @@ mod tests {
             assert_eq!(created.status, Status::Draft);
             assert_eq!(created.version, 1);
             assert_eq!(created.created, created.updated);
+            assert_eq!(created.body, "# Store tasks\n");
+            assert!(created.goal.is_empty());
+            assert!(created.plan.is_empty());
+            assert!(created.acceptance.is_empty());
             assert!(created.review.is_empty());
             assert!(created.summary.is_empty());
 
@@ -1466,9 +1813,65 @@ mod tests {
                     repo.get("project", id, None).await,
                     Err(TaskError::NotFound(_))
                 ));
+                assert!(matches!(
+                    repo.approve(
+                        "project",
+                        "orch",
+                        id,
+                        ApproveRequest {
+                            version: created.version,
+                            note: "approved".into(),
+                        },
+                    )
+                    .await,
+                    Err(TaskError::NotFound(_))
+                ));
+                assert!(matches!(
+                    repo.change_scope(
+                        "project",
+                        "orch",
+                        id,
+                        ScopeRequest {
+                            version: created.version,
+                            add: vec!["src".into()],
+                            remove: Vec::new(),
+                            reason: "a new boundary".into(),
+                        },
+                    )
+                    .await,
+                    Err(TaskError::NotFound(_))
+                ));
             }
             assert!(matches!(
                 repo.get("other", &created.id, None).await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert!(matches!(
+                repo.approve(
+                    "other",
+                    "orch",
+                    &created.id,
+                    ApproveRequest {
+                        version: created.version,
+                        note: "approved".into(),
+                    },
+                )
+                .await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert!(matches!(
+                repo.change_scope(
+                    "other",
+                    "orch",
+                    &created.id,
+                    ScopeRequest {
+                        version: created.version,
+                        add: vec!["src".into()],
+                        remove: Vec::new(),
+                        reason: "a new boundary".into(),
+                    },
+                )
+                .await,
                 Err(TaskError::NotFound(_))
             ));
             assert!(repo.list("other", empty_query()).await.unwrap().is_empty());
@@ -1489,8 +1892,8 @@ mod tests {
                     ..new("Too long")
                 },
                 NewTask {
-                    goal: "é".repeat(MAX_TEXT + 1),
-                    ..new("Long goal")
+                    body: "é".repeat(MAX_BODY + 1),
+                    ..new("Long body")
                 },
                 NewTask {
                     labels: vec!["Bad Label".into()],
@@ -1607,7 +2010,8 @@ mod tests {
                 title: Some("After".into()),
                 labels: Some(vec!["api".into()]),
                 assignee: Some("worker-1".into()),
-                goal: Some("Ship it.".into()),
+                grade: Some("M".into()),
+                body: Some("# After\n".into()),
                 ..empty_patch()
             };
             let updated = repo
@@ -1624,7 +2028,9 @@ mod tests {
             assert_eq!(updated.title, "After");
             assert_eq!(updated.labels, ["api"]);
             assert_eq!(updated.assignee.as_deref(), Some("worker-1"));
-            assert_eq!(updated.goal, "Ship it.");
+            assert_eq!(updated.grade.as_deref(), Some("M"));
+            assert_eq!(updated.body, "# After\n");
+            assert!(updated.goal.is_empty());
             assert_eq!(updated.status, created.status);
 
             let events = repo.events("project", "orch", &created.id).await.unwrap();
@@ -1633,7 +2039,7 @@ mod tests {
             assert_eq!(events[1].actor, "worker-1");
             assert_eq!(
                 events[1].data,
-                json!({"fields": ["title", "labels", "assignee", "goal"]})
+                json!({"fields": ["title", "grade", "labels", "assignee", "body"]})
             );
             assert!(matches!(
                 repo.update_fields(
@@ -1677,7 +2083,11 @@ mod tests {
                     ..empty_patch()
                 },
                 TaskPatch {
-                    review: Some("x".repeat(MAX_TEXT + 1)),
+                    grade: Some("x".repeat(33)),
+                    ..empty_patch()
+                },
+                TaskPatch {
+                    body: Some("x".repeat(MAX_BODY + 1)),
                     ..empty_patch()
                 },
             ] {
@@ -1701,76 +2111,800 @@ mod tests {
     }
 
     #[test]
-    fn transition_records_positions_and_only_allows_a_stage_in_progress() {
+    fn every_legal_move_and_block_or_drop_decision_is_accepted() {
         scenario(async {
-            let (repo, _) = tasks().await;
-            let created =
-                repo.create("project", "orch", new("Move")).await.unwrap();
-            assert!(matches!(
-                repo.transition(
+            let (repo, db) = tasks().await;
+            let positions = pipeline::all_positions();
+            let mut edges = Vec::new();
+            for from in &positions {
+                for to in &positions {
+                    if pipeline::is_legal(*from, *to) {
+                        edges.push((*from, *to));
+                    }
+                }
+                if is_open(from.status) {
+                    edges.push((*from, pos("blocked")));
+                }
+                if is_open(from.status) || from.status == Status::Blocked {
+                    edges.push((*from, pos("dropped")));
+                }
+            }
+
+            for (index, (from, to)) in edges.into_iter().enumerate() {
+                let project = format!("project-{index}");
+                let mut new = new("Legal move");
+                new.scope = vec!["src".into()];
+                let created = repo.create(&project, "orch", new).await.unwrap();
+                seed_position(&db, &project, &created.id, from, true).await;
+                let mut request = move_to(created.version, to.status, to.stage);
+                if matches!(to.status, Status::Blocked | Status::Dropped) {
+                    request.reason = Some("because".into());
+                }
+                if to.status == Status::Done {
+                    request.accept = Some("accepted".into());
+                }
+                if from == pos("ready") && to == pos("in-progress/implement") {
+                    request.baseline = Some(vec!["dirty.rs".into()]);
+                }
+                if from == pos("in-progress/verify") && to == pos("in-progress/fix")
+                {
+                    request.max_attempts = Some(1);
+                }
+                let moved = repo
+                    .transition(&project, "orch", &created.id, request)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (moved.status, moved.stage),
+                    (to.status, to.stage),
+                    "{from} → {to}"
+                );
+                assert_eq!(moved.version, created.version + 1);
+                if from == pos("draft") && to == pos("ready") {
+                    assert_eq!(moved.approved_scope, ["src"]);
+                }
+                if from == pos("ready") && to == pos("in-progress/implement") {
+                    assert_eq!(moved.baseline, ["dirty.rs"]);
+                }
+                if from == pos("in-progress/verify") && to == pos("in-progress/fix")
+                {
+                    assert_eq!(moved.attempts, 1);
+                }
+                if from.status == Status::Blocked {
+                    assert!(moved.blocked_reason.is_none(), "{from} → {to}");
+                }
+                let events =
+                    repo.events(&project, "orch", &created.id).await.unwrap();
+                let event = events.last().unwrap();
+                match to.status {
+                    Status::Done => {
+                        assert_eq!(event.kind, EventKind::Accepted);
+                        assert_eq!(event.body, "accepted");
+                        assert_eq!(event.data, json!({"from": from.to_string()}));
+                    }
+                    Status::Blocked => {
+                        assert_eq!(event.kind, EventKind::Blocked);
+                        assert_eq!(event.body, "because");
+                    }
+                    Status::Dropped => {
+                        assert_eq!(event.kind, EventKind::Dropped);
+                        assert_eq!(event.body, "because");
+                    }
+                    _ => {
+                        assert_eq!(event.kind, EventKind::Transition);
+                        assert_eq!(event.data["from"], from.to_string());
+                        assert_eq!(event.data["to"], to.to_string());
+                        if from == pos("in-progress/verify")
+                            && to == pos("in-progress/fix")
+                        {
+                            assert_eq!(event.data["attempts"], 1);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn illegal_moves_are_refused_with_their_legal_targets() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Illegal"))
+                .await
+                .unwrap();
+            seed_position(
+                &db,
+                "project",
+                &created.id,
+                pos("in-progress/verify"),
+                true,
+            )
+            .await;
+            let error = repo
+                .transition(
                     "project",
                     "orch",
                     &created.id,
-                    move_to(1, Status::Ready, Some(Stage::Implement)),
+                    move_to(created.version, Status::Approval, None),
                 )
-                .await,
-                Err(TaskError::Invalid(_))
-            ));
+                .await
+                .unwrap_err();
+            let message = error.to_string();
+            for target in [
+                "in-progress/review",
+                "in-progress/fix",
+                "blocked",
+                "dropped",
+            ] {
+                assert!(message.contains(target), "{message}");
+            }
+            assert!(matches!(error, TaskError::Invalid(_)));
+            let unchanged = repo.get("project", &created.id, None).await.unwrap();
+            assert_eq!(unchanged.task["status"], "in-progress");
+            assert_eq!(unchanged.task["version"], 1);
+            assert_eq!(
+                repo.events("project", "orch", &created.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn only_one_task_per_project_can_enter_in_progress() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let holder = start_task(&repo, &db, "project", "Holder").await;
+            let mut waiting = new("Waiting");
+            waiting.scope = vec!["src".into()];
+            let waiting = repo.create("project", "orch", waiting).await.unwrap();
+            seed_position(&db, "project", &waiting.id, pos("draft"), true).await;
+            let ready = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &waiting.id,
+                    move_to(waiting.version, Status::Ready, None),
+                )
+                .await
+                .unwrap();
+            let error = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &waiting.id,
+                    move_to(
+                        ready.version,
+                        Status::InProgress,
+                        Some(Stage::Implement),
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(&holder.id), "{error}");
+            let stored = repo.get("project", &waiting.id, None).await.unwrap();
+            assert_eq!(stored.task["status"], "ready");
+            assert_eq!(stored.task["version"], 2);
+
+            let other = start_task(&repo, &db, "other", "Other project").await;
+            assert_eq!(other.status, Status::InProgress);
+        });
+    }
+
+    #[test]
+    fn draft_ready_requires_approval_and_snapshots_the_current_scope() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let mut new = new("Approval");
+            new.scope = vec!["old".into()];
+            let created = repo.create("project", "orch", new).await.unwrap();
+            let error = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &created.id,
+                    move_to(created.version, Status::Ready, None),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("approval"), "{error}");
+            seed_position(&db, "project", &created.id, pos("draft"), true).await;
+            db.query("UPDATE task SET scope = $scope WHERE short = $short")
+                .bind(json!({"scope": ["current"], "short": created.id}))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
             let ready = repo
                 .transition(
                     "project",
                     "orch",
                     &created.id,
-                    move_to(1, Status::Ready, None),
+                    move_to(created.version, Status::Ready, None),
                 )
                 .await
                 .unwrap();
+            assert_eq!(ready.approved_scope, ["current"]);
+        });
+    }
+
+    #[test]
+    fn draft_approval_validates_replaces_and_records_every_note() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Approval notes"))
+                .await
+                .unwrap();
+            for note in [String::new(), " \n".into(), "é".repeat(MAX_COMMENT + 1)]
+            {
+                assert!(matches!(
+                    repo.approve(
+                        "project",
+                        "orch",
+                        &created.id,
+                        ApproveRequest {
+                            version: created.version,
+                            note,
+                        },
+                    )
+                    .await,
+                    Err(TaskError::Invalid(_))
+                ));
+            }
             assert_eq!(
-                (ready.status, ready.stage, ready.version),
-                (Status::Ready, None, 2)
+                repo.events("project", "orch", &created.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
             );
-            let active = repo
-                .transition(
+
+            let note = "é".repeat(MAX_COMMENT);
+            let approved = repo
+                .approve(
                     "project",
                     "orch",
                     &created.id,
-                    move_to(2, Status::InProgress, Some(Stage::Implement)),
+                    ApproveRequest {
+                        version: created.version,
+                        note: note.clone(),
+                    },
                 )
                 .await
                 .unwrap();
-            assert_eq!(active.stage, Some(Stage::Implement));
-            assert_eq!(active.version, 3);
-            let done = repo
-                .transition(
+            assert_eq!(approved.version, 2);
+            assert_eq!(approved.approval.as_deref(), Some(note.as_str()));
+            assert!(matches!(
+                repo.approve(
                     "project",
                     "orch",
                     &created.id,
-                    move_to(3, Status::Done, None),
+                    ApproveRequest {
+                        version: created.version,
+                        note: "stale".into(),
+                    },
+                )
+                .await,
+                Err(TaskError::Conflict { current: 2 })
+            ));
+            let replaced = repo
+                .approve(
+                    "project",
+                    "orch",
+                    &created.id,
+                    ApproveRequest {
+                        version: approved.version,
+                        note: "final note".into(),
+                    },
                 )
                 .await
                 .unwrap();
-            assert_eq!(
-                (done.status, done.stage, done.version),
-                (Status::Done, None, 4)
-            );
+            assert_eq!(replaced.version, 3);
+            assert_eq!(replaced.approval.as_deref(), Some("final note"));
             let events = repo.events("project", "orch", &created.id).await.unwrap();
             assert_eq!(
                 events.iter().map(|event| event.kind).collect::<Vec<_>>(),
                 [
                     EventKind::Created,
-                    EventKind::Transition,
-                    EventKind::Transition,
-                    EventKind::Transition
+                    EventKind::DraftApproved,
+                    EventKind::DraftApproved
                 ]
             );
-            assert_eq!(events[1].data, json!({"from": "draft", "to": "ready"}));
+            assert_eq!(events[1].body, note);
+            assert_eq!(events[2].body, "final note");
+
+            for at in pipeline::all_positions()
+                .into_iter()
+                .filter(|at| at.status != Status::Draft)
+            {
+                seed_position(&db, "project", &created.id, at, true).await;
+                let error = repo
+                    .approve(
+                        "project",
+                        "orch",
+                        &created.id,
+                        ApproveRequest {
+                            version: replaced.version,
+                            note: "too late".into(),
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, TaskError::Invalid(_)));
+                assert!(
+                    error.to_string().contains(&at.status.to_string()),
+                    "{error}"
+                );
+            }
             assert_eq!(
-                events[2].data,
-                json!({"from": "ready", "to": "in-progress/implement"})
+                repo.events("project", "orch", &created.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                3
             );
+        });
+    }
+
+    #[test]
+    fn scope_changes_skip_existing_adds_and_leave_the_approved_scope_alone() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let mut new = new("Scope changes");
+            new.scope = vec!["src".into(), "old".into()];
+            let created = repo.create("project", "orch", new).await.unwrap();
+            db.query(
+                "UPDATE task SET approved_scope = $approved WHERE short = $short",
+            )
+            .bind(json!({"approved": ["approved"], "short": created.id}))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+            let request = ScopeRequest {
+                version: created.version,
+                add: vec!["src".into(), "new".into(), "new".into()],
+                remove: vec!["old".into()],
+                reason: "the implementation moved".into(),
+            };
+            let changed = repo
+                .change_scope("project", "orch", &created.id, request.clone())
+                .await
+                .unwrap();
+            assert_eq!(changed.version, 2);
+            assert_eq!(changed.scope, ["src", "new"]);
+            assert_eq!(changed.approved_scope, ["approved"]);
+            let events = repo.events("project", "orch", &created.id).await.unwrap();
+            assert_eq!(events.last().unwrap().kind, EventKind::Scope);
+            assert_eq!(events.last().unwrap().body, request.reason);
             assert_eq!(
-                events[3].data,
-                json!({"from": "in-progress/implement", "to": "done"})
+                events.last().unwrap().data,
+                json!({"add": request.add, "remove": request.remove})
+            );
+
+            let skipped = repo
+                .change_scope(
+                    "project",
+                    "orch",
+                    &created.id,
+                    ScopeRequest {
+                        version: changed.version,
+                        add: vec!["src".into()],
+                        remove: Vec::new(),
+                        reason: "already included".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(skipped.version, 3);
+            assert_eq!(skipped.scope, ["src", "new"]);
+            assert_eq!(skipped.approved_scope, ["approved"]);
+            assert!(matches!(
+                repo.change_scope(
+                    "project",
+                    "orch",
+                    &created.id,
+                    ScopeRequest {
+                        version: changed.version,
+                        add: vec!["stale".into()],
+                        remove: Vec::new(),
+                        reason: "stale".into(),
+                    },
+                )
+                .await,
+                Err(TaskError::Conflict { current: 3 })
+            ));
+            assert_eq!(
+                repo.events("project", "orch", &created.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                3
+            );
+        });
+    }
+
+    #[test]
+    fn scope_validates_paths_reasons_and_membership_before_writing() {
+        scenario(async {
+            let (repo, _) = tasks().await;
+            let mut new = new("Scope refusals");
+            new.scope = vec!["src".into()];
+            let created = repo.create("project", "orch", new).await.unwrap();
+            let request = |add: Vec<String>, remove: Vec<String>, reason: &str| {
+                ScopeRequest {
+                    version: created.version,
+                    add,
+                    remove,
+                    reason: reason.into(),
+                }
+            };
+            for invalid in [
+                request(Vec::new(), Vec::new(), "no paths"),
+                request(vec!["new".into()], Vec::new(), ""),
+                request(vec!["new".into()], Vec::new(), " \n"),
+                request(
+                    vec!["new".into()],
+                    Vec::new(),
+                    &"é".repeat(MAX_COMMENT + 1),
+                ),
+                request(vec!["new".into()], vec!["missing".into()], "missing"),
+            ] {
+                assert!(matches!(
+                    repo.change_scope("project", "orch", &created.id, invalid)
+                        .await,
+                    Err(TaskError::Invalid(_))
+                ));
+            }
+            for path in [
+                String::new(),
+                "   ".into(),
+                "/absolute".into(),
+                "../outside".into(),
+                "src/../outside".into(),
+                "é".repeat(513),
+            ] {
+                for remove in [false, true] {
+                    let invalid = if remove {
+                        request(Vec::new(), vec![path.clone()], "bad path")
+                    } else {
+                        request(vec![path.clone()], Vec::new(), "bad path")
+                    };
+                    assert!(matches!(
+                        repo.change_scope("project", "orch", &created.id, invalid)
+                            .await,
+                        Err(TaskError::Invalid(_))
+                    ));
+                }
+            }
+            let stored = repo.get("project", &created.id, None).await.unwrap();
+            assert_eq!(stored.task["version"], 1);
+            assert_eq!(stored.task["scope"], json!(["src"]));
+            assert_eq!(
+                repo.events("project", "orch", &created.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            let boundary = "é".repeat(512);
+            let changed = repo
+                .change_scope(
+                    "project",
+                    "orch",
+                    &created.id,
+                    request(vec![boundary.clone()], Vec::new(), "at the limit"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(changed.scope, ["src", &boundary]);
+        });
+    }
+
+    #[test]
+    fn scope_is_allowed_only_while_the_task_is_open() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Scope status"))
+                .await
+                .unwrap();
+            db.query(
+                "UPDATE task SET approved_scope = $approved WHERE short = $short",
+            )
+            .bind(json!({"approved": ["approved"], "short": created.id}))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+            let mut current = created;
+            for (index, at) in pipeline::all_positions().into_iter().enumerate() {
+                seed_position(&db, "project", &current.id, at, true).await;
+                let result = repo
+                    .change_scope(
+                        "project",
+                        "orch",
+                        &current.id,
+                        ScopeRequest {
+                            version: current.version,
+                            add: vec![format!("path-{index}")],
+                            remove: Vec::new(),
+                            reason: "an open status accepts scope changes".into(),
+                        },
+                    )
+                    .await;
+                if is_open(at.status) {
+                    current = result.unwrap();
+                    assert_eq!(current.approved_scope, ["approved"]);
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(matches!(error, TaskError::Invalid(_)));
+                    assert!(
+                        error.to_string().contains(&at.status.to_string()),
+                        "{error}"
+                    );
+                }
+            }
+            assert_eq!(current.version, 8);
+            assert_eq!(
+                repo.events("project", "orch", &current.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                8
+            );
+        });
+    }
+
+    #[test]
+    fn done_requires_an_acceptance_quote_and_records_an_accepted_event() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Acceptance"))
+                .await
+                .unwrap();
+            for accept in [
+                None,
+                Some(String::new()),
+                Some(" \n".into()),
+                Some("é".repeat(MAX_COMMENT + 1)),
+            ] {
+                assert!(matches!(
+                    repo.transition(
+                        "project",
+                        "orch",
+                        &created.id,
+                        MoveRequest {
+                            accept,
+                            ..move_to(created.version, Status::Done, None)
+                        },
+                    )
+                    .await,
+                    Err(TaskError::Invalid(_))
+                ));
+            }
+            for from in pipeline::all_positions()
+                .into_iter()
+                .filter(|at| at.status != Status::Approval)
+            {
+                seed_position(&db, "project", &created.id, from, true).await;
+                let error = repo
+                    .transition(
+                        "project",
+                        "orch",
+                        &created.id,
+                        MoveRequest {
+                            accept: Some("not approval".into()),
+                            ..move_to(created.version, Status::Done, None)
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, TaskError::Invalid(_)));
+                assert!(error.to_string().contains("illegal task move"), "{error}");
+            }
+            let stored = repo.get("project", &created.id, None).await.unwrap();
+            assert_eq!(stored.task["version"], 1);
+            assert_eq!(
+                repo.events("project", "orch", &created.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            seed_position(&db, "project", &created.id, pos("approval"), true).await;
+            let quote = "é".repeat(MAX_COMMENT);
+            let done = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &created.id,
+                    MoveRequest {
+                        accept: Some(quote.clone()),
+                        ..move_to(created.version, Status::Done, None)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(done.status, Status::Done);
+            assert_eq!(done.version, 2);
+            let events = repo.events("project", "orch", &created.id).await.unwrap();
+            let accepted = events.last().unwrap();
+            assert_eq!(accepted.kind, EventKind::Accepted);
+            assert_eq!(accepted.body, quote);
+            assert_eq!(accepted.data, json!({"from": "approval"}));
+        });
+    }
+
+    #[test]
+    fn verify_fix_counts_attempts_and_blocks_past_the_cap() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let mut active = start_task(&repo, &db, "project", "Repairs").await;
+            active = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &active.id,
+                    move_to(
+                        active.version,
+                        Status::InProgress,
+                        Some(Stage::Verify),
+                    ),
+                )
+                .await
+                .unwrap();
+            let mut request =
+                move_to(active.version, Status::InProgress, Some(Stage::Fix));
+            request.max_attempts = Some(1);
+            let fixed = repo
+                .transition("project", "orch", &active.id, request)
+                .await
+                .unwrap();
+            assert_eq!(fixed.status, Status::InProgress);
+            assert_eq!(fixed.stage, Some(Stage::Fix));
+            assert_eq!(fixed.attempts, 1);
+            let verify = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &fixed.id,
+                    move_to(fixed.version, Status::InProgress, Some(Stage::Verify)),
+                )
+                .await
+                .unwrap();
+            let mut request =
+                move_to(verify.version, Status::InProgress, Some(Stage::Fix));
+            request.max_attempts = Some(1);
+            let blocked = repo
+                .transition("project", "orch", &verify.id, request)
+                .await
+                .unwrap();
+            assert_eq!(blocked.status, Status::Blocked);
+            assert_eq!(blocked.stage, None);
+            assert_eq!(blocked.attempts, 2);
+            assert_eq!(
+                blocked.blocked_reason.as_deref(),
+                Some("repair budget exhausted after 2 attempts")
+            );
+            let events = repo.events("project", "orch", &active.id).await.unwrap();
+            assert_eq!(events.last().unwrap().kind, EventKind::Blocked);
+            assert_eq!(
+                events.last().unwrap().body,
+                "repair budget exhausted after 2 attempts"
+            );
+
+            let ready = repo
+                .transition(
+                    "project",
+                    "orch",
+                    &blocked.id,
+                    move_to(blocked.version, Status::Ready, None),
+                )
+                .await
+                .unwrap();
+            assert!(ready.blocked_reason.is_none());
+        });
+    }
+
+    #[test]
+    fn block_and_drop_require_reasons_and_record_them_as_event_bodies() {
+        scenario(async {
+            let (repo, _) = tasks().await;
+            let created = repo
+                .create("project", "orch", new("Reasons"))
+                .await
+                .unwrap();
+            for status in [Status::Blocked, Status::Dropped] {
+                for reason in [None, Some(""), Some("  \n")] {
+                    let mut request = move_to(created.version, status, None);
+                    request.reason = reason.map(str::to_string);
+                    assert!(matches!(
+                        repo.transition("project", "orch", &created.id, request)
+                            .await,
+                        Err(TaskError::Invalid(_))
+                    ));
+                }
+            }
+            assert_eq!(
+                repo.events("project", "orch", &created.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let mut request = move_to(created.version, Status::Blocked, None);
+            request.reason = Some("waiting for review".into());
+            let blocked = repo
+                .transition("project", "orch", &created.id, request)
+                .await
+                .unwrap();
+            assert_eq!(
+                blocked.blocked_reason.as_deref(),
+                Some("waiting for review")
+            );
+            let events = repo.events("project", "orch", &created.id).await.unwrap();
+            assert_eq!(events.last().unwrap().kind, EventKind::Blocked);
+            assert_eq!(events.last().unwrap().body, "waiting for review");
+
+            let mut request = move_to(blocked.version, Status::Dropped, None);
+            request.reason = Some("no longer needed".into());
+            let dropped = repo
+                .transition("project", "orch", &blocked.id, request)
+                .await
+                .unwrap();
+            assert_eq!(dropped.status, Status::Dropped);
+            assert!(dropped.blocked_reason.is_none());
+            let events = repo.events("project", "orch", &blocked.id).await.unwrap();
+            assert_eq!(events.last().unwrap().kind, EventKind::Dropped);
+            assert_eq!(events.last().unwrap().body, "no longer needed");
+        });
+    }
+
+    #[test]
+    fn a_stale_move_version_still_conflicts_without_an_event() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let created =
+                repo.create("project", "orch", new("Stale")).await.unwrap();
+            seed_position(&db, "project", &created.id, pos("draft"), true).await;
+            repo.update_fields(
+                "project",
+                "orch",
+                &created.id,
+                set_request(
+                    created.version,
+                    TaskPatch {
+                        title: Some("Changed".into()),
+                        ..empty_patch()
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                repo.transition(
+                    "project",
+                    "orch",
+                    &created.id,
+                    move_to(created.version, Status::Ready, None),
+                )
+                .await,
+                Err(TaskError::Conflict { current: 2 })
+            ));
+            assert_eq!(
+                repo.events("project", "orch", &created.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
             );
         });
     }
@@ -1875,7 +3009,7 @@ mod tests {
             let request = LinkRequest {
                 version: from.version,
                 to: to.id.clone(),
-                kind: LinkKind::Relates,
+                kind: LinkKind::Depends,
                 remove: false,
             };
             let linked = repo
@@ -1888,7 +3022,7 @@ mod tests {
                 [Link {
                     from: from.id.clone(),
                     to: to.id.clone(),
-                    kind: LinkKind::Relates,
+                    kind: LinkKind::Depends,
                 }]
             );
             assert!(matches!(
@@ -1899,7 +3033,7 @@ mod tests {
                     LinkRequest {
                         version: linked.version,
                         to: to.id.clone(),
-                        kind: LinkKind::Relates,
+                        kind: LinkKind::Depends,
                         remove: false,
                     },
                 )
@@ -1914,7 +3048,7 @@ mod tests {
                     LinkRequest {
                         version: from.version,
                         to: to.id.clone(),
-                        kind: LinkKind::Relates,
+                        kind: LinkKind::Depends,
                         remove: false,
                     },
                 )
@@ -1983,7 +3117,7 @@ mod tests {
                     LinkRequest {
                         version: linked.version,
                         to: to.id.clone(),
-                        kind: LinkKind::Relates,
+                        kind: LinkKind::Depends,
                         remove: true,
                     },
                 )
@@ -2001,11 +3135,11 @@ mod tests {
             assert_eq!(events.len(), 3);
             assert_eq!(
                 events[1].data,
-                json!({"link": "relates", "to": to.id, "removed": false})
+                json!({"link": "depends", "to": to.id, "removed": false})
             );
             assert_eq!(
                 events[2].data,
-                json!({"link": "relates", "to": to.id, "removed": true})
+                json!({"link": "depends", "to": to.id, "removed": true})
             );
             assert_eq!(count(&db, "task_link").await, 0);
         });
@@ -2042,7 +3176,10 @@ mod tests {
                     "other",
                     "orch",
                     &task.id,
-                    move_to(task.version, Status::Done, None),
+                    MoveRequest {
+                        accept: Some("accepted".into()),
+                        ..move_to(task.version, Status::Done, None)
+                    },
                 )
                 .await,
                 Err(TaskError::NotFound(_))
@@ -2114,6 +3251,10 @@ mod tests {
         let sql = task_statement(&task);
         for name in ["parent", "source"] {
             assert!(sql.contains(&format!(", {name} = ${name}")), "{sql}");
+        }
+        assert!(sql.contains("body = $body"), "{sql}");
+        for old in ["goal", "plan", "acceptance", "review", "summary"] {
+            assert!(!sql.contains(old), "{sql}");
         }
         assert_eq!(set("source", None), "");
         assert_eq!(set("source", Some("spec")), ", source = $source");

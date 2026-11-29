@@ -29,16 +29,16 @@ DEFINE FIELD OVERWRITE assignee ON task TYPE option<string>;
 DEFINE FIELD OVERWRITE parent ON task TYPE option<string>;
 DEFINE FIELD OVERWRITE source ON task TYPE option<string>;
 DEFINE FIELD OVERWRITE scope ON task TYPE array<string>;
-DEFINE FIELD OVERWRITE goal ON task TYPE string
-	ASSERT string::len($value) <= 20000;
-DEFINE FIELD OVERWRITE plan ON task TYPE string
-	ASSERT string::len($value) <= 20000;
-DEFINE FIELD OVERWRITE acceptance ON task TYPE string
-	ASSERT string::len($value) <= 20000;
-DEFINE FIELD OVERWRITE review ON task TYPE string
-	ASSERT string::len($value) <= 20000;
-DEFINE FIELD OVERWRITE summary ON task TYPE string
-	ASSERT string::len($value) <= 20000;
+DEFINE FIELD OVERWRITE body ON task TYPE string
+	ASSERT string::len($value) <= 65536;
+DEFINE FIELD OVERWRITE grade ON task TYPE option<string>
+	ASSERT $value = NONE OR string::len($value) <= 32;
+DEFINE FIELD OVERWRITE attempts ON task TYPE int
+	ASSERT $value >= 0 DEFAULT 0;
+DEFINE FIELD OVERWRITE blocked_reason ON task TYPE option<string>;
+DEFINE FIELD OVERWRITE approval ON task TYPE option<string>;
+DEFINE FIELD OVERWRITE approved_scope ON task TYPE array<string> DEFAULT [];
+DEFINE FIELD OVERWRITE baseline ON task TYPE array<string> DEFAULT [];
 DEFINE FIELD OVERWRITE created ON task TYPE int;
 DEFINE FIELD OVERWRITE updated ON task TYPE int;
 DEFINE FIELD OVERWRITE version ON task TYPE int
@@ -53,7 +53,7 @@ DEFINE FIELD OVERWRITE task ON task_event TYPE record<task>;
 DEFINE FIELD OVERWRITE at ON task_event TYPE int;
 DEFINE FIELD OVERWRITE actor ON task_event TYPE string;
 DEFINE FIELD OVERWRITE kind ON task_event TYPE string
-	ASSERT $value INSIDE ['created', 'set', 'transition', 'comment', 'report', 'review', 'approval', 'remark'];
+	ASSERT $value INSIDE ['created', 'set', 'transition', 'draft-approved', 'scope', 'blocked', 'dropped', 'accepted', 'comment', 'report', 'review', 'approval', 'remark'];
 DEFINE FIELD OVERWRITE body ON task_event TYPE string
 	ASSERT string::len($value) <= 4000;
 DEFINE FIELD OVERWRITE data ON task_event TYPE option<object> FLEXIBLE;
@@ -63,6 +63,6 @@ DEFINE INDEX OVERWRITE task_event_by_task_at ON task_event FIELDS task, at;
 DEFINE TABLE OVERWRITE task_link TYPE RELATION IN task OUT task SCHEMAFULL;
 
 DEFINE FIELD OVERWRITE kind ON task_link TYPE string
-	ASSERT $value INSIDE ['blocks', 'relates', 'duplicates'];
+	ASSERT $value INSIDE ['blocks', 'depends', 'relates', 'duplicates'];
 
 DEFINE INDEX OVERWRITE task_link_by_in_out_kind ON task_link FIELDS `in`, out, kind UNIQUE;

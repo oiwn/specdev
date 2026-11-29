@@ -1,6 +1,8 @@
 //! The `/v1` routes. Every error is an HTTP status plus
 //! `{"error": {"code", "message"}}` (see `specdev_api::v1::code`).
 
+use std::collections::HashSet;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,25 +14,36 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Serialize;
 use specdev_api::calllog;
+use specdev_api::project::{Project as StoredProject, ProjectList, ProjectPatch};
 use specdev_api::task::{
-    CommentRequest, LinkRequest, ListQuery, MoveRequest, NewTask, SetRequest, Task,
-    TaskEvent, TaskEvents, TaskList,
+    ApproveRequest, CommentRequest, LinkRequest, ListQuery, MoveRequest, NewTask,
+    ScopeRequest, SetRequest, Task, TaskEvent, TaskEvents, TaskList,
 };
 use specdev_api::trust::{self, IdentityError, Project};
 use specdev_api::v1::{
     self, CloseRequest, DecideRequest, ErrorBody, ErrorDetail, Inbox, MessageView,
     Reindex, SendRequest, Sent, ThreadView, code,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 
 use crate::code::CodeError;
 use crate::database::Database;
 use crate::decide::DecideError;
 use crate::events::{EventError, Reader};
-use crate::mail::{Caller, MailError, MailRepo, NewThread, Post};
+use crate::mail::{
+    Caller, MailError, MailRepo, NewThread, Post, check_message_id, check_name,
+    check_new_thread, check_post_input, check_thread_id,
+};
+use crate::project::{ProjectError, ProjectRepo, check_patch, check_slug};
 use crate::store::Store;
-use crate::task::{TaskError, TaskRepo, TaskView, task_from_view};
+use crate::task::{
+    TaskError, TaskRepo, TaskView, check_approve, check_comment, check_fields,
+    check_link_request, check_list, check_move, check_name as check_task_name,
+    check_new_task, check_scope_request, check_set, check_task_id, position,
+    task_from_view,
+};
 use crate::telemetry::{self, Failure, Trace};
 use crate::worker::Inference;
 
@@ -48,13 +61,31 @@ pub struct App {
     pub database: Database,
     /// The mailbox: the remote store, or plain maps in the socket tests.
     pub mail: Arc<dyn MailRepo>,
+    /// Stored project metadata in the same remote store.
+    pub projects: Arc<dyn ProjectRepo>,
     /// Stored tasks, their history, and links in the same remote store.
     pub tasks: Arc<dyn TaskRepo>,
+    /// Slugs successfully ensured in this process.
+    pub(crate) ensured_projects: Arc<Mutex<HashSet<String>>>,
     /// Telemetry: the background reader of the event logs, and the rebuild.
     pub events: Arc<Reader>,
     pub started: Instant,
     /// Notified by `POST /v1/shutdown`; `serve` waits on it.
     pub shutdown: Arc<Notify>,
+}
+
+impl App {
+    /// Ensure the caller's project once per process. The lock spans the write
+    /// so concurrent first requests cannot both try to create the record.
+    async fn ensure_project(&self, slug: &str) -> Result<(), ProjectError> {
+        let mut ensured = self.ensured_projects.lock().await;
+        if ensured.contains(slug) {
+            return Ok(());
+        }
+        self.projects.ensure(slug, slug).await?;
+        ensured.insert(slug.into());
+        Ok(())
+    }
 }
 
 pub fn router(app: App) -> Router {
@@ -63,6 +94,9 @@ pub fn router(app: App) -> Router {
         .route(v1::HEALTH, get(health))
         .route(v1::PROJECT, get(project))
         .route(v1::PROJECT_RESET, post(reset))
+        .route(v1::PROJECTS, get(project_list))
+        .route(v1::PROJECT_RECORD, get(project_get))
+        .route(v1::PROJECT_SET, post(project_set))
         .route(v1::DECIDE, post(decide))
         .route(v1::CODE_STATS, post(code_stats))
         .route(v1::MAIL_SEND, post(mail_send))
@@ -73,6 +107,8 @@ pub fn router(app: App) -> Router {
         .route(v1::TASKS, post(task_create).get(task_list))
         .route(v1::TASK, get(task_get))
         .route(v1::TASK_SET, post(task_set))
+        .route(v1::TASK_APPROVE, post(task_approve))
+        .route(v1::TASK_SCOPE, post(task_scope))
         .route(v1::TASK_MOVE, post(task_move))
         .route(v1::TASK_COMMENT, post(task_comment))
         .route(v1::TASK_EVENTS, get(task_history))
@@ -137,7 +173,7 @@ impl From<IdentityError> for ApiError {
             IdentityError::NotTrusted { .. } | IdentityError::NotGit(_) => {
                 (StatusCode::FORBIDDEN, code::UNTRUSTED)
             }
-            IdentityError::TrustFile(_) => {
+            IdentityError::TrustFile(_) | IdentityError::InvalidSlug { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, code::INTERNAL)
             }
         };
@@ -268,6 +304,45 @@ impl From<TaskError> for ApiError {
     }
 }
 
+impl From<ProjectError> for ApiError {
+    fn from(error: ProjectError) -> Self {
+        let message = error.to_string();
+        let (status, code) = match error {
+            ProjectError::NotFound(_) => (StatusCode::NOT_FOUND, code::NOT_FOUND),
+            ProjectError::Invalid(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            }
+            ProjectError::Unconfigured => {
+                (StatusCode::SERVICE_UNAVAILABLE, code::STORE_UNCONFIGURED)
+            }
+            ProjectError::Store(_) => (StatusCode::BAD_GATEWAY, code::STORE),
+        };
+        Self::new(status, code, message)
+    }
+}
+
+impl From<ProjectError> for TaskError {
+    fn from(error: ProjectError) -> Self {
+        match error {
+            ProjectError::NotFound(message) => Self::NotFound(message),
+            ProjectError::Invalid(message) => Self::Invalid(message),
+            ProjectError::Unconfigured => Self::Unconfigured,
+            ProjectError::Store(message) => Self::Store(message),
+        }
+    }
+}
+
+impl From<ProjectError> for MailError {
+    fn from(error: ProjectError) -> Self {
+        match error {
+            ProjectError::NotFound(message) => Self::NotFound(message),
+            ProjectError::Invalid(message) => Self::Invalid(message),
+            ProjectError::Unconfigured => Self::Unconfigured,
+            ProjectError::Store(message) => Self::Store(message),
+        }
+    }
+}
+
 impl From<EventError> for ApiError {
     fn from(error: EventError) -> Self {
         let message = error.to_string();
@@ -352,6 +427,23 @@ fn task_actor(headers: &HeaderMap) -> Result<String, ApiError> {
 struct TaskCaller<'a> {
     project: &'a str,
     actor: &'a str,
+}
+
+/// A moved task plus the position it came from. Flattening keeps every old
+/// task response field in place and adds `from` without changing old clients.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MoveResponse {
+    #[serde(flatten)]
+    task: Task,
+    from: String,
+}
+
+impl Deref for MoveResponse {
+    type Target = Task;
+
+    fn deref(&self) -> &Self::Target {
+        &self.task
+    }
 }
 
 fn task_identity(
@@ -610,6 +702,67 @@ async fn reset(
     Ok(Json(project))
 }
 
+/// `GET /v1/projects`: every stored project. The trusted root is ensured
+/// before the first project-store request in this process.
+async fn project_list(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<ProjectList>, ApiError> {
+    let project = known_project(&app, &headers)?;
+    Ok(Json(list_projects(&app, &project.id).await?))
+}
+
+/// `GET /v1/projects/{slug}`: any stored project, not only the caller's.
+async fn project_get(
+    State(app): State<App>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<StoredProject>, ApiError> {
+    let project = known_project(&app, &headers)?;
+    Ok(Json(get_project(&app, &project.id, &slug).await?))
+}
+
+/// `POST /v1/projects/{slug}/set`: patch editable project metadata.
+async fn project_set(
+    State(app): State<App>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<ProjectPatch>, JsonRejection>,
+) -> Result<Json<StoredProject>, ApiError> {
+    let project = known_project(&app, &headers)?;
+    let Json(patch) = body?;
+    Ok(Json(set_project(&app, &project.id, &slug, patch).await?))
+}
+
+async fn list_projects(app: &App, caller: &str) -> Result<ProjectList, ApiError> {
+    app.ensure_project(caller).await?;
+    Ok(ProjectList {
+        projects: app.projects.list().await?,
+    })
+}
+
+async fn get_project(
+    app: &App,
+    caller: &str,
+    slug: &str,
+) -> Result<StoredProject, ApiError> {
+    check_slug(slug)?;
+    app.ensure_project(caller).await?;
+    Ok(app.projects.get(slug).await?)
+}
+
+async fn set_project(
+    app: &App,
+    caller: &str,
+    slug: &str,
+    patch: ProjectPatch,
+) -> Result<StoredProject, ApiError> {
+    check_slug(slug)?;
+    check_patch(&patch)?;
+    app.ensure_project(caller).await?;
+    Ok(app.projects.update(slug, patch).await?)
+}
+
 async fn decide(
     State(app): State<App>,
     body: Result<Json<DecideRequest>, JsonRejection>,
@@ -740,9 +893,14 @@ async fn send(
             };
             // The repository takes its own copy.
             trace
-                .recorded(app.mail.post(caller, post.clone()), |result| {
-                    telemetry::posted(&post, result)
-                })
+                .recorded(
+                    async {
+                        check_post_input(&caller, &post)?;
+                        app.ensure_project(caller.project).await?;
+                        app.mail.post(caller, post.clone()).await
+                    },
+                    |result| telemetry::posted(&post, result),
+                )
                 .await?
                 .message
         }
@@ -755,9 +913,14 @@ async fn send(
                 body: request.body,
             };
             trace
-                .recorded(app.mail.create_thread(caller, new.clone()), |result| {
-                    telemetry::created(&new, result)
-                })
+                .recorded(
+                    async {
+                        check_new_thread(&caller, &new)?;
+                        app.ensure_project(caller.project).await?;
+                        app.mail.create_thread(caller, new.clone()).await
+                    },
+                    |result| telemetry::created(&new, result),
+                )
                 .await?
         }
     };
@@ -774,6 +937,8 @@ async fn show(
     caller: Caller<'_>,
     id: &str,
 ) -> Result<MessageView, ApiError> {
+    check_message_id(id)?;
+    app.ensure_project(caller.project).await?;
     let view = app.mail.message(caller, id).await?;
     let (thread, through) = (&view.message.thread, view.message.created);
     trace
@@ -792,6 +957,8 @@ async fn read_thread(
     caller: Caller<'_>,
     id: &str,
 ) -> Result<ThreadView, ApiError> {
+    check_thread_id(id)?;
+    app.ensure_project(caller.project).await?;
     let view = app.mail.thread(caller, id).await?;
     if let Some(through) = view.messages.last().map(|message| message.created) {
         trace
@@ -810,6 +977,8 @@ async fn poll_inbox(
     caller: Caller<'_>,
     wait: u64,
 ) -> Result<Inbox, ApiError> {
+    check_name(caller.name, "the caller")?;
+    app.ensure_project(caller.project).await?;
     let deadline = Instant::now() + Duration::from_secs(wait);
     let threads = loop {
         let threads = tokio::select! {
@@ -835,9 +1004,15 @@ async fn close_thread(
     thread: &str,
 ) -> Result<v1::Thread, ApiError> {
     Ok(trace
-        .recorded(app.mail.close(caller, thread), |_| {
-            telemetry::closed(thread)
-        })
+        .recorded(
+            async {
+                check_thread_id(thread)?;
+                check_name(caller.name, "the caller")?;
+                app.ensure_project(caller.project).await?;
+                app.mail.close(caller, thread).await
+            },
+            |_| telemetry::closed(thread),
+        )
         .await?)
 }
 
@@ -901,6 +1076,46 @@ async fn task_set(
     Ok(Json(set_fields(&app, &trace, caller, &id, request).await?))
 }
 
+/// `POST /v1/tasks/{id}/approve`: record a draft approval note at the
+/// supplied version.
+async fn task_approve(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+    body: Result<Json<ApproveRequest>, JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    let caller = TaskCaller {
+        project: &project.id,
+        actor: &actor,
+    };
+    Ok(Json(
+        approve_task(&app, &trace, caller, &id, request).await?,
+    ))
+}
+
+/// `POST /v1/tasks/{id}/scope`: change implementation scope with a reason at
+/// the supplied version.
+async fn task_scope(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+    body: Result<Json<ScopeRequest>, JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    let caller = TaskCaller {
+        project: &project.id,
+        actor: &actor,
+    };
+    Ok(Json(
+        change_scope(&app, &trace, caller, &id, request).await?,
+    ))
+}
+
 /// `POST /v1/tasks/{id}/move`: change status and stage at the supplied
 /// version.
 async fn task_move(
@@ -909,7 +1124,7 @@ async fn task_move(
     headers: HeaderMap,
     Extension(trace): Extension<Trace>,
     body: Result<Json<MoveRequest>, JsonRejection>,
-) -> Result<Json<Task>, ApiError> {
+) -> Result<Json<MoveResponse>, ApiError> {
     let (project, actor) = task_identity(&app, &headers)?;
     let Json(request) = body?;
     let caller = TaskCaller {
@@ -975,8 +1190,13 @@ async fn create_task(
 ) -> Result<Task, ApiError> {
     Ok(trace
         .recorded(
-            app.tasks
-                .create(caller.project, caller.actor, request.clone()),
+            async {
+                check_new_task(caller.actor, &request)?;
+                app.ensure_project(caller.project).await?;
+                app.tasks
+                    .create(caller.project, caller.actor, request.clone())
+                    .await
+            },
             |result| telemetry::task_created(&request, result),
         )
         .await?)
@@ -987,6 +1207,8 @@ async fn list_tasks(
     project: &str,
     query: ListQuery,
 ) -> Result<Vec<Task>, ApiError> {
+    check_list(&query)?;
+    app.ensure_project(project).await?;
     Ok(app.tasks.list(project, query).await?)
 }
 
@@ -996,6 +1218,11 @@ async fn get_task(
     id: &str,
     fields: Option<&[String]>,
 ) -> Result<TaskView, ApiError> {
+    check_task_id(id)?;
+    if let Some(fields) = fields {
+        check_fields(fields)?;
+    }
+    app.ensure_project(project).await?;
     Ok(app.tasks.get(project, id, fields).await?)
 }
 
@@ -1008,13 +1235,64 @@ async fn set_fields(
 ) -> Result<Task, ApiError> {
     Ok(trace
         .recorded(
-            app.tasks.update_fields(
-                caller.project,
-                caller.actor,
-                id,
-                request.clone(),
-            ),
+            async {
+                check_task_id(id)?;
+                check_set(caller.actor, &request)?;
+                app.ensure_project(caller.project).await?;
+                app.tasks
+                    .update_fields(
+                        caller.project,
+                        caller.actor,
+                        id,
+                        request.clone(),
+                    )
+                    .await
+            },
             |result| telemetry::task_set(id, &request, result),
+        )
+        .await?)
+}
+
+async fn approve_task(
+    app: &App,
+    trace: &Trace,
+    caller: TaskCaller<'_>,
+    id: &str,
+    request: ApproveRequest,
+) -> Result<Task, ApiError> {
+    Ok(trace
+        .recorded(
+            async {
+                check_task_id(id)?;
+                check_approve(caller.actor, &request)?;
+                app.ensure_project(caller.project).await?;
+                app.tasks
+                    .approve(caller.project, caller.actor, id, request.clone())
+                    .await
+            },
+            |result| telemetry::task_approve(id, &request, result),
+        )
+        .await?)
+}
+
+async fn change_scope(
+    app: &App,
+    trace: &Trace,
+    caller: TaskCaller<'_>,
+    id: &str,
+    request: ScopeRequest,
+) -> Result<Task, ApiError> {
+    Ok(trace
+        .recorded(
+            async {
+                check_task_id(id)?;
+                check_scope_request(caller.actor, &request)?;
+                app.ensure_project(caller.project).await?;
+                app.tasks
+                    .change_scope(caller.project, caller.actor, id, request.clone())
+                    .await
+            },
+            |result| telemetry::task_scope(id, &request, result),
         )
         .await?)
 }
@@ -1028,21 +1306,31 @@ async fn transition(
     caller: TaskCaller<'_>,
     id: &str,
     request: MoveRequest,
-) -> Result<Task, ApiError> {
+) -> Result<MoveResponse, ApiError> {
     let before = std::sync::Mutex::new(None);
     let operation = async {
+        check_task_id(id)?;
+        check_move(caller.actor, &request)?;
+        app.ensure_project(caller.project).await?;
         let view = app.tasks.get(caller.project, id, None).await?;
         *before.lock().unwrap() = Some(task_from_view(view)?);
         app.tasks
             .transition(caller.project, caller.actor, id, request.clone())
             .await
     };
-    Ok(trace
+    let task = trace
         .recorded(operation, |result| {
             let before = before.lock().unwrap();
             telemetry::task_transition(id, before.as_ref(), &request, result)
         })
-        .await?)
+        .await?;
+    let from = before
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|task| position(task.status, task.stage))
+        .expect("a successful move read its origin");
+    Ok(MoveResponse { task, from })
 }
 
 async fn add_comment(
@@ -1054,8 +1342,14 @@ async fn add_comment(
 ) -> Result<TaskEvent, ApiError> {
     Ok(trace
         .recorded(
-            app.tasks
-                .comment(caller.project, caller.actor, id, request.clone()),
+            async {
+                check_task_id(id)?;
+                check_comment(caller.actor, &request)?;
+                app.ensure_project(caller.project).await?;
+                app.tasks
+                    .comment(caller.project, caller.actor, id, request.clone())
+                    .await
+            },
             |result| telemetry::task_comment(id, &request, result),
         )
         .await?)
@@ -1067,6 +1361,9 @@ async fn history(
     actor: &str,
     id: &str,
 ) -> Result<Vec<TaskEvent>, ApiError> {
+    check_task_id(id)?;
+    check_task_name(actor, "the caller")?;
+    app.ensure_project(project).await?;
     Ok(app.tasks.events(project, actor, id).await?)
 }
 
@@ -1079,8 +1376,15 @@ async fn change_link(
 ) -> Result<Task, ApiError> {
     Ok(trace
         .recorded(
-            app.tasks
-                .link(caller.project, caller.actor, id, request.clone()),
+            async {
+                check_task_id(id)?;
+                check_link_request(id, &request)?;
+                check_task_name(caller.actor, "the caller")?;
+                app.ensure_project(caller.project).await?;
+                app.tasks
+                    .link(caller.project, caller.actor, id, request.clone())
+                    .await
+            },
             |result| telemetry::task_link(id, &request, result),
         )
         .await?)
@@ -1182,8 +1486,9 @@ mod tests {
     use serde_json::json;
     use specdev_api::event::{Kind as TelemetryKind, Outcome};
     use specdev_api::task::{
-        CommentRequest, EventKind, Kind, LinkKind, LinkRequest, ListQuery,
-        MoveRequest, NewTask, Priority, Risk, SetRequest, Stage, Status, TaskPatch,
+        ApproveRequest, CommentRequest, EventKind, Kind, LinkKind, LinkRequest,
+        ListQuery, MoveRequest, NewTask, Priority, Risk, ScopeRequest, SetRequest,
+        Stage, Status, TaskPatch,
     };
     use specdev_api::v1::{MessageKind, ThreadStatus};
     use surrealdb::Surreal;
@@ -1192,6 +1497,7 @@ mod tests {
     use super::*;
     use crate::events::SurrealEvents;
     use crate::mail::SurrealMail;
+    use crate::project::SurrealProjects;
     use crate::task::SurrealTasks;
     use crate::testkit::scenario;
     use crate::worker::Config;
@@ -1225,7 +1531,7 @@ mod tests {
             kind: MessageKind::Prompt,
             thread: None,
             subject: "Unit 2".into(),
-            task: Some("task-store/2".into()),
+            task: None,
             reply_to: None,
         }
     }
@@ -1247,6 +1553,7 @@ mod tests {
             parent: None,
             source: None,
             scope: vec!["crates/server".into()],
+            body: String::new(),
             goal: String::new(),
             plan: String::new(),
             acceptance: String::new(),
@@ -1270,11 +1577,13 @@ mod tests {
             kind: None,
             priority: None,
             risk: None,
+            grade: None,
             labels: None,
             assignee: None,
             parent: None,
             source: None,
             scope: None,
+            body: None,
             goal: None,
             plan: None,
             acceptance: None,
@@ -1301,25 +1610,33 @@ mod tests {
             store: Store::default(),
             database: Database::unconfigured(),
             mail,
+            projects: Arc::new(SurrealProjects::new(Database::unconfigured())),
             tasks: Arc::new(SurrealTasks::new(Database::unconfigured())),
+            ensured_projects: Arc::new(Mutex::new(HashSet::new())),
             events: no_events(),
             started: Instant::now(),
             shutdown: Arc::new(Notify::new()),
         }
     }
 
-    /// An app whose mailbox and task repository share a fresh SurrealDB in
-    /// memory with both schemas applied.
+    /// An app whose project, mailbox, and task repositories share a fresh
+    /// SurrealDB in memory with all three schemas applied.
     async fn memory_app() -> App {
+        memory_app_and_db().await.0
+    }
+
+    async fn memory_app_and_db() -> (App, Surreal<Any>) {
         let schema = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
+            crate::testkit::PROJECT_SCHEMA,
             crate::testkit::MAIL_SCHEMA,
             crate::testkit::TASK_SCHEMA
         );
         let db: Surreal<Any> = crate::testkit::memory_db(&schema).await;
         let mut app = app(Arc::new(SurrealMail::on(db.clone()))).await;
-        app.tasks = Arc::new(SurrealTasks::on(db));
-        app
+        app.projects = Arc::new(SurrealProjects::on(db.clone()));
+        app.tasks = Arc::new(SurrealTasks::on(db.clone()));
+        (app, db)
     }
 
     #[test]
@@ -1463,6 +1780,109 @@ mod tests {
     }
 
     #[test]
+    fn project_routes_list_get_patch_and_allow_another_slug() {
+        scenario(async {
+            let app = memory_app().await;
+            let listed = list_projects(&app, "caller").await.unwrap();
+            assert_eq!(listed.projects.len(), 1);
+            assert_eq!(listed.projects[0].slug, "caller");
+            assert_eq!(listed.projects[0].name, "caller");
+
+            app.projects.ensure("other", "Other").await.unwrap();
+            let listed = list_projects(&app, "caller").await.unwrap();
+            assert_eq!(
+                listed
+                    .projects
+                    .iter()
+                    .map(|project| project.slug.as_str())
+                    .collect::<Vec<_>>(),
+                ["caller", "other"]
+            );
+            let other = get_project(&app, "caller", "other").await.unwrap();
+            assert_eq!(other.name, "Other");
+
+            let patched = set_project(
+                &app,
+                "caller",
+                "other",
+                ProjectPatch {
+                    name: Some("Renamed".into()),
+                    description: Some("Another checkout's metadata.".into()),
+                    status: Some(specdev_api::project::ProjectStatus::Archived),
+                    remote: Some(Some("https://example.com/other.git".into())),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(patched.slug, "other");
+            assert_eq!(patched.name, "Renamed");
+            assert_eq!(
+                patched.status,
+                specdev_api::project::ProjectStatus::Archived
+            );
+            assert_eq!(
+                get_project(&app, "caller", "other").await.unwrap(),
+                patched
+            );
+
+            let missing = get_project(&app, "caller", "missing").await.unwrap_err();
+            assert_eq!(
+                (missing.status, missing.code),
+                (StatusCode::NOT_FOUND, code::NOT_FOUND)
+            );
+            let invalid = set_project(
+                &app,
+                "caller",
+                "Bad",
+                ProjectPatch {
+                    name: Some("Bad".into()),
+                    ..ProjectPatch::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (invalid.status, invalid.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+            let empty =
+                set_project(&app, "caller", "other", ProjectPatch::default())
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                (empty.status, empty.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+        });
+    }
+
+    #[test]
+    fn task_and_mail_requests_ensure_their_project_once() {
+        scenario(async {
+            let app = memory_app().await;
+            create_task(
+                &app,
+                &quiet(),
+                task_who("worker-1"),
+                task_new("Stored task", "api"),
+            )
+            .await
+            .unwrap();
+            send(&app, &quiet(), who("orch"), prompt("go"))
+                .await
+                .unwrap();
+            let project = app.projects.get("project").await.unwrap();
+            assert_eq!(project.slug, "project");
+            assert_eq!(project.name, "project");
+            assert_eq!(app.ensured_projects.lock().await.len(), 1);
+
+            list_tasks(&app, "project", task_query()).await.unwrap();
+            poll_inbox(&app, who("coder"), 0).await.unwrap();
+            assert_eq!(app.ensured_projects.lock().await.len(), 1);
+        });
+    }
+
+    #[test]
     fn wait_is_whole_seconds_and_the_only_query_parameter() {
         for (query, wait) in [
             (None, 0),
@@ -1525,11 +1945,11 @@ mod tests {
     #[test]
     fn the_task_flow_runs_through_the_repository_and_records_every_write() {
         scenario(async {
-            let app = memory_app().await;
+            let (app, db) = memory_app_and_db().await;
             let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
             let trace = Trace::captured(
                 "worker-1",
-                "rm4k7f3a2q9",
+                "rabcdef2345",
                 Some(specdev_api::event::Project {
                     id: "0123456789abcdef".into(),
                     name: "project".into(),
@@ -1625,22 +2045,55 @@ mod tests {
                 stale.message
             );
 
-            let moved = transition(
+            db.query("UPDATE task SET approval = $approval WHERE short = $short")
+                .bind(json!({"approval": "approved", "short": created.id}))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let ready = transition(
                 &app,
                 &trace,
                 caller,
                 &created.id,
                 MoveRequest {
                     version: set.version,
-                    status: Status::InProgress,
-                    stage: Some(Stage::Implement),
+                    status: Status::Ready,
+                    stage: None,
+                    reason: None,
+                    max_attempts: None,
+                    baseline: None,
+                    accept: None,
                 },
             )
             .await
             .unwrap();
-            assert_eq!(moved.version, 3);
+            assert_eq!(ready.from, "draft");
+            let moved = transition(
+                &app,
+                &trace,
+                caller,
+                &created.id,
+                MoveRequest {
+                    version: ready.version,
+                    status: Status::InProgress,
+                    stage: Some(Stage::Implement),
+                    reason: None,
+                    max_attempts: None,
+                    baseline: Some(vec!["dirty.rs".into()]),
+                    accept: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(moved.from, "ready");
+            assert_eq!(moved.version, 4);
             assert_eq!(moved.status, Status::InProgress);
             assert_eq!(moved.stage, Some(Stage::Implement));
+            assert_eq!(moved.baseline, ["dirty.rs"]);
+            let response = serde_json::to_value(&moved).unwrap();
+            assert_eq!(response["from"], "ready");
+            assert_eq!(response["id"], created.id);
 
             let comment = add_comment(
                 &app,
@@ -1659,7 +2112,7 @@ mod tests {
             let after_comment = get_task(&app, caller.project, &created.id, None)
                 .await
                 .unwrap();
-            assert_eq!(after_comment.task["version"], 3);
+            assert_eq!(after_comment.task["version"], 4);
 
             let events = history(&app, caller.project, caller.actor, &created.id)
                 .await
@@ -1672,10 +2125,11 @@ mod tests {
                     EventKind::Created,
                     EventKind::Set,
                     EventKind::Transition,
+                    EventKind::Transition,
                     EventKind::Report,
                 ]
             );
-            assert_eq!(events[3].body, "a private report");
+            assert_eq!(events[4].body, "a private report");
 
             let linked = change_link(
                 &app,
@@ -1691,7 +2145,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(linked.version, 4);
+            assert_eq!(linked.version, 5);
             let linked_view = get_task(&app, caller.project, &created.id, None)
                 .await
                 .unwrap();
@@ -1749,6 +2203,7 @@ mod tests {
                         Some(code::CONFLICT)
                     ),
                     (TelemetryKind::TaskTransition, Outcome::Ok, None),
+                    (TelemetryKind::TaskTransition, Outcome::Ok, None),
                     (TelemetryKind::TaskComment, Outcome::Ok, None),
                     (TelemetryKind::TaskLink, Outcome::Ok, None),
                 ]
@@ -1756,7 +2211,7 @@ mod tests {
             for event in events.iter() {
                 assert_eq!(
                     (event.actor.as_str(), event.request.as_str()),
-                    ("worker-1", "rm4k7f3a2q9")
+                    ("worker-1", "rabcdef2345")
                 );
                 assert_eq!(
                     serde_json::to_value(&event.project).unwrap(),
@@ -1773,13 +2228,178 @@ mod tests {
     }
 
     #[test]
+    fn approve_scope_and_done_handlers_return_tasks_and_record_the_human_steps() {
+        scenario(async {
+            let (app, db) = memory_app_and_db().await;
+            let caller = task_who("worker-1");
+            let created =
+                create_task(&app, &quiet(), caller, task_new("Human steps", "api"))
+                    .await
+                    .unwrap();
+            let invalid = approve_task(
+                &app,
+                &quiet(),
+                caller,
+                &created.id,
+                ApproveRequest {
+                    version: created.version,
+                    note: " \n".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (invalid.status, invalid.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+            let approved = approve_task(
+                &app,
+                &quiet(),
+                caller,
+                &created.id,
+                ApproveRequest {
+                    version: created.version,
+                    note: "ready to implement".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(approved.version, 2);
+            assert_eq!(approved.approval.as_deref(), Some("ready to implement"));
+            let stale = approve_task(
+                &app,
+                &quiet(),
+                caller,
+                &created.id,
+                ApproveRequest {
+                    version: created.version,
+                    note: "stale".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (stale.status, stale.code),
+                (StatusCode::CONFLICT, code::CONFLICT)
+            );
+
+            let scoped = change_scope(
+                &app,
+                &quiet(),
+                caller,
+                &created.id,
+                ScopeRequest {
+                    version: approved.version,
+                    add: vec!["crates/api".into(), "crates/api".into()],
+                    remove: vec!["crates/server".into()],
+                    reason: "the contract is shared".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(scoped.version, 3);
+            assert_eq!(scoped.scope, ["crates/api"]);
+            assert!(scoped.approved_scope.is_empty());
+            let invalid_scope = change_scope(
+                &app,
+                &quiet(),
+                caller,
+                &created.id,
+                ScopeRequest {
+                    version: scoped.version,
+                    add: vec!["../outside".into()],
+                    remove: Vec::new(),
+                    reason: "not project-relative".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (invalid_scope.status, invalid_scope.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+
+            db.query(
+                "UPDATE task SET status = 'approval', stage = NONE \
+                 WHERE project = $project AND short = $short",
+            )
+            .bind(json!({"project": caller.project, "short": created.id}))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+            let missing_quote = transition(
+                &app,
+                &quiet(),
+                caller,
+                &created.id,
+                MoveRequest {
+                    version: scoped.version,
+                    status: Status::Done,
+                    stage: None,
+                    reason: None,
+                    max_attempts: None,
+                    baseline: None,
+                    accept: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (missing_quote.status, missing_quote.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+            let done = transition(
+                &app,
+                &quiet(),
+                caller,
+                &created.id,
+                MoveRequest {
+                    version: scoped.version,
+                    status: Status::Done,
+                    stage: None,
+                    reason: None,
+                    max_attempts: None,
+                    baseline: None,
+                    accept: Some("every acceptance criterion passes".into()),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(done.status, Status::Done);
+            assert_eq!(done.version, 4);
+            assert_eq!(done.from, "approval");
+            let events = history(&app, caller.project, caller.actor, &created.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+                [
+                    EventKind::Created,
+                    EventKind::DraftApproved,
+                    EventKind::Scope,
+                    EventKind::Accepted,
+                ]
+            );
+            assert_eq!(events[1].body, "ready to implement");
+            assert_eq!(events[2].body, "the contract is shared");
+            assert_eq!(
+                events[2].data,
+                json!({"add": ["crates/api", "crates/api"], "remove": ["crates/server"]})
+            );
+            assert_eq!(events[3].body, "every acceptance criterion passes");
+            assert_eq!(events[3].data, json!({"from": "approval"}));
+        });
+    }
+
+    #[test]
     fn without_a_store_every_task_route_says_so_and_writes_record_errors() {
         scenario(async {
             let app =
                 app(Arc::new(SurrealMail::new(Database::unconfigured()))).await;
             let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
             let trace =
-                Trace::captured("worker-1", "rm4k7f3a2q9", None, kept.clone());
+                Trace::captured("worker-1", "rabcdef2345", None, kept.clone());
             let caller = task_who("worker-1");
 
             assert_unconfigured(
@@ -1826,6 +2446,36 @@ mod tests {
                 .unwrap_err(),
             );
             assert_unconfigured(
+                approve_task(
+                    &app,
+                    &trace,
+                    caller,
+                    "a234",
+                    ApproveRequest {
+                        version: 1,
+                        note: "approved".into(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            );
+            assert_unconfigured(
+                change_scope(
+                    &app,
+                    &trace,
+                    caller,
+                    "a234",
+                    ScopeRequest {
+                        version: 1,
+                        add: vec!["src".into()],
+                        remove: Vec::new(),
+                        reason: "a new boundary".into(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            );
+            assert_unconfigured(
                 transition(
                     &app,
                     &trace,
@@ -1835,6 +2485,10 @@ mod tests {
                         version: 1,
                         status: Status::InProgress,
                         stage: Some(Stage::Implement),
+                        reason: None,
+                        max_attempts: None,
+                        baseline: None,
+                        accept: None,
                     },
                 )
                 .await
@@ -1879,6 +2533,8 @@ mod tests {
                 [
                     TelemetryKind::TaskCreate,
                     TelemetryKind::TaskSet,
+                    TelemetryKind::TaskApprove,
+                    TelemetryKind::TaskScope,
                     TelemetryKind::TaskTransition,
                     TelemetryKind::TaskComment,
                     TelemetryKind::TaskLink,
@@ -2009,7 +2665,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(closed.status, ThreadStatus::Closed);
-            assert_eq!(closed.participants, ["orch", "coder"]);
+            assert_eq!(closed.participants, ["orch@project", "coder@project"]);
         });
     }
 
@@ -2064,7 +2720,7 @@ mod tests {
             let trace = |actor: &str| {
                 Trace::captured(
                     actor,
-                    "rm4k7f3a2q9",
+                    "rabcdef2345",
                     Some(specdev_api::event::Project {
                         id: "0123456789abcdef".into(),
                         name: "project".into(),
@@ -2184,12 +2840,12 @@ mod tests {
                 (
                     Kind::MailPost,
                     format!(
-                        "coder posts {} for tester in {thread} (question, 12 chars); adds tester",
+                        "coder posts {} for tester in {thread} (question, 12 chars); adds tester@project",
                         question.id
                     ),
                     serde_json::json!({
                         "thread": thread, "message": question.id, "kind": "question",
-                        "body_chars": 12, "to": "tester", "added": ["tester"],
+                        "body_chars": 12, "to": "tester", "added": ["tester@project"],
                     }),
                 ),
                 (
@@ -2267,7 +2923,7 @@ mod tests {
             for event in events.iter() {
                 assert_eq!(
                     (event.request.as_str(), event.session.as_str()),
-                    ("rm4k7f3a2q9", event.actor.as_str())
+                    ("rabcdef2345", event.actor.as_str())
                 );
                 assert_eq!(serde_json::to_value(&event.project).unwrap(), project);
                 // No body, subject, or text that was no id reaches a line.

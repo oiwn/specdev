@@ -165,7 +165,7 @@ fn stats_report(specs_dir: &Path, files: &[String]) -> Result<StatsReport, Error
     Ok(StatsReport { files: stats })
 }
 
-/// List specs/*.md in canonical order first, then the rest alphabetically.
+/// List top-level specs/*.md in canonical order first, then the rest alphabetically.
 fn collect_ordered(specs_dir: &Path) -> Result<Vec<String>, Error> {
     let mut found: Vec<String> = Vec::new();
     for entry in fs::read_dir(specs_dir)? {
@@ -188,21 +188,6 @@ fn collect_ordered(specs_dir: &Path) -> Result<Vec<String>, Error> {
         .collect();
     rest.sort();
     ordered.extend(rest);
-
-    // Open task files follow, as `tasks/<id>.md` (done/ and `_index.md` stay
-    // out: they're history and generated).
-    let tasks = specs_dir.join("tasks");
-    if tasks.is_dir() {
-        let mut open: Vec<String> = fs::read_dir(&tasks)?
-            .filter_map(Result::ok)
-            .filter(|e| e.path().is_file())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|f| f.ends_with(".md") && !f.starts_with('_'))
-            .map(|f| format!("tasks/{f}"))
-            .collect();
-        open.sort();
-        ordered.extend(open);
-    }
     Ok(ordered)
 }
 

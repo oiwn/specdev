@@ -22,7 +22,7 @@
 //! let line = r#"{"id":"0173255264123-k7f3a2q9m4","at":"2026-11-25T16:41:01.123Z","v":1,
 //! "source":"cli","kind":"cli.call","actor":"orch","session":"orch",
 //! "project":{"id":"0123456789abcdef","name":"project"},
-//! "request":"rm4k7f3a2q9","outcome":"ok","ms":12,"summary":"task list",
+//! "request":"rabcdef2345","outcome":"ok","ms":12,"summary":"task list",
 //! "data":{"argv":["task","list"],"exit":0,"version":"0.5.2","cwd":"/p"}}"#;
 //! let event: specdev_api::event::Envelope = serde_json::from_str(line).unwrap();
 //! assert_eq!(event.kind.as_str(), "cli.call");
@@ -71,16 +71,13 @@ pub fn request_id() -> String {
     format!("r{}", token())
 }
 
-/// Whether `id` could be a request id: `r` and 1 to 32 more of `[a-z0-9]`
-/// ([`request_id`] makes ten). Loose on the length on purpose, so a CLI
-/// that changes it still joins its calls; the server keeps a caller's
-/// request id only when it has this shape.
+/// Whether `id` has the exact shape [`request_id`] generates: `r` followed
+/// by ten lowercase base32 characters (`a-z`, `2-7`). The server keeps a
+/// caller's request id only when it has this shape.
 pub fn valid_request_id(id: &str) -> bool {
-    (2..=33).contains(&id.len())
+    id.len() == 1 + TOKEN_CHARS as usize
         && id.starts_with('r')
-        && id[1..]
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && id[1..].bytes().all(|byte| BASE32.contains(&byte))
 }
 
 /// `ms`, milliseconds since the epoch, as an RFC 3339 UTC datetime to the
@@ -132,9 +129,18 @@ pub enum Kind {
     /// Fields of a task changed ([`TaskSet`]).
     #[serde(rename = "task.set")]
     TaskSet,
+    /// A draft approval note recorded or replaced ([`TaskApprove`]).
+    #[serde(rename = "task.approve")]
+    TaskApprove,
+    /// An implementation scope changed with a reason ([`TaskScope`]).
+    #[serde(rename = "task.scope")]
+    TaskScope,
     /// A task's status moved ([`TaskTransition`]).
     #[serde(rename = "task.transition")]
     TaskTransition,
+    /// A task accepted with its acceptance quote ([`TaskDone`]).
+    #[serde(rename = "task.done")]
+    TaskDone,
     /// A comment, report, review, remark, or approval appended
     /// ([`TaskComment`]).
     #[serde(rename = "task.comment")]
@@ -155,7 +161,10 @@ impl Kind {
             Self::MailClose => "mail.close",
             Self::TaskCreate => "task.create",
             Self::TaskSet => "task.set",
+            Self::TaskApprove => "task.approve",
+            Self::TaskScope => "task.scope",
             Self::TaskTransition => "task.transition",
+            Self::TaskDone => "task.done",
             Self::TaskComment => "task.comment",
             Self::TaskLink => "task.link",
         }
@@ -255,7 +264,10 @@ pub enum Data {
     MailClose(MailClose),
     TaskCreate(TaskCreate),
     TaskSet(TaskSet),
+    TaskApprove(TaskApprove),
+    TaskScope(TaskScope),
     TaskTransition(TaskTransition),
+    TaskDone(TaskDone),
     TaskComment(TaskComment),
     TaskLink(TaskLink),
 }
@@ -271,7 +283,10 @@ impl Data {
             Self::MailClose(_) => Kind::MailClose,
             Self::TaskCreate(_) => Kind::TaskCreate,
             Self::TaskSet(_) => Kind::TaskSet,
+            Self::TaskApprove(_) => Kind::TaskApprove,
+            Self::TaskScope(_) => Kind::TaskScope,
             Self::TaskTransition(_) => Kind::TaskTransition,
+            Self::TaskDone(_) => Kind::TaskDone,
             Self::TaskComment(_) => Kind::TaskComment,
             Self::TaskLink(_) => Kind::TaskLink,
         }
@@ -367,8 +382,9 @@ pub struct MailClose {
 }
 
 // The task kinds carry no `thread`, so none of them reads back as a mail
-// kind; each has a field the others lack (`title_chars`, `fields`, `from`,
-// `comment`, `link`), so none reads back as another.
+// kind; each has a field the others lack (`title_chars`, `fields`,
+// `note_chars`, `add`, `from`, `accept_chars`, `comment`, `link`), so none
+// reads back as another.
 
 /// `data` of a `task.create` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -389,6 +405,29 @@ pub struct TaskSet {
     pub fields: Vec<String>,
 }
 
+/// `data` of a `task.approve` event. The note itself is not logged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskApprove {
+    pub task: String,
+    /// The version after the write.
+    pub version: u64,
+    /// Characters in the approval note.
+    pub note_chars: usize,
+}
+
+/// `data` of a `task.scope` event. Paths and the reason are not logged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskScope {
+    pub task: String,
+    /// The version after the write.
+    pub version: u64,
+    /// Paths the request asked to add and remove.
+    pub add: usize,
+    pub remove: usize,
+    /// Characters in the reason.
+    pub reason_chars: usize,
+}
+
 /// `data` of a `task.transition` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskTransition {
@@ -397,6 +436,18 @@ pub struct TaskTransition {
     /// The position before and after, as `status` or `status/stage`.
     pub from: String,
     pub to: String,
+}
+
+/// `data` of a `task.done` event. The acceptance quote is not logged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskDone {
+    pub task: String,
+    /// The version after the write.
+    pub version: u64,
+    /// The position before acceptance, normally `approval`.
+    pub from: String,
+    /// Characters in the acceptance quote.
+    pub accept_chars: usize,
 }
 
 /// `data` of a `task.comment` event. The body is not logged.
@@ -500,13 +551,36 @@ mod tests {
         assert!(request[1..].bytes().all(|byte| BASE32.contains(&byte)));
         assert_ne!(request, request_id());
         assert!(valid_request_id(&request));
-        // The doc example, and the longest one.
-        assert!(valid_request_id("rm4k7f3a2q9"));
-        assert!(valid_request_id(&format!("r{}", "a".repeat(32))));
-        for other in ["", "r", "m4k7f3a2q9", "rM4k7f3a2q9", "r with space", "ré"] {
+        // The doc example, every alphabet character, and no other digit.
+        assert!(valid_request_id("rabcdef2345"));
+        for byte in b"abcdefghijklmnopqrstuvwxyz234567" {
+            let id = format!(
+                "r{}{}",
+                char::from(*byte),
+                "a".repeat(TOKEN_CHARS as usize - 1)
+            );
+            assert!(valid_request_id(&id), "{id}");
+        }
+        for byte in b"0189" {
+            let id = format!(
+                "r{}{}",
+                char::from(*byte),
+                "a".repeat(TOKEN_CHARS as usize - 1)
+            );
+            assert!(!valid_request_id(&id), "{id}");
+        }
+        for other in [
+            "",
+            "r",
+            "m4k7f3a2q9",
+            "rM4k7f3a2q9",
+            "r with space",
+            "ré",
+            "rabcdef234",
+            "rabcdef23456",
+        ] {
             assert!(!valid_request_id(other), "{other:?}");
         }
-        assert!(!valid_request_id(&format!("r{}", "a".repeat(33))));
     }
 
     /// Every kind; a new one belongs here too.
@@ -519,7 +593,10 @@ mod tests {
         Kind::MailClose,
         Kind::TaskCreate,
         Kind::TaskSet,
+        Kind::TaskApprove,
+        Kind::TaskScope,
         Kind::TaskTransition,
+        Kind::TaskDone,
         Kind::TaskComment,
         Kind::TaskLink,
     ];
@@ -574,11 +651,29 @@ mod tests {
                 version: 2,
                 fields: vec!["plan".into()],
             }),
+            Kind::TaskApprove => Data::TaskApprove(TaskApprove {
+                task: "k7f3".into(),
+                version: 2,
+                note_chars: 12,
+            }),
+            Kind::TaskScope => Data::TaskScope(TaskScope {
+                task: "k7f3".into(),
+                version: 3,
+                add: 2,
+                remove: 1,
+                reason_chars: 18,
+            }),
             Kind::TaskTransition => Data::TaskTransition(TaskTransition {
                 task: "k7f3".into(),
                 version: 3,
                 from: "ready".into(),
                 to: "in-progress/implement".into(),
+            }),
+            Kind::TaskDone => Data::TaskDone(TaskDone {
+                task: "k7f3".into(),
+                version: 4,
+                from: "approval".into(),
+                accept_chars: 24,
             }),
             Kind::TaskComment => Data::TaskComment(TaskComment {
                 task: "k7f3".into(),
@@ -659,7 +754,7 @@ mod tests {
                 id: "0123456789abcdef".into(),
                 name: "project".into(),
             }),
-            request: "rm4k7f3a2q9".into(),
+            request: "rabcdef2345".into(),
             ms: 12,
             summary: "task list".into(),
             ..Envelope::new(1_700_000_000_123, Source::Cli, data)
@@ -669,7 +764,7 @@ mod tests {
             r#"","at":"2023-11-14T22:13:20.123Z","v":1,"source":"cli","#,
             r#""kind":"cli.call","actor":"orch","session":"orch","#,
             r#""project":{"id":"0123456789abcdef","name":"project"},"#,
-            r#""request":"rm4k7f3a2q9","outcome":"ok","ms":12,"summary":"task list","#,
+            r#""request":"rabcdef2345","outcome":"ok","ms":12,"summary":"task list","#,
             r#""data":{"argv":["task","list"],"exit":0,"version":"0.5.2","cwd":"/p"}}"#,
         );
         assert!(line.starts_with(r#"{"id":"1700000000123-"#), "{line}");

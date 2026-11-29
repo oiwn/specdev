@@ -21,6 +21,7 @@ pub mod doc;
 mod files;
 mod help;
 pub mod input;
+mod stored;
 pub mod theme;
 mod view;
 
@@ -30,17 +31,27 @@ mod tests_behavior;
 use std::path::Path;
 use std::time::Duration;
 
+use specdev_api::pipeline::Position;
+
 use crate::Error;
 
 /// How long the event loop waits for a key before it looks at the disk again.
 const POLL: Duration = Duration::from_millis(250);
 
-/// A pending confirmation, answered with `y`, `n`, or Esc: one slot, so a
-/// delete prompt and a quit prompt can never be open at once.
+/// A pending confirmation, answered with `y`, `n`, or Esc: one slot, so
+/// delete, advance, and quit prompts can never be open at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pending {
     /// Delete the `^^^` remark on this line, with its original text.
     Delete(usize, String),
+    /// Advance a stored task to one of its legal positions.
+    Advance {
+        id: String,
+        version: u64,
+        from: Position,
+        targets: Vec<Position>,
+        selected: usize,
+    },
     Quit,
 }
 

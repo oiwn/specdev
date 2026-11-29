@@ -19,8 +19,8 @@ use axum::http::HeaderMap;
 use specdev_api::calllog;
 use specdev_api::event::{self, Data, Envelope, Outcome, Source};
 use specdev_api::task::{
-    CommentRequest, LinkRequest, MoveRequest, NewTask, SetRequest, Task, TaskEvent,
-    valid_task_id,
+    ApproveRequest, CommentRequest, LinkRequest, MoveRequest, NewTask,
+    ScopeRequest, SetRequest, Status, Task, TaskEvent, valid_task_id,
 };
 use specdev_api::trust;
 use specdev_api::v1::{self, Message};
@@ -338,9 +338,47 @@ pub(crate) fn task_set(
     })
 }
 
-/// The `data` of a `task.transition` event. `before` is the task as the
-/// route read it before the versioned move; without it a refusal has no
-/// known origin.
+/// The `data` of a `task.approve` event. The note itself is not logged.
+pub(crate) fn task_approve(
+    id: &str,
+    request: &ApproveRequest,
+    result: &Result<Task, TaskError>,
+) -> Data {
+    let version = result
+        .as_ref()
+        .ok()
+        .map(|task| task.version)
+        .unwrap_or(request.version);
+    Data::TaskApprove(event::TaskApprove {
+        task: task_id(id),
+        version,
+        note_chars: request.note.chars().count(),
+    })
+}
+
+/// The `data` of a `task.scope` event. Paths and the reason are not logged.
+pub(crate) fn task_scope(
+    id: &str,
+    request: &ScopeRequest,
+    result: &Result<Task, TaskError>,
+) -> Data {
+    let version = result
+        .as_ref()
+        .ok()
+        .map(|task| task.version)
+        .unwrap_or(request.version);
+    Data::TaskScope(event::TaskScope {
+        task: task_id(id),
+        version,
+        add: request.add.len(),
+        remove: request.remove.len(),
+        reason_chars: request.reason.chars().count(),
+    })
+}
+
+/// The `data` of a `task.transition` or `task.done` event. `before` is the
+/// task as the route read it before the versioned move; without it a refusal
+/// has no known origin.
 pub(crate) fn task_transition(
     id: &str,
     before: Option<&Task>,
@@ -352,14 +390,30 @@ pub(crate) fn task_transition(
         .ok()
         .map(|task| task.version)
         .unwrap_or(request.version);
-    Data::TaskTransition(event::TaskTransition {
-        task: task_id(id),
-        version,
-        from: before
-            .map(|task| position(task.status, task.stage))
-            .unwrap_or_default(),
-        to: position(request.status, request.stage),
-    })
+    let task = task_id(id);
+    let from = before
+        .map(|task| position(task.status, task.stage))
+        .unwrap_or_default();
+    if request.status == Status::Done {
+        Data::TaskDone(event::TaskDone {
+            task,
+            version,
+            from,
+            accept_chars: request
+                .accept
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .count(),
+        })
+    } else {
+        Data::TaskTransition(event::TaskTransition {
+            task,
+            version,
+            from,
+            to: position(request.status, request.stage),
+        })
+    }
 }
 
 /// The `data` of a `task.comment` event.
@@ -414,10 +468,11 @@ fn mail_id(kind: char, id: &str) -> Option<String> {
     v1::valid_mail_id(kind, id).then(|| id.to_string())
 }
 
-/// An agent name for an event, when `name` is one.
-fn agent(name: &str) -> String {
-    if v1::valid_agent(name) {
-        name.to_string()
+/// An agent address for an event, when `address` is a bare name or a
+/// qualified `name@slug`.
+fn agent(address: &str) -> String {
+    if v1::valid_address(address) {
+        address.to_string()
     } else {
         String::new()
     }
@@ -514,6 +569,32 @@ fn head(actor: &str, data: &Data) -> String {
                 d.fields.join(", ")
             );
         }
+        Data::TaskApprove(d) => {
+            let made = if d.task.is_empty() {
+                "a task".into()
+            } else {
+                d.task.clone()
+            };
+            return format!(
+                "{actor} approves {made} to v{} ({})",
+                d.version,
+                chars_of(d.note_chars)
+            );
+        }
+        Data::TaskScope(d) => {
+            let made = if d.task.is_empty() {
+                "a task".into()
+            } else {
+                d.task.clone()
+            };
+            return format!(
+                "{actor} scopes {made} to v{} (+{} / -{} paths, {})",
+                d.version,
+                d.add,
+                d.remove,
+                chars_of(d.reason_chars)
+            );
+        }
         Data::TaskTransition(d) => {
             let made = if d.task.is_empty() {
                 "a task".into()
@@ -523,6 +604,23 @@ fn head(actor: &str, data: &Data) -> String {
             return format!(
                 "{actor} moves {made} from {} to {} (v{})",
                 d.from, d.to, d.version
+            );
+        }
+        Data::TaskDone(d) => {
+            let made = if d.task.is_empty() {
+                "a task".into()
+            } else {
+                d.task.clone()
+            };
+            let from = if d.from.is_empty() {
+                "an unknown position"
+            } else {
+                &d.from
+            };
+            return format!(
+                "{actor} completes {made} from {from} (v{}, {})",
+                d.version,
+                chars_of(d.accept_chars)
             );
         }
         Data::TaskComment(d) => {
@@ -622,7 +720,7 @@ mod tests {
     use super::*;
     use crate::testkit::scenario;
 
-    const REQUEST: &str = "rm4k7f3a2q9";
+    const REQUEST: &str = "rabcdef2345";
 
     fn project() -> Option<event::Project> {
         Some(event::Project {
@@ -657,7 +755,7 @@ mod tests {
         NewThread {
             to: to.into(),
             subject: subject.into(),
-            task: Some("task-store/2".into()),
+            task: None,
             kind: MessageKind::Prompt,
             body: body.into(),
         }
@@ -697,6 +795,7 @@ mod tests {
             parent: None,
             source: None,
             scope: Vec::new(),
+            body: String::new(),
             goal: String::new(),
             plan: String::new(),
             acceptance: String::new(),
@@ -713,16 +812,23 @@ mod tests {
             stage: Some(specdev_api::task::Stage::Implement),
             priority: specdev_api::task::Priority::P2,
             risk: specdev_api::task::Risk::Safe,
+            grade: None,
             labels: Vec::new(),
             assignee: None,
             parent: None,
             source: None,
             scope: Vec::new(),
+            body: String::new(),
             goal: String::new(),
             plan: String::new(),
             acceptance: String::new(),
             review: String::new(),
             summary: String::new(),
+            attempts: 0,
+            blocked_reason: None,
+            approval: None,
+            approved_scope: Vec::new(),
+            baseline: Vec::new(),
             created: 1,
             updated: 2,
             version: 3,
@@ -749,10 +855,12 @@ mod tests {
                 kind: None,
                 priority: None,
                 risk: None,
+                grade: None,
                 assignee: None,
                 parent: None,
                 source: None,
                 scope: None,
+                body: None,
                 goal: None,
                 plan: None,
                 acceptance: None,
@@ -773,10 +881,40 @@ mod tests {
             json!({"task": "", "version": 3, "fields": ["title", "labels"]})
         );
 
+        let approve = ApproveRequest {
+            version: 3,
+            note: "a private note".into(),
+        };
+        let approved = task_approve("a234", &approve, &Ok(task.clone()));
+        assert_eq!(approved.kind(), Kind::TaskApprove);
+        assert_eq!(
+            shape(&approved),
+            json!({"task": "a234", "version": 3, "note_chars": 14})
+        );
+        let scope = ScopeRequest {
+            version: 3,
+            add: vec!["private/path".into()],
+            remove: Vec::new(),
+            reason: "a private reason".into(),
+        };
+        let scoped = task_scope("a234", &scope, &Ok(task.clone()));
+        assert_eq!(scoped.kind(), Kind::TaskScope);
+        assert_eq!(
+            shape(&scoped),
+            json!({
+                "task": "a234", "version": 3, "add": 1,
+                "remove": 0, "reason_chars": 16
+            })
+        );
+
         let move_request = MoveRequest {
             version: 3,
-            status: specdev_api::task::Status::Done,
-            stage: None,
+            status: specdev_api::task::Status::InProgress,
+            stage: Some(specdev_api::task::Stage::Verify),
+            reason: None,
+            max_attempts: None,
+            baseline: None,
+            accept: None,
         };
         assert_eq!(
             shape(&task_transition(
@@ -790,7 +928,30 @@ mod tests {
             )),
             json!({
                 "task": "a234", "version": 4,
-                "from": "in-progress/implement", "to": "done"
+                "from": "in-progress/implement", "to": "in-progress/verify"
+            })
+        );
+        let done_request = MoveRequest {
+            status: specdev_api::task::Status::Done,
+            stage: None,
+            accept: Some("a private acceptance".into()),
+            ..move_request
+        };
+        let done = task_transition(
+            "a234",
+            Some(&task),
+            &done_request,
+            &Ok(Task {
+                version: 4,
+                ..task.clone()
+            }),
+        );
+        assert_eq!(done.kind(), Kind::TaskDone);
+        assert_eq!(
+            shape(&done),
+            json!({
+                "task": "a234", "version": 4,
+                "from": "in-progress/implement", "accept_chars": 20
             })
         );
         let comment = CommentRequest {
@@ -840,11 +1001,13 @@ mod tests {
                 kind: None,
                 priority: None,
                 risk: None,
+                grade: None,
                 labels: None,
                 assignee: None,
                 parent: None,
                 source: None,
                 scope: None,
+                body: None,
                 goal: None,
                 plan: None,
                 acceptance: None,
@@ -856,10 +1019,32 @@ mod tests {
             head("orch", &task_set("a234", &request, &Ok(task.clone()))),
             "orch sets a234 to v3 (title)"
         );
+        let approve = ApproveRequest {
+            version: 3,
+            note: "a private note".into(),
+        };
+        assert_eq!(
+            head("orch", &task_approve("a234", &approve, &Ok(task.clone()))),
+            "orch approves a234 to v3 (14 chars)"
+        );
+        let scope = ScopeRequest {
+            version: 3,
+            add: vec!["private/path".into()],
+            remove: vec!["old/path".into()],
+            reason: "a private reason".into(),
+        };
+        assert_eq!(
+            head("orch", &task_scope("a234", &scope, &Ok(task.clone()))),
+            "orch scopes a234 to v3 (+1 / -1 paths, 16 chars)"
+        );
         let move_request = MoveRequest {
             version: 3,
-            status: specdev_api::task::Status::Done,
-            stage: None,
+            status: specdev_api::task::Status::InProgress,
+            stage: Some(specdev_api::task::Stage::Verify),
+            reason: None,
+            max_attempts: None,
+            baseline: None,
+            accept: None,
         };
         assert_eq!(
             head(
@@ -871,7 +1056,25 @@ mod tests {
                     &Ok(task.clone())
                 )
             ),
-            "orch moves a234 from in-progress/implement to done (v3)"
+            "orch moves a234 from in-progress/implement to in-progress/verify (v3)"
+        );
+        let done_request = MoveRequest {
+            status: specdev_api::task::Status::Done,
+            stage: None,
+            accept: Some("a private acceptance".into()),
+            ..move_request
+        };
+        assert_eq!(
+            head(
+                "orch",
+                &task_transition(
+                    "a234",
+                    Some(&task),
+                    &done_request,
+                    &Ok(task.clone())
+                )
+            ),
+            "orch completes a234 from in-progress/implement (v3, 20 chars)"
         );
         let comment = CommentRequest {
             kind: specdev_api::task::EventKind::Report,
@@ -931,11 +1134,13 @@ mod tests {
                                     kind: None,
                                     priority: None,
                                     risk: None,
+                                    grade: None,
                                     labels: None,
                                     assignee: None,
                                     parent: None,
                                     source: None,
                                     scope: None,
+                                    body: None,
                                     goal: None,
                                     plan: None,
                                     acceptance: None,
@@ -1079,6 +1284,16 @@ mod tests {
                 "body_chars": 14, "to": "coder", "subject_chars": 6,
             })
         );
+        let qualified = new_thread("orch@other", "Unit 2", "a private body");
+        assert_eq!(
+            serde_json::to_value(created(
+                &qualified,
+                &Ok(message("mabc45", "tabcde", None))
+            ))
+            .unwrap()["to"],
+            "orch@other"
+        );
+
         // Refused before anything was made: no ids, and the lengths still.
         let refused = || MailError::Invalid("the subject is empty".into());
         assert_eq!(

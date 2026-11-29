@@ -11,8 +11,8 @@
 //!   and `error` when something broke (`io`, `config`, `output`,
 //!   `service`, `health`, `herdr`). `summary` is the command line, then
 //!   `→` and the error text.
-//! - `actor` is the name of `msg --as`, else `SPECDEV_AGENT`, else
-//!   `operator`.
+//! - `actor` is the name of `msg --as` or `task --as`, else
+//!   `SPECDEV_AGENT`, else `operator`.
 //! - `project` is the trusted project containing the working directory,
 //!   as the server resolves it; outside every trusted root it is that
 //!   directory as its own project.
@@ -64,7 +64,7 @@ impl Call {
     }
 
     /// A command's outcome: exit 0, or 1 with the error. `actor` is the
-    /// name it ran as (`msg --as`).
+    /// name it ran as (`msg --as` or `task --as`).
     pub fn finish(self, actor: Option<&str>, error: Option<&Error>) {
         let failure = error.map(|error| {
             let (code, outcome) = classify(error);
@@ -159,6 +159,24 @@ fn actor(explicit: Option<&str>) -> String {
 /// contains it, as the server resolves it; outside every trusted root,
 /// the directory as its own project.
 pub(crate) fn project(root: &Path) -> Project {
+    // Commands pass `""` for "the current directory". A relative root can't
+    // be matched against the trust file, and `Project::at` can't derive a
+    // slug from it, so every project would share the fallback id `project`.
+    let absolute;
+    let root = if root.is_absolute() {
+        root
+    } else {
+        absolute = std::env::current_dir()
+            .map(|dir| {
+                if root.as_os_str().is_empty() {
+                    dir.clone()
+                } else {
+                    dir.join(root)
+                }
+            })
+            .unwrap_or_else(|_| root.to_path_buf());
+        absolute.as_path()
+    };
     let trusted = trust::load_trusted(&trust::trust_file()).unwrap_or_default();
     let found = root
         .to_str()
@@ -208,6 +226,14 @@ mod tests {
     /// The arguments after `masked`, joined by spaces.
     fn line(args: &[&str]) -> String {
         masked(args.iter().map(|arg| (*arg).to_string()).collect()).join(" ")
+    }
+
+    #[test]
+    fn an_empty_root_means_the_current_directory() {
+        // `specdev tui` passes `""`; it must not fall back to the shared id.
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(project(Path::new("")), project(&here));
+        assert_ne!(project(Path::new("")).id, "project");
     }
 
     #[test]

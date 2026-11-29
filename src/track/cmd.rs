@@ -8,14 +8,13 @@ use chrono::{Local, NaiveDate};
 use serde::Serialize;
 
 use crate::Error;
+use crate::changelog::{CHANGELOG, insert_entry, is_dated_entry};
 use crate::config::Config;
 use crate::md;
 use crate::output::{self, Format, Report};
 use crate::scan;
-use crate::task::done::{CHANGELOG, insert_entry, is_dated_entry};
-use crate::task::validate_slug;
 
-use super::{TRACKS_DIR, Track};
+use super::{TRACKS_DIR, Track, validate_slug};
 
 /// How many checkpoints `track show` prints.
 const SHOWN_CHECKPOINTS: usize = 3;

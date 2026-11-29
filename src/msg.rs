@@ -33,8 +33,8 @@ pub struct As {
 pub enum MsgCommands {
     /// Start a thread with someone, or post into an existing thread; prints `<mid> in <tid>`
     Send {
-        /// Recipient's name; joins the thread when new
-        #[arg(long)]
+        /// Recipient's name or name@slug; joins the thread when new
+        #[arg(long, value_parser = parse_address)]
         to: String,
         /// Post into this thread instead of starting one
         #[arg(
@@ -196,6 +196,18 @@ pub fn run(
                 client.post(v1::MAIL_CLOSE, &CloseRequest { thread: id })?;
             output::emit(&ClosedReport { thread }, format)
         }
+    }
+}
+
+/// A recipient is local to the caller's project unless a project slug follows
+/// `@`. Check the shape here so a typo never reaches the server.
+fn parse_address(value: &str) -> Result<String, String> {
+    if v1::valid_address(value) {
+        Ok(value.to_string())
+    } else {
+        Err(format!(
+            "invalid recipient {value:?}; expected name or name@slug, with lowercase letters, digits, and hyphens"
+        ))
     }
 }
 
@@ -369,10 +381,14 @@ impl Report for InboxReport {
                     .as_deref()
                     .map(|task| format!("; task {task}"))
                     .unwrap_or_default();
+                let local_reader = format!("{}@{}", self.reader, thread.project);
                 let others: Vec<&str> = thread
                     .participants
                     .iter()
-                    .filter(|name| name.as_str() != self.reader)
+                    .filter(|name| {
+                        name.as_str() != self.reader
+                            && name.as_str() != local_reader
+                    })
                     .map(String::as_str)
                     .collect();
                 let who = if others.is_empty() {
@@ -708,6 +724,52 @@ mod tests {
             error.starts_with("agent names match [a-z0-9-]{1,32}"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn recipients_are_bare_names_or_qualified_addresses() {
+        for address in ["orch", "worker-2", "orch@other", "a@0"] {
+            assert_eq!(parse_address(address).unwrap(), address);
+        }
+        for address in ["Coder", "coder@", "@other", "coder@Bad", "coder@a@b"] {
+            let error = parse_address(address).unwrap_err();
+            assert!(error.contains("expected name or name@slug"), "{error}");
+        }
+    }
+
+    #[test]
+    fn inbox_excludes_the_local_qualified_reader_but_not_another_project() {
+        let mut qualified = thread();
+        qualified.participants =
+            vec!["orch@p".into(), "coder@p".into(), "orch@other".into()];
+        let report = InboxReport::new(
+            Inbox {
+                threads: vec![InboxThread {
+                    thread: qualified,
+                    unseen: 1,
+                    latest: "mabc12".into(),
+                }],
+            },
+            "orch",
+        );
+        assert_eq!(
+            report.text(),
+            "tabcde: 1 new, latest mabc12 (Implement unit 2; task task-store/2; coder@p, orch@other)"
+        );
+
+        let mut only = thread();
+        only.participants = vec!["orch@p".into()];
+        let report = InboxReport::new(
+            Inbox {
+                threads: vec![InboxThread {
+                    thread: only,
+                    unseen: 1,
+                    latest: "mabc12".into(),
+                }],
+            },
+            "orch",
+        );
+        assert!(report.text().ends_with("; only you)"), "{}", report.text());
     }
 
     #[test]

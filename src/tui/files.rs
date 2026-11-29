@@ -1,6 +1,6 @@
 //! The files pane: the grouped list of spec files. Owner: coder (task 0048).
 //!
-//! The pane owns its rows, its cursor, the done fold, and the row count of
+//! The pane owns its rows, its cursor, and the row count of
 //! its last draw (what PageUp/PageDown move by). The model pushes the
 //! browser to it with `set_browser` and applies the `Msg`s its keys return;
 //! a cursor that lands on another file asks for a preview.
@@ -16,7 +16,7 @@ use tuirealm::ratatui::text::{Line, Span};
 use tuirealm::ratatui::widgets::{List, ListItem, ListState};
 use tuirealm::state::{State, StateValue};
 
-use crate::task::Status;
+use specdev_api::task::Status;
 
 use super::app::{Msg, pane_block, quit_now};
 use super::browser::{Browser, FlatItem, Group};
@@ -29,11 +29,6 @@ pub struct FilesPane {
     items: Vec<FlatItem>,
     /// The file under the cursor.
     sel: usize,
-    /// The `done/` archive is folded unless toggled open with `d`.
-    show_done: bool,
-    /// Archived files, counted whether or not they are shown: the number in
-    /// the done header.
-    done: usize,
     /// Visible rows of the pane, from the last draw; PageUp/PageDown move by
     /// these.
     rows: u16,
@@ -46,8 +41,6 @@ impl FilesPane {
             theme,
             items: Vec::new(),
             sel: 0,
-            show_done: false,
-            done: 0,
             rows: 0,
         }
     }
@@ -60,8 +53,8 @@ impl FilesPane {
             .any(|attr| matches!(self.props.get(attr), Some(AttrValue::Flag(true))))
     }
 
-    /// The rows to show, from the browser (at start, after a `d`, after a
-    /// directory changed). The cursor stays on the same file, else on the
+    /// The rows to show, from the browser (at start and after a directory
+    /// changed). The cursor stays on the same file, else on the
     /// nearest file before it; a cursor that had to move asks for a preview.
     pub fn set_browser(&mut self, browser: &Browser) -> Option<Msg> {
         let current = self
@@ -69,12 +62,7 @@ impl FilesPane {
             .get(self.sel)
             .and_then(|i| i.entry.as_ref())
             .map(|e| (e.path.clone(), e.group));
-        self.items = browser.flat(self.show_done);
-        self.done = browser
-            .entries
-            .iter()
-            .filter(|e| e.group == Group::Done)
-            .count();
+        self.items = browser.flat();
         let same = current.as_ref().and_then(|(path, _)| {
             self.items
                 .iter()
@@ -98,12 +86,6 @@ impl FilesPane {
         None
     }
 
-    /// `d`: fold or unfold the done archive. The model follows with
-    /// `set_browser`, which drops or adds the archived rows.
-    pub fn toggle_done(&mut self) {
-        self.show_done = !self.show_done;
-    }
-
     /// `r`/`t`/`s`: cursor to the first file of the group, or a notice when
     /// the project has none.
     pub fn jump_to(&mut self, group: Group) -> Option<Msg> {
@@ -121,7 +103,7 @@ impl FilesPane {
     }
 
     /// `[`/`]`: first file of the previous/next group in display order
-    /// (tracks, tasks, specs, done). Groups are contiguous in `flat()`: the
+    /// (tracks, tasks, specs). Groups are contiguous in `flat()`: the
     /// first entry of each is its start.
     pub fn jump_group(&mut self, delta: i32) -> Option<Msg> {
         let current = self
@@ -165,11 +147,7 @@ impl FilesPane {
     }
 
     fn group_header(&self, group: Group) -> String {
-        if group != Group::Done {
-            return format!("── {} ", group.title());
-        }
-        let fold = if self.show_done { "▾" } else { "▸ d" };
-        format!("── done ({}) {fold} ", self.done)
+        format!("── {} ", group.title())
     }
 
     /// The file under the cursor is always the one shown.
@@ -317,9 +295,7 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             Key::Esc => Some(Msg::EscFiles),
             Key::Tab => Some(Msg::SwitchPane),
             Key::Char('?') => Some(Msg::ShowHelp),
-            Key::Char('d') => Some(Msg::ToggleDone),
             Key::Char('r') => Some(Msg::JumpTo(Group::Tracks)),
-            Key::Char('t') => Some(Msg::JumpTo(Group::Tasks)),
             Key::Char('s') => Some(Msg::JumpTo(Group::Specs)),
             Key::Char('[') => Some(Msg::JumpGroup(-1)),
             Key::Char(']') => Some(Msg::JumpGroup(1)),
@@ -333,6 +309,8 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             }
             Key::Char('c') => Some(Msg::ComposeCursor),
             Key::Char('e') => Some(Msg::EditCursor),
+            Key::Char('a') => Some(Msg::CommentTask),
+            Key::Char('m') => Some(Msg::AdvanceTask),
             // `>` and `<` act on list items in the view; ← has nowhere left to go.
             Key::Char('>') | Key::Char('<') | Key::Left | Key::Char('h') => None,
             _ => None,
@@ -368,11 +346,11 @@ mod tests {
             label: label.to_string(),
             group,
             status: None,
-            read_only: group == Group::Done,
+            read_only: group == Group::Tasks,
         }
     }
 
-    /// A file with a task status, as open tasks are listed.
+    /// A stored task with its status.
     fn task(label: &str, status: &str) -> Entry {
         Entry {
             status: Some(status.to_string()),
@@ -424,9 +402,7 @@ mod tests {
             (Key::Esc, Some(Msg::EscFiles)),
             (Key::Tab, Some(Msg::SwitchPane)),
             (Key::Char('?'), Some(Msg::ShowHelp)),
-            (Key::Char('d'), Some(Msg::ToggleDone)),
             (Key::Char('r'), Some(Msg::JumpTo(Group::Tracks))),
-            (Key::Char('t'), Some(Msg::JumpTo(Group::Tasks))),
             (Key::Char('s'), Some(Msg::JumpTo(Group::Specs))),
             (Key::Char('['), Some(Msg::JumpGroup(-1))),
             (Key::Char(']'), Some(Msg::JumpGroup(1))),
@@ -441,7 +417,14 @@ mod tests {
             assert_eq!(pane.on(&key(code)), expected, "{code:?}");
         }
         // Nothing to act on in this pane.
-        for code in [Key::Char('>'), Key::Char('<'), Key::Left, Key::Char('h')] {
+        for code in [
+            Key::Char('>'),
+            Key::Char('<'),
+            Key::Left,
+            Key::Char('h'),
+            Key::Char('d'),
+            Key::Char('t'),
+        ] {
             assert_eq!(pane.on(&key(code)), None, "{code:?}");
         }
         assert_eq!(pane.on(&Event::Tick), None);
@@ -479,7 +462,7 @@ mod tests {
         // header, t0..t3, header, s0..s3: ten rows, a page of four.
         let mut entries = Vec::new();
         for i in 0..4 {
-            entries.push(file(Group::Tasks, &format!("t{i}")));
+            entries.push(file(Group::Tracks, &format!("t{i}")));
         }
         entries.extend(specs(&["s0", "s1", "s2", "s3"]));
         let mut pane = focused_pane(entries);
@@ -497,40 +480,6 @@ mod tests {
         // Already the first file.
         assert_eq!(pane.on(&key(Key::PageUp)), None);
         assert_eq!(pane.sel, 1);
-    }
-
-    #[test]
-    fn done_is_folded_until_toggled() {
-        let entries =
-            vec![file(Group::Specs, "ctx"), file(Group::Done, "0001-old")];
-        let mut pane = FilesPane::new(Theme::resolve(&Palette::default()).unwrap());
-        // header, ctx, header — the archived file is not a row yet.
-        pane.set_browser(&Browser::with_entries(entries.clone()));
-        assert_eq!(pane.sel, 1);
-        assert_eq!(
-            pane.jump_to(Group::Done),
-            Some(Msg::Notice("no done files".into()))
-        );
-        // `d` unfolds it; the cursor stays on its file.
-        pane.toggle_done();
-        assert_eq!(
-            pane.set_browser(&Browser::with_entries(entries.clone())),
-            None
-        );
-        assert_eq!(pane.jump_to(Group::Done), preview("0001-old"));
-        // Folding again drops the row under the cursor: back to the file before it.
-        pane.toggle_done();
-        assert_eq!(
-            pane.set_browser(&Browser::with_entries(entries)),
-            preview("ctx")
-        );
-        // The fold is the pane's state: a new browser list respects it.
-        pane.toggle_done();
-        assert_eq!(
-            pane.set_browser(&Browser::with_entries(specs(&["ctx"]))),
-            None
-        );
-        assert!(pane.show_done);
     }
 
     #[test]
@@ -567,17 +516,6 @@ mod tests {
             preview("insights")
         );
         assert_eq!(pane.sel, 1);
-        // An archived file, with the archive folded again: the file before it.
-        let entries =
-            vec![file(Group::Specs, "ctx"), file(Group::Done, "0001-old")];
-        pane.toggle_done();
-        pane.set_browser(&Browser::with_entries(entries.clone()));
-        assert_eq!(pane.jump_to(Group::Done), preview("0001-old"));
-        pane.toggle_done();
-        assert_eq!(
-            pane.set_browser(&Browser::with_entries(entries)),
-            preview("ctx")
-        );
         // An empty project: row zero, nothing to preview.
         assert_eq!(pane.set_browser(&Browser::with_entries(Vec::new())), None);
         assert_eq!(pane.sel, 0);
@@ -586,30 +524,31 @@ mod tests {
     #[test]
     fn group_jumps_land_on_the_first_file_of_the_group() {
         let mut pane = focused_pane(vec![
+            file(Group::Tracks, "alpha"),
+            file(Group::Tasks, "k7f3"),
             file(Group::Specs, "ctx"),
             file(Group::Specs, "overview"),
-            file(Group::Tasks, "0043-tui-viewer"),
-            file(Group::Done, "0042-call-log"),
         ]);
         assert_eq!(pane.jump_to(Group::Specs), preview("ctx"));
-        pane.sel = 2;
-        assert_eq!(pane.jump_group(1), preview("0043-tui-viewer"));
-        assert_eq!(pane.sel, 4);
-        assert_eq!(pane.jump_group(-1), preview("ctx"));
+        pane.sel = 1;
+        assert_eq!(pane.jump_group(1), preview("k7f3"));
+        assert_eq!(pane.sel, 3);
+        assert_eq!(pane.jump_group(-1), preview("alpha"));
         assert_eq!(pane.sel, 1);
         // Beyond the last group: stays.
-        pane.sel = 4;
+        pane.sel = 6;
         assert_eq!(pane.jump_group(1), None);
-        assert_eq!(pane.sel, 4);
-        // A group without files (done is folded): a notice.
+        assert_eq!(pane.sel, 6);
+        // A group without files: a notice.
+        let mut empty = focused_pane(specs(&["ctx"]));
         assert_eq!(
-            pane.jump_to(Group::Done),
-            Some(Msg::Notice("no done files".into()))
+            empty.jump_to(Group::Tasks),
+            Some(Msg::Notice("no tasks files".into()))
         );
         // From a header row, the group is the header's.
         pane.sel = 0;
-        assert_eq!(pane.jump_group(1), preview("0043-tui-viewer"));
-        // `r`/`t`/`s` from the keys.
+        assert_eq!(pane.jump_group(1), preview("k7f3"));
+        // `r`/`s` from the keys.
         assert_eq!(
             pane.on(&key(Key::Char('s'))),
             Some(Msg::JumpTo(Group::Specs))
@@ -649,47 +588,36 @@ mod tests {
     }
 
     #[test]
-    fn folded_done_shows_only_its_header() {
+    fn stored_tasks_show_their_header_and_are_muted() {
         let mut pane = FilesPane::new(Theme::resolve(&Palette::default()).unwrap());
         pane.set_browser(&Browser::with_entries(vec![
-            file(Group::Specs, "ctx"),
-            file(Group::Done, "0001-old"),
-        ]));
-        let (_, rows) = drawn(&mut pane, 80, 12);
-        let plain = rows.join("\n");
-        assert!(plain.contains("done (1)"));
-        assert!(plain.contains("▸ d"));
-        assert!(!plain.contains("0001-old"));
-        // Unfolded: the archived file shows, muted because it is read-only.
-        pane.toggle_done();
-        pane.set_browser(&Browser::with_entries(vec![
-            file(Group::Specs, "ctx"),
-            file(Group::Done, "0001-old"),
+            file(Group::Tracks, "alpha"),
+            file(Group::Tasks, "k7f3"),
         ]));
         let (buffer, rows) = drawn(&mut pane, 80, 12);
-        assert!(rows.join("\n").contains("▾"));
-        let old = rows.iter().position(|r| r.contains("0001-old")).unwrap();
-        let x = rows[old].find("0001-old").unwrap() as u16;
-        assert_eq!(buffer[(x, old as u16)].fg, pane.theme.muted.fg.unwrap());
+        assert!(rows.join("\n").contains("── tasks"));
+        let task = rows.iter().position(|r| r.contains("k7f3")).unwrap();
+        let x = rows[task].find("k7f3").unwrap() as u16;
+        assert_eq!(buffer[(x, task as u16)].fg, pane.theme.muted.fg.unwrap());
     }
 
     #[test]
-    fn rows_show_the_status_of_open_tasks() {
-        // header, 0043 (selected), 0044
+    fn rows_show_the_status_of_stored_tasks() {
+        // header, k7f3 (selected), k7f4
         let mut pane = focused_pane(vec![
-            task("0043-tui-viewer", "in-progress/implement"),
-            task("0044-other", "ready"),
+            task("k7f3", "in-progress/implement"),
+            task("k7f4", "ready"),
         ]);
         let (buffer, rows) = drawn(&mut pane, 60, 12);
-        let row = rows.iter().position(|r| r.contains("0044-other")).unwrap();
-        assert!(rows[row].contains("  0044-other (ready)"), "{rows:#?}");
+        let row = rows.iter().position(|r| r.contains("k7f4")).unwrap();
+        assert!(rows[row].contains("  k7f4 (ready)"), "{rows:#?}");
         // A status has its color: `ready` is code-colored.
         let x = rows[row].find("(ready").unwrap() as u16;
         assert_eq!(buffer[(x, row as u16)].fg, pane.theme.code.fg.unwrap());
         // The selected row carries the bar instead, all along the row.
         let selected = rows
             .iter()
-            .position(|r| r.contains("▶ 0043-tui-viewer (in-progress/implement)"))
+            .position(|r| r.contains("▶ k7f3 (in-progress/implement)"))
             .unwrap();
         assert_eq!(
             buffer[(x, selected as u16)].bg,
@@ -706,19 +634,13 @@ mod tests {
         assert_eq!(pane.width(80), 20, "a quarter of the screen");
         assert_eq!(pane.width(40), 18, "but never below 18");
         // A status is part of the row: " (status)".
-        let pane = focused_pane(vec![task("a-task", "ready")]);
+        let label = "k7f3-show-stored-tasks";
+        let status = "in-progress/implement";
+        let pane = focused_pane(vec![task(label, status)]);
         assert_eq!(
-            pane.width(200),
-            5 + "a-task".len() as u16 + 3 + "ready".len() as u16
+            pane.width(400),
+            5 + label.len() as u16 + 3 + status.len() as u16
         );
-        // Folded done files are not rows.
-        let archived = "an-archived-task-with-a-long-name";
-        let entries = vec![file(Group::Specs, "ctx"), file(Group::Done, archived)];
-        let mut pane = focused_pane(entries.clone());
-        assert_eq!(pane.width(200), 18);
-        pane.toggle_done();
-        pane.set_browser(&Browser::with_entries(entries));
-        assert_eq!(pane.width(200), 5 + archived.len() as u16);
         // Nothing to show: the minimum.
         assert_eq!(FilesPane::new(pane.theme.clone()).width(200), 18);
     }

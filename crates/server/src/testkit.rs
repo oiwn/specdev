@@ -11,6 +11,10 @@ use surrealdb::engine::any::{Any, connect};
 pub(crate) const MAIL_SCHEMA: &str =
     include_str!("../../../database/schema/mail.surql");
 
+/// The project schema, exactly as `surrealkit sync` applies it.
+pub(crate) const PROJECT_SCHEMA: &str =
+    include_str!("../../../database/schema/project.surql");
+
 /// The task schema, exactly as `surrealkit sync` applies it.
 pub(crate) const TASK_SCHEMA: &str =
     include_str!("../../../database/schema/task.surql");

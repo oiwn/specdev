@@ -1,4 +1,4 @@
-//! The remark composer: the quoted target over a one-line input (port of render::draw_composer and the composer keys of the old `App`). Owner: tester (task 0048).
+//! The remark and task-comment composer: a quoted target over a one-line input.
 //!
 //! The model mounts the composer for one comment and umounts it when the
 //! composer closes. Before it gets the focus, the model pushes what the box
@@ -30,6 +30,7 @@ use super::theme::Theme;
 /// The hints on the bottom border: Enter adds a remark, or saves the one
 /// being reworded.
 const ADDS: &str = " Enter adds ^^^ · Esc keeps draft ";
+const ADDS_COMMENT: &str = " Enter adds comment · Esc keeps draft ";
 const SAVES: &str = " Enter saves · Esc keeps draft ";
 
 pub struct ComposerPane {
@@ -47,6 +48,8 @@ impl ComposerPane {
     /// Box titles, as the model pushes them with `Title`.
     pub const COMMENT: &str = " comment ";
     pub const COMMENT_ON_ITEM: &str = " comment on item ";
+    /// A stored task's timeline comment, rather than a Markdown `^^^` line.
+    pub const TASK_COMMENT: &str = " task comment ";
     /// This title also switches the hint to saving.
     pub const EDIT_REMARK: &str = " edit remark ";
 
@@ -78,6 +81,8 @@ impl ComposerPane {
     fn hint(&self) -> &'static str {
         if self.title.trim() == Self::EDIT_REMARK.trim() {
             SAVES
+        } else if self.title.trim() == Self::TASK_COMMENT.trim() {
+            ADDS_COMMENT
         } else {
             ADDS
         }
@@ -514,6 +519,7 @@ mod tests {
         for (title, hint) in [
             (ComposerPane::COMMENT, ADDS),
             (ComposerPane::COMMENT_ON_ITEM, ADDS),
+            (ComposerPane::TASK_COMMENT, ADDS_COMMENT),
             (ComposerPane::EDIT_REMARK, SAVES),
         ] {
             let mut pane = shown(title, "para", "x");

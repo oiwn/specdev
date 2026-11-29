@@ -8,14 +8,18 @@
 -- under a key that exists, so a taken id is an error the server retries.
 -- Times are milliseconds since the Unix epoch, strictly increasing, so they
 -- also order records and serve as the cursors. Fields named after SurrealQL
--- keywords (`from`, `to`) are escaped where they are used.
+-- keywords (`from`, `to`) are escaped where they are used. Participants,
+-- creators, senders, recipients, and cursor readers are qualified addresses
+-- (`name@project-slug`), except an empty message `to` means all participants;
+-- a thread's task is a record link whose public short
+-- id is resolved within the thread's project.
 
 DEFINE TABLE OVERWRITE thread SCHEMAFULL;
 
 DEFINE FIELD OVERWRITE project ON thread TYPE string;
 DEFINE FIELD OVERWRITE subject ON thread TYPE string
 	ASSERT string::len($value) > 0;
-DEFINE FIELD OVERWRITE task ON thread TYPE option<string>;
+DEFINE FIELD OVERWRITE task ON thread TYPE option<record<task>>;
 DEFINE FIELD OVERWRITE participants ON thread TYPE array<string>
 	ASSERT array::len($value) > 0;
 DEFINE FIELD OVERWRITE status ON thread TYPE string

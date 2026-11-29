@@ -14,7 +14,7 @@ The **orchestrator** (`orch`) plans, reviews, runs the full checks, and owns tas
 ## Every prompt
 
 1. Read the files the prompt names first; then do exactly what it asks, nothing more. If the prompt and a file disagree, follow the prompt and say so in your report.
-2. A task id in the prompt (`k7f3`)? `specdev issue brief k7f3 --as <name>` gives its goal, plan, acceptance, scope and latest comments.
+2. A task id in the prompt (`k7f3`)? `specdev task brief <id> --as <name>` gives its goal, plan, acceptance, scope and latest comments.
 3. Run only the narrow checks the prompt names (one crate or module); the orchestrator runs the full checks.
 4. Report, then **end the turn.**
 
@@ -32,7 +32,7 @@ and end the turn. The orchestrator answers in that thread and prompts you again;
 
 - Edit files outside the scope the prompt gives, or build in a copy of the working tree: another worker shares it, and the orchestrator keeps parallel packages in different crates.
 - Run `specdev task` state commands (`advance`, `approve`, `done`, `scope`, …), commit, or touch git beyond reading it.
-- Edit files the orchestrator owns: `CHANGELOG.md`, `README.md`, `specs/` (tracks, `ctx.md`, `overview.md`), task frontmatter and `## Log`.
+- Edit files the orchestrator owns: `CHANGELOG.md`, `README.md`, `specs/` (tracks, `ctx.md`, `overview.md`), task metadata or history.
 - Drive other agents (`herdr agent prompt|start|send-keys`), restart the shared `specdev-server`, or run `specdev ws up` or `ws down` on the live session.
 - Use an agent's API on sessions that aren't yours (for example `opencode api`, which reaches every project's sessions).
 - Change global agent config, install integrations, or edit permissions.

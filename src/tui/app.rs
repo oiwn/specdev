@@ -2,10 +2,11 @@
 //! owns the project data and applies every message (task 0048).
 //!
 //! Components own their view state and keys and turn events into `Msg`s;
-//! `Model::update` is the only place that touches the disk (under the
-//! project lock) or moves focus. Domain data (`Doc`, `Browser`) stays plain
-//! Rust and is pushed to components through their typed setters, reached
-//! with `Model::component_mut`.
+//! `Model::update` moves focus and owns local Markdown writes (under the
+//! project lock). Stored-task I/O belongs to `store_worker`, whose results
+//! are polled on the tick. Domain data (`Doc`, `Browser`) stays plain Rust
+//! and is pushed to components through their typed setters, reached with
+//! `Model::component_mut`.
 //!
 //! The two panes are always mounted and hold the focus between them. A popup
 //! (composer, confirm, help) is mounted when it opens and unmounted when it
@@ -17,24 +18,29 @@
 //! the focus, built by the popup itself (`ComposerPane::attributes`,
 //! `ConfirmPopup::attributes`):
 //!
-//! - `Composer`: `Title` is the box title (" comment ", " comment on item "
-//!   or " edit remark "), `Text` the quoted target, `Value` the text the
+//! - `Composer`: `Title` is the box title (" comment ", " comment on item ",
+//!   " task comment ", or " edit remark "), `Text` the quoted target, `Value` the text the
 //!   editor opens with (a kept draft, the remark being edited, or empty).
-//! - `Confirm`: `Title` (" quit " or " delete remark ") and `Text` (the
-//!   question).
+//! - `Confirm`: `Title` (" quit ", " delete remark ", or " advance <id> ")
+//!   and `Text` (the question and any legal target choices).
 //! - `Help`: nothing.
 //!
-//! Keys are read on the main thread (`Model::event_loop`), so nothing runs on
-//! a second thread and the behavior tests start the same model; they reach
-//! the focused component through `Model::handle`, like the event loop.
+//! Keys are read on the main thread (`Model::event_loop`); only the stored-task
+//! worker runs on a second thread. Behavior tests start the same model and
+//! reach the focused component through `Model::handle`, like the event loop.
 //! Ctrl-C and Ctrl-D are keys like any other: whichever component has the
 //! focus turns them into `QuitNow` (`quit_now`).
+
+#[path = "store_worker.rs"]
+mod store_worker;
 
 use std::io::{BufWriter, Stdout};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use specdev_api::pipeline::{self, Position};
+use specdev_api::task::EventKind;
 use tuirealm::application::Application;
 use tuirealm::component::AppComponent;
 use tuirealm::event::{Event, Key, KeyEvent, KeyModifiers, NoUserEvent};
@@ -53,26 +59,29 @@ use tuirealm::ratatui::text::{Line, Span};
 use tuirealm::ratatui::widgets::{Block, BorderType, Paragraph};
 use tuirealm::ratatui::{Frame, Terminal};
 
-use super::browser::{Browser, Group};
+use super::browser::{Browser, Group, TASK_KEY_PREFIX};
 use super::composer::ComposerPane;
 use super::confirm::ConfirmPopup;
 use super::doc::{Doc, FileKind, remark_text};
 use super::files::FilesPane;
 use super::help::HelpPopup;
+use super::stored::StoredTaskView;
 use super::theme::Theme;
 use super::view::DocView;
 use super::{POLL, Pending, short, stamp};
 use crate::Error;
 use crate::config::Config;
-use crate::issue::cache::TaskClient;
 use crate::lock::{ProjectLock, write_atomic};
 use crate::md::DocKind;
 use crate::service::Client;
+use crate::task::cache::{Cache, TaskClient};
+pub(crate) use store_worker::StoredView;
+use store_worker::{Request, Response, StoreWorker};
 
 /// Stored tasks refresh on the reload tick, never in a tight loop.
-const ISSUE_REFRESH: Duration = Duration::from_secs(10);
-/// The refresh runs on the UI thread, so a silent server gets a short deadline.
-const ISSUE_TIMEOUT: Duration = Duration::from_secs(2);
+const TASK_REFRESH: Duration = Duration::from_secs(10);
+/// The worker can wait for a silent server without freezing key handling.
+const TASK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Id {
@@ -93,8 +102,6 @@ pub enum Msg {
     FocusView,
     /// Focus the files pane (`←`, Esc in block mode).
     FocusFiles,
-    /// `d` in the files pane: show or hide done tasks.
-    ToggleDone,
     /// Open the composer on a target: block, and item in item mode. A
     /// `^^^`/`&&&` marker block composes for the block it belongs to.
     Compose {
@@ -125,7 +132,7 @@ pub enum Msg {
     Notice(String),
     /// Tab: the other pane, open document or not.
     SwitchPane,
-    /// `r`/`t`/`s` from either pane: the files pane takes the focus and its
+    /// `r`/`s` from either pane: the files pane takes the focus and its
     /// cursor goes to the first file of the group.
     JumpTo(Group),
     /// `[`/`]` from either pane: as `JumpTo`, for the previous/next group.
@@ -143,12 +150,29 @@ pub enum Msg {
     Discard,
     /// Ctrl-C or Ctrl-D: quit at once, whatever is open.
     QuitNow,
+    /// Toggle the stored-task checkbox under the cursor.
+    TickCursor,
+    /// Compose a stored task's timeline comment.
+    CommentTask,
+    /// Choose a legal stored-task advance target.
+    AdvanceTask,
+    /// Move the advance confirmation's target selection.
+    AdvanceSelect(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeKind {
+    /// A Markdown `^^^` line in a spec or a stored task body.
+    Remark,
+    /// An appended stored-task timeline event.
+    Comment,
 }
 
 /// What the open composer is aimed at. The model keeps it, so the write is
 /// decided here; the component only holds the text being typed.
 #[derive(Debug, Clone)]
 pub struct Target {
+    pub kind: ComposeKind,
     /// The block commented, and the list item in item mode. On a marker
     /// block, the content block that marker belongs to.
     pub block: usize,
@@ -157,6 +181,9 @@ pub struct Target {
     pub span: RangeInclusive<usize>,
     /// Editing an existing `^^^`: its source line and original text.
     pub edit: Option<(usize, String)>,
+    /// The stored task and version read when a remote composer opened.
+    pub stored_id: Option<String>,
+    pub stored_version: Option<u64>,
 }
 
 pub struct Model {
@@ -178,8 +205,14 @@ pub struct Model {
     /// The question the confirm popup is asking: one slot, so a delete and a
     /// quit prompt can never be open at once.
     pending: Option<Pending>,
-    /// Last stored-task refresh; `None` means startup still owes one.
-    last_issue_refresh: Option<Instant>,
+    /// Last stored-task refresh request; `None` means startup still owes one.
+    last_task_refresh: Option<Instant>,
+    /// Remote reads and writes, owned by the app but run off the UI thread.
+    store: StoreWorker,
+    /// Last store refusal or transport error, shown in the footer.
+    store_error: String,
+    /// The open stored task and its timeline, as last returned by the worker.
+    stored: Option<StoredView>,
 }
 
 impl Model {
@@ -201,12 +234,53 @@ impl Model {
     }
 
     fn new_with_browser(root: &Path, browser: Browser) -> Result<Self, Error> {
+        let config = Config::load(root)?;
+        let cache = browser.cache().cloned().unwrap_or_else(|| {
+            Cache::load_from(crate::calllog::project(root), &root.join("cache"))
+        });
+        let client = Client::from_env()
+            .map(|client| client.with_timeout(TASK_TIMEOUT))
+            .map_err(|error| error.to_string());
+        let store =
+            StoreWorker::spawn(root.to_path_buf(), config.clone(), cache, client);
+        Self::build(root, browser, config, store)
+    }
+
+    /// Start tests on an in-memory store without touching the operator's
+    /// socket or snapshot directory.
+    #[cfg(test)]
+    pub(crate) fn with_store<C>(
+        root: &Path,
+        browser: Browser,
+        client: C,
+    ) -> Result<Self, Error>
+    where
+        C: crate::task::cache::StoreClient + Send + 'static,
+    {
+        let config = Config::load(root)?;
+        let cache = browser.cache().cloned().unwrap_or_else(|| {
+            Cache::load_from(crate::calllog::project(root), &root.join("cache"))
+        });
+        let store = StoreWorker::spawn(
+            root.to_path_buf(),
+            config.clone(),
+            cache,
+            Ok(client),
+        );
+        Self::build(root, browser, config, store)
+    }
+
+    fn build(
+        root: &Path,
+        browser: Browser,
+        config: Config,
+        store: StoreWorker,
+    ) -> Result<Self, Error> {
         if !root.join("specs").is_dir() {
             return Err(Error::Usage(
                 "No specs/ directory found. Run `specdev init` first.".to_string(),
             ));
         }
-        let config = Config::load(root)?;
         let theme = Theme::resolve(&config.tui.palette)?;
         let mut model = Self {
             app: Self::application(&theme),
@@ -222,7 +296,10 @@ impl Model {
             target: None,
             draft: None,
             pending: None,
-            last_issue_refresh: None,
+            last_task_refresh: None,
+            store,
+            store_error: String::new(),
+            stored: None,
         };
         // The first file is visible without a keypress, like every later move.
         model.sync_files();
@@ -245,6 +322,12 @@ impl Model {
     /// Feed one event to the focused component and apply the messages it
     /// returns. The event loop and the behavior tests both go through here.
     pub fn handle(&mut self, event: &Event<NoUserEvent>) {
+        if matches!(event, Event::Keyboard(_)) {
+            self.store_error.clear();
+            if self.notice == "offline: read only" {
+                self.notice.clear();
+            }
+        }
         let Some(id) = self.app.focus().copied() else {
             return;
         };
@@ -269,7 +352,7 @@ impl Model {
             // Esc on the files pane first leaves the view's list: the item
             // cursor outlives a pane switch.
             Msg::EscFiles => {
-                if !self.view_mut().is_some_and(DocView::leave_items) {
+                if !self.leave_view_items() {
                     self.start_quit();
                 }
             }
@@ -288,12 +371,6 @@ impl Model {
                 Id::View => Id::Files,
                 _ => Id::View,
             }),
-            Msg::ToggleDone => {
-                if let Some(files) = self.files_mut() {
-                    files.toggle_done();
-                }
-                self.sync_files();
-            }
             Msg::JumpTo(group) => {
                 self.focus_pane(Id::Files);
                 let msg = self.files_mut().and_then(|files| files.jump_to(group));
@@ -321,6 +398,10 @@ impl Model {
             Msg::Cancel(text) => self.cancel_compose(&text),
             Msg::Delete { block, item } => self.start_delete(block, item),
             Msg::Confirmed(yes) => self.confirmed(yes),
+            Msg::TickCursor => self.tick_cursor(),
+            Msg::CommentTask => self.start_task_comment(),
+            Msg::AdvanceTask => self.start_task_advance(),
+            Msg::AdvanceSelect(delta) => self.select_advance_target(delta),
         }
         None
     }
@@ -351,8 +432,7 @@ impl Model {
                 AttrValue::Flag(covered && pane == self.pane),
             );
         }
-        let item_mode =
-            self.pane == Id::View && self.view().is_some_and(DocView::in_item_mode);
+        let item_mode = self.pane == Id::View && self.view_in_item_mode();
         self.app.view(&Id::Files, frame, files_area);
         self.app.view(&Id::View, frame, view_area);
         self.draw_notice(frame, notice_area, item_mode);
@@ -367,12 +447,22 @@ impl Model {
     /// the notice in front of it when there is one.
     fn draw_notice(&self, frame: &mut Frame, area: Rect, item_mode: bool) {
         let theme = &self.theme;
+        let stored = self.stored_task_open();
         let hint = match (&self.target, &self.pending) {
             (Some(target), _) if target.edit.is_some() => {
                 "Enter save · Esc keeps the draft"
             }
+            (Some(target), _) if target.kind == ComposeKind::Comment => {
+                "Enter add comment · Esc keeps the draft"
+            }
             (Some(_), _) => "Enter add · Esc keeps the draft",
             (None, Some(pending)) => ConfirmPopup::bar(pending).1,
+            (None, None) if item_mode && stored => {
+                "↑↓ item · space tick · c ^^^ · a comment · m advance · ← or Esc leave list · q quit"
+            }
+            (None, None) if stored => {
+                "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · c ^^^ · a comment · m advance · q quit"
+            }
             (None, None) if item_mode => {
                 "↑↓ item · c comment item · e edit · d delete remark · ← or Esc leave list · q quit"
             }
@@ -380,18 +470,37 @@ impl Model {
                 "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit · d delete remark · q quit"
             }
             (None, None) => {
-                "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/t/s · d done · q quit · ? help"
+                "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help"
             }
         };
-        let line = if self.notice.is_empty() {
-            Line::styled(hint, theme.muted)
+        let notice = if self.notice.is_empty() {
+            &self.store_error
         } else {
-            Line::from(vec![
-                Span::styled(&*self.notice, theme.heading),
-                Span::styled(format!("  — {hint}"), theme.muted),
-            ])
+            &self.notice
         };
-        frame.render_widget(Paragraph::new(line), area);
+        let offline = stored && self.browser.tasks_stale();
+        let mut spans = Vec::new();
+        if self.store.pending() || offline {
+            let status = match (self.store.pending(), offline) {
+                (true, true) => "saving… · stale",
+                (true, false) => "saving…",
+                (false, true) => "stale",
+                (false, false) => "",
+            };
+            spans.push(Span::styled(status, theme.heading));
+        }
+        if !notice.is_empty() {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" · "));
+            }
+            spans.push(Span::styled(notice.as_str(), theme.heading));
+        }
+        if spans.is_empty() {
+            spans.push(Span::styled(hint, theme.muted));
+        } else {
+            spans.push(Span::styled(format!("  — {hint}"), theme.muted));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     /// A mounted component as its concrete type, for typed setters.
@@ -418,6 +527,153 @@ impl Model {
 
     pub fn view(&self) -> Option<&DocView> {
         self.component(Id::View)
+    }
+
+    pub(crate) fn task_view(&self) -> Option<&StoredTaskView> {
+        self.component(Id::View)
+    }
+
+    fn task_view_mut(&mut self) -> Option<&mut StoredTaskView> {
+        self.component_mut(Id::View)
+    }
+
+    fn stored_task_open(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|doc| doc.kind == FileKind::Task)
+    }
+
+    fn view_in_item_mode(&self) -> bool {
+        self.view().is_some_and(DocView::in_item_mode)
+            || self.task_view().is_some_and(StoredTaskView::in_item_mode)
+    }
+
+    fn leave_view_items(&mut self) -> bool {
+        self.view_mut().is_some_and(DocView::leave_items)
+            || self
+                .task_view_mut()
+                .is_some_and(StoredTaskView::leave_items)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_pending(&self) -> bool {
+        self.store.pending()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_busy(&self) -> bool {
+        self.store.busy()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_error(&self) -> &str {
+        &self.store_error
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_view(&self) -> Option<&StoredView> {
+        self.stored.as_ref()
+    }
+
+    fn task_version(&self, id: &str) -> u64 {
+        self.stored
+            .as_ref()
+            .filter(|view| view.task.id == id)
+            .map(|view| view.task.version)
+            .or_else(|| {
+                self.task_view()
+                    .filter(|view| view.task().is_some_and(|task| task.id == id))
+                    .map(StoredTaskView::version)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Queue a checkbox change; `index` is zero-based within `section`.
+    pub(crate) fn tick_task(
+        &mut self,
+        id: &str,
+        section: &str,
+        index: usize,
+        undo: bool,
+    ) -> bool {
+        self.send_store(Request::Tick {
+            id: id.to_string(),
+            version: self.task_version(id),
+            section: section.to_string(),
+            index,
+            undo,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_task(&mut self, id: &str, to: Option<Position>) -> bool {
+        self.advance_task_at(id, self.task_version(id), to)
+    }
+
+    fn advance_task_at(
+        &mut self,
+        id: &str,
+        version: u64,
+        to: Option<Position>,
+    ) -> bool {
+        self.send_store(Request::Advance {
+            id: id.to_string(),
+            version,
+            to,
+        })
+    }
+
+    fn remark_task(
+        &mut self,
+        id: &str,
+        version: u64,
+        target: &Target,
+        text: &str,
+    ) -> bool {
+        let Some(quote) = self
+            .task_view()
+            .and_then(|view| view.body_doc())
+            .filter(|doc| doc.blocks.get(target.block).is_some())
+            .map(|doc| doc.target_quote(target.block, target.item))
+        else {
+            self.notice = "stored task changed — comment cancelled".to_string();
+            return false;
+        };
+        self.send_store(Request::Remark {
+            id: id.to_string(),
+            version,
+            block: target.block,
+            item: target.item,
+            quote,
+            text: text.to_string(),
+        })
+    }
+
+    fn comment_task(
+        &mut self,
+        id: &str,
+        version: u64,
+        kind: EventKind,
+        text: &str,
+    ) -> bool {
+        self.send_store(Request::Comment {
+            id: id.to_string(),
+            version,
+            kind,
+            text: text.to_string(),
+        })
+    }
+
+    fn send_store(&mut self, request: Request) -> bool {
+        self.store_error.clear();
+        self.notice.clear();
+        match self.store.send(request) {
+            Ok(()) => true,
+            Err(message) => {
+                self.store_error = message;
+                false
+            }
+        }
     }
 
     fn files_mut(&mut self) -> Option<&mut FilesPane> {
@@ -475,6 +731,10 @@ impl Model {
     /// Push the open file to the view: a preview starts at its top, a reload
     /// keeps its place.
     fn push_doc(&mut self, fresh: bool) {
+        if self.stored_task_open() {
+            return;
+        }
+        self.ensure_doc_view();
         let doc = self.doc.clone();
         if let Some(view) = self.view_mut()
             && let Some(doc) = doc
@@ -487,18 +747,46 @@ impl Model {
         }
     }
 
+    fn ensure_doc_view(&mut self) {
+        if self.view().is_some() {
+            return;
+        }
+        let _ = self.app.remount(
+            Id::View,
+            Box::new(DocView::new(self.theme.clone())),
+            vec![],
+        );
+        if self.pane == Id::View {
+            let _ = self.app.active(&Id::View);
+        }
+    }
+
     /// Open a file without moving focus: the view starts at its top.
     fn preview(&mut self, path: &Path) {
         let label = path
             .file_stem()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let issue = self.browser.issue(path).map(Doc::from_issue);
-        let opened = match issue {
-            Some(doc) => Ok(doc),
-            None => Doc::open(path),
-        };
-        match opened {
+        if let Some(task) = self.browser.task(path).cloned() {
+            self.notice.clear();
+            let events = self
+                .stored
+                .as_ref()
+                .filter(|view| view.task.id == task.id)
+                .map(|view| view.events.clone())
+                .unwrap_or_else(|| specdev_api::task::TaskEvents {
+                    events: Vec::new(),
+                });
+            self.doc = Some(Doc::from_task(&task));
+            self.stored = Some(StoredView {
+                task: task.clone(),
+                events: events.clone(),
+            });
+            self.open_stored_view(task, events.events, true);
+            self.queue_task_refresh_now();
+            return;
+        }
+        match Doc::open(path) {
             Ok(doc) => {
                 self.notice.clear();
                 self.doc = Some(doc);
@@ -508,14 +796,42 @@ impl Model {
         }
     }
 
+    fn open_stored_view(
+        &mut self,
+        task: specdev_api::task::Task,
+        events: Vec<specdev_api::task::TaskEvent>,
+        fresh: bool,
+    ) {
+        if self.task_view().is_none() {
+            let _ = self.app.remount(
+                Id::View,
+                Box::new(StoredTaskView::new(self.theme.clone())),
+                vec![],
+            );
+            if self.pane == Id::View {
+                let _ = self.app.active(&Id::View);
+            }
+        }
+        if let Some(view) = self.task_view_mut() {
+            if fresh {
+                view.open(task, events);
+            } else {
+                view.reload(task, events);
+            }
+        }
+    }
+
     /// `c`/`e` from either pane: the message acts on the view's target.
     fn at_cursor(&self, edit: bool) -> Option<Msg> {
-        self.view()?.target().map(|(block, item)| {
-            if edit {
-                Msg::Edit { block, item }
-            } else {
-                Msg::Compose { block, item }
-            }
+        let (block, item) = if self.stored_task_open() {
+            self.task_view()?.target()?
+        } else {
+            self.view()?.target()?
+        };
+        Some(if edit {
+            Msg::Edit { block, item }
+        } else {
+            Msg::Compose { block, item }
         })
     }
 
@@ -524,6 +840,9 @@ impl Model {
     /// the block it belongs to: Enter or `c` on an answer follows up on
     /// that block's dialogue, and the remark lands after its last marker.
     fn start_compose(&mut self, block: usize, item: Option<usize>) -> Option<Msg> {
+        if self.stored_task_open() {
+            return self.start_stored_compose(block, item);
+        }
         let doc = self.doc.as_ref()?;
         // A marker block composes for the content block it belongs to, as a
         // whole; any other block is its own target.
@@ -544,18 +863,119 @@ impl Model {
         self.notice.clear();
         let text = self.take_draft(&span);
         let target = Target {
+            kind: ComposeKind::Remark,
             block,
             item,
             span,
             edit: None,
+            stored_id: None,
+            stored_version: None,
         };
         self.open_composer(target, quote, text);
         None
     }
 
+    /// `c` on a stored task: compose a `^^^` for the cursor target, placed as
+    /// in a Markdown file: under the picked list item, else after the block.
+    fn start_stored_compose(
+        &mut self,
+        block: usize,
+        item: Option<usize>,
+    ) -> Option<Msg> {
+        if !self.stored_writable() {
+            return None;
+        }
+        let view = self.task_view()?;
+        let task = view.task()?;
+        let stored_id = Some(task.id.clone());
+        let version = view.version();
+        let Some(doc) = view
+            .body_doc()
+            .filter(|doc| doc.blocks.get(block).is_some())
+        else {
+            self.notice = "no task body block here".to_string();
+            return None;
+        };
+        // A marker block composes for the content block it belongs to.
+        let (block, item) = match doc.attached_to(block) {
+            Some(owner) if owner != block => (owner, None),
+            _ => (block, item),
+        };
+        let vb = &doc.blocks[block];
+        if !vb.commentable {
+            self.notice = vb.reason.to_string();
+            return None;
+        }
+        let span = doc.target_span(block, item);
+        let quote = doc.target_quote(block, item);
+        let text = self.take_draft(&span);
+        self.open_composer(
+            Target {
+                kind: ComposeKind::Remark,
+                block,
+                item,
+                span,
+                edit: None,
+                stored_id,
+                stored_version: Some(version),
+            },
+            quote,
+            text,
+        );
+        None
+    }
+
+    /// `a`: append a comment event to the open task's timeline.
+    fn start_task_comment(&mut self) {
+        if !self.stored_task_open() {
+            self.notice = "task comments need a stored task".to_string();
+            return;
+        }
+        if !self.stored_writable() {
+            return;
+        }
+        let Some(task) = self.task_view().and_then(|view| view.task()).cloned()
+        else {
+            return;
+        };
+        let quote = format!("{} · {}", task.id, task.title);
+        let stored_id = Some(task.id.clone());
+        let span = 0..=0;
+        let text = self.take_draft(&span);
+        self.open_composer(
+            Target {
+                kind: ComposeKind::Comment,
+                block: 0,
+                item: None,
+                span,
+                edit: None,
+                stored_id,
+                stored_version: Some(task.version),
+            },
+            quote,
+            text,
+        );
+    }
+
+    fn stored_writable(&mut self) -> bool {
+        if self.browser.tasks_stale() {
+            self.notice = "offline: read only".to_string();
+            false
+        } else if self.store.pending() {
+            self.notice = "saving…".to_string();
+            false
+        } else {
+            true
+        }
+    }
+
     /// `e`: reopen the target's last `^^^` (a remark block, the one under a
     /// block, or the picked item's) with its text in the editor.
     fn start_edit(&mut self, block: usize, item: Option<usize>) {
+        if self.stored_task_open() {
+            self.notice = "stored-task remarks are added with c".to_string();
+            return;
+        }
         let Some(doc) = &self.doc else {
             return;
         };
@@ -581,10 +1001,13 @@ impl Model {
         };
         self.open_composer(
             Target {
+                kind: ComposeKind::Remark,
                 block,
                 item,
                 span,
                 edit: Some((line, original)),
+                stored_id: None,
+                stored_version: None,
             },
             quote,
             text,
@@ -603,10 +1026,11 @@ impl Model {
     /// Open the composer on a target and give it the focus. The model keeps
     /// the target: the write is decided here, not in the component.
     fn open_composer(&mut self, target: Target, quote: String, text: String) {
-        let title = match (&target.edit, target.item) {
-            (Some(_), _) => ComposerPane::EDIT_REMARK,
-            (None, Some(_)) => ComposerPane::COMMENT_ON_ITEM,
-            (None, None) => ComposerPane::COMMENT,
+        let title = match (&target.edit, target.item, target.kind) {
+            (_, _, ComposeKind::Comment) => ComposerPane::TASK_COMMENT,
+            (Some(_), _, _) => ComposerPane::EDIT_REMARK,
+            (None, Some(_), _) => ComposerPane::COMMENT_ON_ITEM,
+            (None, None, _) => ComposerPane::COMMENT,
         };
         self.target = Some(target);
         self.open_popup(
@@ -622,6 +1046,10 @@ impl Model {
         let Some(target) = self.target.clone() else {
             return;
         };
+        if self.stored_task_open() {
+            self.submit_stored(target, text);
+            return;
+        }
         let Some(doc) = &self.doc else {
             return;
         };
@@ -653,6 +1081,33 @@ impl Model {
         }
     }
 
+    fn submit_stored(&mut self, target: Target, text: &str) {
+        if !self.stored_writable() {
+            return;
+        }
+        let Some(id) = target.stored_id.clone() else {
+            return;
+        };
+        let Some(version) = target.stored_version else {
+            return;
+        };
+        if self.open_task_id() != Some(id.as_str()) {
+            self.notice = "stored task changed — comment cancelled".to_string();
+            return;
+        }
+        let sent = match target.kind {
+            ComposeKind::Remark => self.remark_task(&id, version, &target, text),
+            ComposeKind::Comment => {
+                self.comment_task(&id, version, EventKind::Comment, text)
+            }
+        };
+        if sent {
+            self.close_popup(Id::Composer);
+            self.target = None;
+            self.draft = None;
+        }
+    }
+
     /// Enter on an empty comment: nothing is written and nothing is kept.
     fn discard_compose(&mut self) {
         if self.target.take().is_some() {
@@ -669,12 +1124,102 @@ impl Model {
         };
         self.draft = Some((target.span, text.to_string()));
         self.close_popup(Id::Composer);
-        self.notice = "comment kept as draft — c reopens it".to_string();
+        self.notice = match target.kind {
+            ComposeKind::Remark => {
+                "comment kept as draft — c reopens it".to_string()
+            }
+            ComposeKind::Comment => {
+                "comment kept as draft — a reopens it".to_string()
+            }
+        };
+    }
+
+    /// Space on a stored task: toggle the picked list item's checkbox.
+    fn tick_cursor(&mut self) {
+        if !self.stored_task_open() {
+            self.notice = "checkbox editing needs a stored task".to_string();
+            return;
+        }
+        if !self.stored_writable() {
+            return;
+        }
+        let selected = self.task_view().and_then(|view| {
+            view.selected_checkbox().map(|checkbox| {
+                (checkbox.section.clone(), checkbox.index, checkbox.checked)
+            })
+        });
+        let Some((section, index, checked)) = selected else {
+            self.notice = if self.view_in_item_mode() {
+                "this item has no checkbox".to_string()
+            } else {
+                "→ picks an item to tick its checkbox".to_string()
+            };
+            return;
+        };
+        let Some(id) = self.open_task_id().map(str::to_string) else {
+            return;
+        };
+        self.tick_task(&id, &section, index, checked);
+    }
+
+    /// `m`: confirm one legal pipeline move, choosing among branches.
+    fn start_task_advance(&mut self) {
+        if !self.stored_task_open() {
+            self.notice = "advance needs a stored task".to_string();
+            return;
+        }
+        if !self.stored_writable() {
+            return;
+        }
+        let Some(task) = self.task_view().and_then(|view| view.task()).cloned()
+        else {
+            return;
+        };
+        let from = Position {
+            status: task.status,
+            stage: task.stage,
+        };
+        let targets = pipeline::targets(from);
+        if targets.is_empty() {
+            self.notice =
+                format!("`{}` is `{from}`; no legal advance targets", task.id);
+            return;
+        }
+        let selected = pipeline::next(from)
+            .and_then(|next| targets.iter().position(|target| *target == next))
+            .unwrap_or(0);
+        self.ask(Pending::Advance {
+            id: task.id,
+            version: task.version,
+            from,
+            targets,
+            selected,
+        });
+    }
+
+    fn select_advance_target(&mut self, delta: i32) {
+        let Some(Pending::Advance {
+            targets, selected, ..
+        }) = &mut self.pending
+        else {
+            return;
+        };
+        *selected =
+            (*selected as i32 + delta).clamp(0, targets.len() as i32 - 1) as usize;
+        if let Some(pending) = self.pending.clone() {
+            for (attr, value) in ConfirmPopup::attributes(&pending) {
+                let _ = self.app.attr(&Id::Confirm, attr, value);
+            }
+        }
     }
 
     /// `d` in the view: delete the target's last `^^^`, after a y/n prompt
     /// unless `[tui] confirm_delete = false`.
     fn start_delete(&mut self, block: usize, item: Option<usize>) {
+        if self.stored_task_open() {
+            self.notice = "stored-task remarks cannot be deleted here".to_string();
+            return;
+        }
         let Some(doc) = &self.doc else {
             return;
         };
@@ -753,8 +1298,10 @@ impl Model {
         let Some(doc) = &self.doc else {
             return Ok(());
         };
-        if doc.kind == FileKind::Issue {
-            return Err(Error::Usage("stored tasks are read-only".to_string()));
+        if doc.kind == FileKind::Task {
+            return Err(Error::Usage(
+                "stored tasks are edited through the task store".to_string(),
+            ));
         }
         let _lock = ProjectLock::acquire(&self.root)?;
         write_atomic(&doc.path, content)
@@ -789,6 +1336,23 @@ impl Model {
                 self.delete_remark(line, &original)
             }
             (true, Some(Pending::Quit)) => self.quit = true,
+            (
+                true,
+                Some(Pending::Advance {
+                    id,
+                    version,
+                    targets,
+                    selected,
+                    ..
+                }),
+            ) => {
+                if let Some(to) = targets.get(selected).copied() {
+                    self.advance_task_at(&id, version, Some(to));
+                }
+            }
+            (false, Some(Pending::Advance { .. })) => {
+                self.notice = "advance cancelled".to_string();
+            }
             (false, Some(Pending::Delete(..))) => self.notice = "kept".to_string(),
             (false, Some(Pending::Quit)) => self.notice = "staying".to_string(),
             _ => {}
@@ -810,19 +1374,23 @@ impl Model {
     }
 
     fn tick_with(&mut self, client: Option<&dyn TaskClient>) -> bool {
-        let mut changed = self.reload_doc(false);
+        let mut changed = self.poll_store();
+        if self.reload_doc(false) {
+            changed = true;
+        }
         if self.browser.stale() {
             self.refresh_browser();
             changed = true;
         }
         // Startup refreshes explicitly; ticks wait for the first interval.
         if self
-            .last_issue_refresh
-            .is_some_and(|_| self.issue_refresh_due())
+            .last_task_refresh
+            .is_some_and(|_| self.task_refresh_due())
+            && !self.store.busy()
         {
             changed |= match client {
-                Some(client) => self.refresh_issues_with(client),
-                None => self.refresh_issues(),
+                Some(client) => self.refresh_tasks_with(client),
+                None => self.queue_task_refresh(),
             };
         }
         changed
@@ -834,54 +1402,142 @@ impl Model {
         self.sync_files();
     }
 
-    /// One startup/tick refresh with the ordinary short-timeout socket client.
-    fn refresh_issues(&mut self) -> bool {
-        if !self.issue_refresh_due() {
+    /// Queue one startup/tick refresh. Sending only touches a channel; the
+    /// worker owns the client, snapshot write, and open task's event fetch.
+    fn queue_task_refresh(&mut self) -> bool {
+        if !self.task_refresh_due() || self.store.busy() {
             return false;
         }
-        self.last_issue_refresh = Some(Instant::now());
-        match Client::from_env() {
-            Ok(client) => {
-                self.refresh_issues_with(&client.with_timeout(ISSUE_TIMEOUT))
-            }
-            Err(_) => {
-                self.browser.mark_issues_stale();
-                self.sync_files();
+        self.queue_task_refresh_now()
+    }
+
+    fn queue_task_refresh_now(&mut self) -> bool {
+        if self.store.busy() {
+            return false;
+        }
+        self.last_task_refresh = Some(Instant::now());
+        let open = self.open_task_id().map(str::to_string);
+        match self.store.send(Request::Refresh { open }) {
+            Ok(()) => false,
+            Err(message) => {
+                self.store_error = message;
                 true
             }
         }
     }
 
+    /// Apply every result that arrived since the last UI tick.
+    fn poll_store(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(message) = self.store.take_failure() {
+            self.store_error = message;
+            changed = true;
+        }
+        while let Some(response) = self.store.poll() {
+            changed = true;
+            match response {
+                Response::Refreshed {
+                    snapshot,
+                    open,
+                    error,
+                } => {
+                    self.adopt_snapshot(snapshot);
+                    if let Some(open) = open {
+                        self.adopt_stored_view(open);
+                    }
+                    self.set_store_error(error);
+                }
+                Response::Written {
+                    snapshot,
+                    open,
+                    error,
+                } => {
+                    self.adopt_snapshot(snapshot);
+                    self.adopt_stored_view(open);
+                    self.set_store_error(error);
+                }
+                Response::Failed { message, snapshot } => {
+                    self.adopt_snapshot(snapshot);
+                    self.store_error = message;
+                }
+            }
+        }
+        changed
+    }
+
+    fn set_store_error(&mut self, error: Option<String>) {
+        self.store_error = error.unwrap_or_default();
+    }
+
+    fn adopt_snapshot(&mut self, snapshot: Cache) {
+        self.browser.replace_cache(snapshot);
+        self.sync_files();
+        self.refresh_open_task();
+    }
+
+    fn adopt_stored_view(&mut self, open: StoredView) {
+        let path = super::browser::task_path(&open.task.id);
+        let is_open = self.doc.as_ref().is_some_and(|doc| doc.path == path);
+        self.stored = Some(open.clone());
+        if is_open {
+            self.doc = Some(Doc::from_task(&open.task));
+            self.open_stored_view(open.task, open.events.events, false);
+        }
+    }
+
+    fn open_task_id(&self) -> Option<&str> {
+        let doc = self.doc.as_ref()?;
+        (doc.kind == FileKind::Task)
+            .then_some(doc.path.to_str())
+            .flatten()
+            .and_then(|path| path.strip_prefix(TASK_KEY_PREFIX))
+    }
+
     /// Refresh with a supplied client; errors only change the stale marker.
-    pub(crate) fn refresh_issues_with(
+    pub(crate) fn refresh_tasks_with(
         &mut self,
         client: &(impl TaskClient + ?Sized),
     ) -> bool {
-        self.last_issue_refresh = Some(Instant::now());
-        self.browser.refresh_issues(client);
-        self.refresh_open_issue();
+        self.last_task_refresh = Some(Instant::now());
+        self.browser.refresh_tasks(client);
+        self.refresh_open_task();
         self.sync_files();
         true
     }
 
-    fn issue_refresh_due(&self) -> bool {
-        self.last_issue_refresh
+    fn task_refresh_due(&self) -> bool {
+        self.last_task_refresh
             .as_ref()
-            .is_none_or(|at| at.elapsed() >= ISSUE_REFRESH)
+            .is_none_or(|at| at.elapsed() >= TASK_REFRESH)
     }
 
-    /// Keep an open issue in step with a refresh without moving its cursor.
-    fn refresh_open_issue(&mut self) {
-        let updated = self
+    /// Keep an open task in step with a refresh without moving its cursor.
+    fn refresh_open_task(&mut self) {
+        let Some(path) = self
             .doc
             .as_ref()
-            .filter(|doc| doc.kind == FileKind::Issue)
-            .and_then(|doc| self.browser.issue(&doc.path))
-            .map(Doc::from_issue);
-        if let Some(doc) = updated {
-            self.doc = Some(doc);
-            self.push_doc(false);
-        }
+            .filter(|doc| doc.kind == FileKind::Task)
+            .map(|doc| doc.path.clone())
+        else {
+            return;
+        };
+        let Some(task) = self.browser.task(&path).cloned() else {
+            return;
+        };
+        let events = self
+            .stored
+            .as_ref()
+            .filter(|view| view.task.id == task.id)
+            .map(|view| view.events.clone())
+            .unwrap_or_else(|| specdev_api::task::TaskEvents {
+                events: Vec::new(),
+            });
+        self.doc = Some(Doc::from_task(&task));
+        self.stored = Some(StoredView {
+            task: task.clone(),
+            events: events.clone(),
+        });
+        self.open_stored_view(task, events.events, false);
     }
 
     /// Reload the open file when its stamp changed, or on `force` after the
@@ -890,7 +1546,7 @@ impl Model {
         let Some(doc) = &self.doc else {
             return false;
         };
-        if doc.kind == FileKind::Issue {
+        if doc.kind == FileKind::Task {
             return false;
         }
         let changed = std::fs::metadata(&doc.path)
@@ -971,7 +1627,7 @@ impl Model {
     /// through `handle`. An idle loop writes nothing to the terminal.
     pub fn event_loop(&mut self, terminal: &mut Term) -> Result<(), Error> {
         let mut dirty = true;
-        self.refresh_issues();
+        self.queue_task_refresh();
         loop {
             if dirty {
                 draw_frame(terminal, |f| self.draw(f))?;
@@ -1096,15 +1752,10 @@ mod tests {
     use tuirealm::state::{State, StateValue};
 
     /// The notice bar's hints, one per state of the panes.
-    const FILES_HINT: &str = "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/t/s · d done · q quit · ? help";
+    const FILES_HINT: &str =
+        "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
     const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit · d delete remark · q quit";
     const ITEM_HINT: &str = "↑↓ item · c comment item · e edit · d delete remark · ← or Esc leave list · q quit";
-
-    /// A draft task file in the layout `specdev` writes it.
-    const TASK: &str = "---\nid: 0001-x\nstatus: draft\nscope: []\ncreated: 2026-11-20\n---\n# Task: x\n\n## Plan\n\n- [ ] one\n\nSome paragraph.\n\n## Log\n\n- 2026-11-20 created: x\n";
-
-    /// An archived task.
-    const ARCHIVED: &str = "---\nid: 0000-old\nstatus: done\nscope: []\ncreated: 2026-11-19\n---\n# Task: old\n\n## Log\n\n- 2026-11-19 created: old\n";
 
     /// Wide enough for every hint behind a notice, tall enough for a page.
     const WIDTH: u16 = 200;
@@ -1115,7 +1766,7 @@ mod tests {
     /// pane's own borders. PageUp/PageDown move by this many.
     const ROWS: usize = HEIGHT as usize - 3;
 
-    /// A scratch project: `specs/` with its subdirectories, holding these files.
+    /// A scratch project: `specs/` with `tracks/`, holding these files.
     struct Project {
         dir: tempfile::TempDir,
     }
@@ -1123,9 +1774,7 @@ mod tests {
     impl Project {
         fn new(files: &[(&str, &str)]) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            for sub in ["specs/tasks/done", "specs/tracks"] {
-                std::fs::create_dir_all(dir.path().join(sub)).unwrap();
-            }
+            std::fs::create_dir_all(dir.path().join("specs/tracks")).unwrap();
             for (path, content) in files {
                 std::fs::write(dir.path().join(path), content).unwrap();
             }
@@ -1368,12 +2017,9 @@ mod tests {
                 "specs/tracks/alpha.md",
                 "# Track: alpha\n\n## Goal\n\nShip it.\n",
             ),
-            ("specs/tasks/0001-x.md", TASK),
             ("specs/ctx.md", "para\n"),
         ]);
         assert_eq!(pointed(&mut model), "alpha");
-        key(&mut model, KeyCode::Char('t'));
-        assert_eq!(pointed(&mut model), "0001-x (draft)");
         key(&mut model, KeyCode::Char('s'));
         assert_eq!(pointed(&mut model), "ctx");
         // From the view: the jump lands back in the files pane.
@@ -1387,11 +2033,9 @@ mod tests {
         );
         // `[` and `]` go to the previous and the next group, and stop at the ends.
         key(&mut model, KeyCode::Char(']'));
-        assert_eq!(pointed(&mut model), "0001-x (draft)");
-        key(&mut model, KeyCode::Char(']'));
         assert_eq!(pointed(&mut model), "ctx");
         key(&mut model, KeyCode::Char(']'));
-        assert_eq!(pointed(&mut model), "ctx", "the folded archive is no group");
+        assert_eq!(pointed(&mut model), "ctx", "no group after specs");
         key(&mut model, KeyCode::Char('['));
         key(&mut model, KeyCode::Char('['));
         key(&mut model, KeyCode::Char('['));
@@ -1538,7 +2182,10 @@ mod tests {
         assert_eq!(framed(&mut model), "para one", "the cursor keeps its block");
 
         // A target that may not carry a remark says so, and opens nothing.
-        let (_project, mut model) = start(&[("specs/tasks/0001-x.md", TASK)]);
+        let (_project, mut model) = start(&[(
+            "specs/example.md",
+            "---\nkey: value\n---\n# Example\n\npara\n",
+        )]);
         key(&mut model, KeyCode::Char('c'));
         assert_eq!(focus(&model), Some(Id::View));
         assert!(!model.app.mounted(&Id::Composer));
@@ -1737,10 +2384,7 @@ mod tests {
     fn a_fresh_model_ticks_without_change() {
         // The first poll must not take the file it just opened as changed:
         // no reload, no notice, no second frame at startup.
-        let (_project, mut model) = start(&[
-            ("specs/ctx.md", "a\n\nb\n"),
-            ("specs/tasks/0001-x.md", TASK),
-        ]);
+        let (_project, mut model) = start(&[("specs/ctx.md", "a\n\nb\n")]);
         assert!(model.doc.is_some());
         assert!(!model.tick());
         assert!(model.notice.is_empty());
@@ -1850,30 +2494,11 @@ mod tests {
     }
 
     #[test]
-    fn d_folds_the_done_archive_and_the_list_follows_the_disk() {
-        let (project, mut model) = start(&[
-            ("specs/ctx.md", "para\n"),
-            ("specs/tasks/done/0000-old.md", ARCHIVED),
-        ]);
-        let text = screen(&mut model);
-        assert!(
-            text.contains("── done (1) ▸ d") && !text.contains("0000-old"),
-            "{text}"
-        );
-        key(&mut model, KeyCode::Char('d'));
-        assert!(screen(&mut model).contains("── done (1) ▾"));
-        assert_eq!(pointed(&mut model), "ctx", "the cursor keeps its file");
-        // An archived task opens read-only.
-        key(&mut model, KeyCode::Down);
-        assert_eq!(pointed(&mut model), "0000-old (done)");
-        assert!(screen(&mut model).contains(" — read-only "));
-        // Folding again drops its row: the cursor falls back to the file above.
-        key(&mut model, KeyCode::Char('d'));
-        assert_eq!(pointed(&mut model), "ctx");
-        // In the view, `d` does not fold.
+    fn the_browser_follows_the_disk_and_view_d_only_deletes_remarks() {
+        let (project, mut model) = start(&[("specs/ctx.md", "para\n")]);
+        // In the view, `d` targets a remark, not a browser group.
         key(&mut model, KeyCode::Tab);
         key(&mut model, KeyCode::Char('d'));
-        assert!(screen(&mut model).contains("── done (1) ▸ d"));
         assert_eq!(
             bar(&mut model),
             format!("no ^^^ remark here to delete  — {BLOCK_HINT}")

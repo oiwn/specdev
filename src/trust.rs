@@ -5,6 +5,7 @@
 //! ```toml
 //! [[root]]
 //! path = "/Users/me/code/project"
+//! slug = "project"
 //! added = "2026-11-10"
 //! ```
 
@@ -21,6 +22,7 @@ use crate::Error;
 pub enum Outcome {
     AlreadyTrusted,
     Added,
+    Updated,
     Declined,
     NotGitRoot,
     NoTerminal,
@@ -51,10 +53,12 @@ pub fn project_root() -> Result<PathBuf, Error> {
 
 /// Trust `root` for specdev-server unless it already is. `yes` trusts without
 /// asking; otherwise `input` answers the y/N prompt, and `None` (no terminal)
-/// skips with a hint, so agents running `init` never hang.
+/// skips with a hint, so agents running `init` never hang. An explicit slug
+/// changes an already trusted root without another trust prompt.
 pub fn offer(
     root: &Path,
     dir: &Path,
+    slug: Option<&str>,
     yes: bool,
     input: Option<&mut dyn BufRead>,
 ) -> Result<Outcome, Error> {
@@ -66,8 +70,27 @@ pub fn offer(
         return Ok(Outcome::NotGitRoot);
     }
     let file = dir.join(FILE);
-    if is_trusted(root, &file)? {
-        return Ok(Outcome::AlreadyTrusted);
+    let trusted = specdev_api::trust::load_trusted(&file)
+        .map_err(|err| Error::Config(err.to_string()))?;
+    let current = trusted.iter().find(|entry| entry.path == root);
+    let slug = match slug {
+        Some(slug) => check_slug(slug, root)?,
+        None => current
+            .and_then(|entry| entry.slug.clone())
+            .map_or_else(|| derived_slug(root), Ok)?,
+    };
+    if let Some(entry) = current {
+        if entry.slug.as_deref() == Some(slug.as_str()) {
+            return Ok(Outcome::AlreadyTrusted);
+        }
+        let previous = entry.slug.as_deref().unwrap_or("(derived)");
+        println!(
+            "Updating project slug for {}: {previous} → {slug}.",
+            root.display()
+        );
+        update_slug(root, &file, &slug)?;
+        println!("Updated {} (in {}).", root.display(), file.display());
+        return Ok(Outcome::Updated);
     }
     if !yes {
         let Some(input) = input else {
@@ -86,20 +109,33 @@ pub fn offer(
             return Ok(Outcome::Declined);
         }
     }
-    add(root, dir, &file)?;
+    add(root, &slug, dir, &file)?;
     println!("Trusted {} (in {}).", root.display(), file.display());
     Ok(Outcome::Added)
 }
 
-fn is_trusted(root: &Path, file: &Path) -> Result<bool, Error> {
-    let trusted = specdev_api::trust::load_trusted(file)
+/// The current project's slug, including when called from a trusted subfolder.
+/// An untrusted directory falls back to the same folder-name rule as the server.
+pub fn project_slug(root: &Path) -> Result<String, Error> {
+    let file = home().join(FILE);
+    let trusted = specdev_api::trust::load_trusted(&file)
         .map_err(|err| Error::Config(err.to_string()))?;
-    Ok(trusted.iter().any(|entry| entry == root))
+    let current = trusted
+        .iter()
+        .filter(|entry| root.starts_with(&entry.path))
+        .max_by_key(|entry| entry.path.components().count());
+    match current {
+        Some(entry) => entry
+            .slug
+            .clone()
+            .map_or_else(|| derived_slug(&entry.path), Ok),
+        None => derived_slug(root),
+    }
 }
 
 /// Append one `[[root]]` entry, creating `dir` (mode 0700) when missing.
 /// Appending keeps any comments or entries already in the file.
-fn add(root: &Path, dir: &Path, file: &Path) -> Result<(), Error> {
+fn add(root: &Path, slug: &str, dir: &Path, file: &Path) -> Result<(), Error> {
     use std::os::unix::fs::DirBuilderExt;
     if !dir.is_dir() {
         fs::DirBuilder::new()
@@ -111,8 +147,9 @@ fn add(root: &Path, dir: &Path, file: &Path) -> Result<(), Error> {
         Error::Usage(format!("{} is not valid UTF-8", root.display()))
     })?;
     let entry = format!(
-        "[[root]]\npath = {}\nadded = \"{}\"\n",
+        "[[root]]\npath = {}\nslug = {}\nadded = \"{}\"\n",
         toml::Value::String(path.to_string()),
+        toml::Value::String(slug.to_string()),
         chrono::Local::now().format("%Y-%m-%d")
     );
     let existing = fs::read_to_string(file).unwrap_or_default();
@@ -124,6 +161,142 @@ fn add(root: &Path, dir: &Path, file: &Path) -> Result<(), Error> {
     };
     fs::write(file, format!("{existing}{separator}{entry}"))?;
     Ok(())
+}
+
+/// Change only the matching root's slug line, preserving comments and every
+/// other byte in the trust file.
+fn update_slug(root: &Path, file: &Path, slug: &str) -> Result<(), Error> {
+    let text = fs::read_to_string(file)?;
+    let Some((start, end)) = root_section(&text, root)? else {
+        return Err(Error::Config(format!(
+            "{} disappeared from {} while updating its slug",
+            root.display(),
+            file.display()
+        )));
+    };
+    let section = &text[start..end];
+    let replacement = insert_or_replace_slug(section, slug)?;
+    fs::write(
+        file,
+        format!("{}{}{}", &text[..start], replacement, &text[end..]),
+    )?;
+    Ok(())
+}
+
+fn root_section(text: &str, root: &Path) -> Result<Option<(usize, usize)>, Error> {
+    let mut start = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("[[") {
+            if let Some(begin) = start.take()
+                && section_root(&text[begin..offset])?.as_deref() == Some(root)
+            {
+                return Ok(Some((begin, offset)));
+            }
+            start = (trimmed == "[[root]]").then_some(offset);
+        }
+        offset += line.len();
+    }
+    if let Some(begin) = start
+        && section_root(&text[begin..offset])?.as_deref() == Some(root)
+    {
+        return Ok(Some((begin, offset)));
+    }
+    Ok(None)
+}
+
+fn section_root(section: &str) -> Result<Option<PathBuf>, Error> {
+    let value: toml::Value = toml::from_str(section)
+        .map_err(|err| Error::Config(format!("invalid trusted.toml: {err}")))?;
+    Ok(value
+        .get("root")
+        .and_then(toml::Value::as_array)
+        .and_then(|roots| roots.first())
+        .and_then(|root| root.get("path"))
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from))
+}
+
+fn insert_or_replace_slug(section: &str, slug: &str) -> Result<String, Error> {
+    let value = toml::Value::String(slug.to_string()).to_string();
+    let mut offset = 0;
+    let mut path_end = None;
+    for line in section.split_inclusive('\n') {
+        if let Some((key, _)) = line.split_once('=')
+            && key.trim() == "slug"
+        {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let comment = line.split_once('#').map(|(_, comment)| {
+                format!(" #{}", comment.trim_end_matches(['\r', '\n']))
+            });
+            let ending = if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let mut replacement = format!("{indent}slug = {value}");
+            if let Some(comment) = comment {
+                replacement.push_str(&comment);
+            }
+            replacement.push_str(ending);
+            return Ok(format!(
+                "{}{}{}",
+                &section[..offset],
+                replacement,
+                &section[offset + line.len()..]
+            ));
+        }
+        if line
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "path")
+        {
+            path_end = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    let insert_at = path_end.ok_or_else(|| {
+        Error::Config("trusted root has no path; run `specdev init` again".into())
+    })?;
+    let prefix = &section[..insert_at];
+    let separator = if prefix.ends_with('\n') { "" } else { "\n" };
+    Ok(format!(
+        "{prefix}{separator}slug = {value}\n{}",
+        &section[insert_at..]
+    ))
+}
+
+fn check_slug(slug: &str, root: &Path) -> Result<String, Error> {
+    if specdev_api::project::valid_slug(slug) {
+        Ok(slug.to_string())
+    } else {
+        Err(Error::Usage(format!(
+            "invalid project slug {slug:?} for {}: expected [a-z0-9-]{{1,32}} without edge hyphens",
+            root.display()
+        )))
+    }
+}
+
+/// Lowercase the folder name, collapse every run outside `[a-z0-9]` to one
+/// hyphen, trim edge hyphens, and cut to the slug limit. This intentionally
+/// mirrors `specdev_api::trust::derived_slug`.
+fn derived_slug(root: &Path) -> Result<String, Error> {
+    let name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut slug = String::new();
+    for character in name.to_lowercase().chars() {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            slug.push(character);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').chars().take(32).collect::<String>();
+    check_slug(&slug, root)
 }
 
 #[cfg(test)]
@@ -143,7 +316,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let dir = home.path().join(".specdev");
         assert_eq!(
-            offer(root.path(), &dir, true, None).unwrap(),
+            offer(root.path(), &dir, None, true, None).unwrap(),
             Outcome::Added
         );
         use std::os::unix::fs::PermissionsExt;
@@ -152,11 +325,16 @@ mod tests {
             0o700
         );
         assert_eq!(
-            offer(root.path(), &dir, true, None).unwrap(),
+            offer(root.path(), &dir, None, true, None).unwrap(),
             Outcome::AlreadyTrusted
         );
         let text = fs::read_to_string(dir.join(FILE)).unwrap();
         assert_eq!(text.matches("[[root]]").count(), 1);
+        let trusted = specdev_api::trust::load_trusted(&dir.join(FILE)).unwrap();
+        assert_eq!(
+            trusted[0].slug.as_deref(),
+            Some(derived_slug(root.path()).unwrap().as_str())
+        );
     }
 
     #[test]
@@ -168,15 +346,15 @@ mod tests {
         fs::write(dir.join(FILE), "# my roots\n").unwrap();
         let mut no: &[u8] = b"n\n";
         assert_eq!(
-            offer(first.path(), &dir, false, Some(&mut no)).unwrap(),
+            offer(first.path(), &dir, None, false, Some(&mut no)).unwrap(),
             Outcome::Declined
         );
         let mut yes: &[u8] = b"Y\n";
         assert_eq!(
-            offer(first.path(), &dir, false, Some(&mut yes)).unwrap(),
+            offer(first.path(), &dir, None, false, Some(&mut yes)).unwrap(),
             Outcome::Added
         );
-        offer(second.path(), &dir, true, None).unwrap();
+        offer(second.path(), &dir, None, true, None).unwrap();
         let text = fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(text.starts_with("# my roots\n"));
         let trusted = specdev_api::trust::load_trusted(&dir.join(FILE)).unwrap();
@@ -189,14 +367,83 @@ mod tests {
         let dir = home.path().join(".specdev");
         let root = project();
         assert_eq!(
-            offer(root.path(), &dir, false, None).unwrap(),
+            offer(root.path(), &dir, None, false, None).unwrap(),
             Outcome::NoTerminal
         );
         let plain = TempDir::new().unwrap();
         assert_eq!(
-            offer(plain.path(), &dir, true, None).unwrap(),
+            offer(plain.path(), &dir, None, true, None).unwrap(),
             Outcome::NotGitRoot
         );
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn an_explicit_slug_updates_one_entry_without_losing_comments() {
+        let root = project();
+        let other = project();
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(FILE);
+        let other_entry = format!(
+            "[[root]]\npath = {}\nslug = \"other\"\nadded = \"2026-11-01\"\n",
+            toml::Value::String(other.path().to_string_lossy().into_owned())
+        );
+        fs::write(
+            &file,
+            format!(
+                "# keep this comment\n[[root]]\npath = {}\nslug = \"old\" # keep this note\nadded = \"2026-11-02\"\n\n{other_entry}",
+                toml::Value::String(root.path().to_string_lossy().into_owned())
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            offer(root.path(), dir.path(), Some("stable-project"), false, None)
+                .unwrap(),
+            Outcome::Updated
+        );
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# keep this comment\n"), "{text}");
+        assert!(
+            text.contains("slug = \"stable-project\" # keep this note\n"),
+            "{text}"
+        );
+        assert!(text.ends_with(&other_entry), "{text}");
+        let trusted = specdev_api::trust::load_trusted(&file).unwrap();
+        assert_eq!(trusted[0].slug.as_deref(), Some("stable-project"));
+        assert_eq!(trusted[1].slug.as_deref(), Some("other"));
+
+        assert_eq!(
+            offer(root.path(), dir.path(), None, false, None).unwrap(),
+            Outcome::AlreadyTrusted
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn derived_slugs_match_the_server_rule() {
+        for (folder, expected) in [
+            ("Project.Name", "project-name"),
+            ("--Hello---World--", "hello-world"),
+            ("A_42--B", "a-42-b"),
+            ("already--valid", "already-valid"),
+        ] {
+            let root = Path::new("/checkout").join(folder);
+            assert_eq!(derived_slug(&root).unwrap(), expected);
+        }
+        for folder in ["---", "é", &format!("{}-tail", "a".repeat(31))] {
+            assert!(derived_slug(&Path::new("/checkout").join(folder)).is_err());
+        }
+    }
+
+    #[test]
+    fn an_invalid_explicit_slug_never_writes_trust() {
+        let root = project();
+        let dir = TempDir::new().unwrap();
+        let error = offer(root.path(), dir.path(), Some("Not_Valid"), true, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid project slug"), "{error}");
+        assert!(!dir.path().join(FILE).exists());
     }
 }

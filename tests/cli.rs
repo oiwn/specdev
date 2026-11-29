@@ -27,6 +27,7 @@ fn isolated(program: &str, cwd: &Path) -> Command {
         .env("SPECDEV_SERVER_SOCKET", cwd.join("no-server.sock"))
         // Never write to the real ~/.specdev; call-log tests opt back in.
         .env("SPECDEV_CALL_LOG", "0")
+        .env_remove("SPECDEV_AGENT")
         .env_remove("SPECDEV_SESSION")
         // herdr's config dir moves into the tempdir, so `specdev ws` never
         // reaches a real herdr session.
@@ -106,10 +107,7 @@ fn init_creates_all_files() {
         tmp.path().join("specdev.toml").exists(),
         "missing specdev.toml"
     );
-    assert!(
-        specs.join("tasks").join("done").is_dir(),
-        "missing specs/tasks/done/"
-    );
+    assert!(!specs.join("tasks").exists(), "no Markdown task directory");
 }
 
 #[test]
@@ -132,7 +130,7 @@ fn init_is_idempotent_no_overwrite() {
 }
 
 #[test]
-fn init_trusts_git_root_only_when_asked() {
+fn init_trusts_git_root_only_when_asked_and_updates_an_explicit_slug() {
     let project = TempDir::new().unwrap();
     fs::create_dir(project.path().join(".git")).unwrap();
     let home = TempDir::new().unwrap();
@@ -146,8 +144,12 @@ fn init_trusts_git_root_only_when_asked() {
     assert!(out.contains("is not trusted"), "{out}");
     assert!(!specdev_home.exists());
 
-    let (out, _, code) = run_env(project.path(), &["init", "-y"], &env);
-    assert_eq!(code, 0);
+    let (out, _, code) = run_env(
+        project.path(),
+        &["init", "-y", "--slug", "stable-project"],
+        &env,
+    );
+    assert_eq!(code, 0, "{out}");
     assert!(out.contains("Trusted"), "{out}");
     let root = fs::canonicalize(project.path()).unwrap();
     let text = fs::read_to_string(&file).unwrap();
@@ -155,6 +157,8 @@ fn init_trusts_git_root_only_when_asked() {
         text.contains(&format!("path = \"{}\"", root.display())),
         "{text}"
     );
+    let trusted = specdev_api::trust::load_trusted(&file).unwrap();
+    assert_eq!(trusted[0].slug.as_deref(), Some("stable-project"));
 
     // Already trusted: no prompt, no second entry.
     let (_, _, code) = run_env(project.path(), &["init", "-y"], &env);
@@ -167,18 +171,75 @@ fn init_trusts_git_root_only_when_asked() {
         1
     );
 
+    // An explicit change is announced and updates the existing entry. Omitting
+    // --slug later preserves that stable identity.
+    let (out, _, code) = run_env(
+        project.path(),
+        &["init", "-y", "--slug", "renamed-project"],
+        &env,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Updating project slug"), "{out}");
+    let trusted = specdev_api::trust::load_trusted(&file).unwrap();
+    assert_eq!(trusted.len(), 1);
+    assert_eq!(trusted[0].slug.as_deref(), Some("renamed-project"));
+    let (_, _, code) = run_env(project.path(), &["init", "-y"], &env);
+    assert_eq!(code, 0);
+    let trusted = specdev_api::trust::load_trusted(&file).unwrap();
+    assert_eq!(trusted[0].slug.as_deref(), Some("renamed-project"));
+
+    let before = fs::read_to_string(&file).unwrap();
+    let (_, err, code) =
+        run_env(project.path(), &["init", "-y", "--slug", "Not_Valid"], &env);
+    assert_eq!(code, 1);
+    assert!(err.contains("invalid project slug"), "{err}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
     // Not a git root: skipped even with -y.
     let plain = TempDir::new().unwrap();
     let (out, _, code) = run_env(plain.path(), &["init", "-y"], &env);
     assert_eq!(code, 0);
     assert!(out.contains("not a git project root"), "{out}");
-    assert_eq!(
-        fs::read_to_string(&file)
-            .unwrap()
-            .matches("[[root]]")
-            .count(),
-        1
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+}
+
+#[test]
+fn init_derives_the_folder_slug_and_shows_a_running_server_project() {
+    let parent = TempDir::new().unwrap();
+    let project = parent.path().join("Project.Name");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let home = TempDir::new().unwrap();
+    let specdev_home = home.path().join(".specdev");
+    let env = [("SPECDEV_HOME", specdev_home.as_path())];
+
+    let (_, err, code) = run_env(&project, &["init", "-y"], &env);
+    assert_eq!(code, 0, "{err}");
+    let file = specdev_home.join("trusted.toml");
+    let trusted = specdev_api::trust::load_trusted(&file).unwrap();
+    assert_eq!(trusted[0].slug.as_deref(), Some("project-name"));
+
+    let record = serde_json::json!({
+        "slug": "project-name", "name": "Project.Name", "description": "",
+        "status": "active", "created": 1, "updated": 2,
+    });
+    let (socket, server) =
+        fake_server(&project, vec![("200 OK", record.to_string())]);
+    let home = specdev_home.to_str().unwrap();
+    let (out, err, code) = msg_with_env(
+        &project,
+        &socket,
+        &["init", "-y"],
+        "",
+        &[("SPECDEV_HOME", home)],
     );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("project-name · active · Project.Name"),
+        "{out}"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /v1/projects/project-name HTTP/1.1\r\n"));
 }
 
 #[test]
@@ -243,91 +304,35 @@ fn unknown_command_exits_nonzero() {
 }
 
 #[test]
-fn task_new_creates_numbered_files_and_index() {
-    let tmp = init_tmp();
-    let tasks = tmp.path().join("specs").join("tasks");
-
-    let (out, err, code) = run(tmp.path(), &["task", "new", "status-freshness"]);
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(
-        out.contains("specs/tasks/0001-status-freshness.md"),
-        "got {out}"
-    );
-    let (_, _, code) = run(tmp.path(), &["task", "new", "scan-groups"]);
-    assert_eq!(code, 0);
-
-    let first = fs::read_to_string(tasks.join("0001-status-freshness.md")).unwrap();
-    assert!(
-        first.starts_with(
-            "---\nid: 0001-status-freshness\nstatus: draft\nscope: []\n"
-        )
-    );
-    assert!(first.contains(
-        "# Task: status freshness\n\n## Plan\n\n## Acceptance\n\n## Log\n\n- "
-    ));
-    assert!(first.ends_with(" created: status freshness\n"));
-    assert!(tasks.join("0002-scan-groups.md").exists());
-
-    let index = fs::read_to_string(tasks.join("_index.md")).unwrap();
-    assert!(index.contains("## Draft"));
-    assert!(
-        index.contains("- **0001-status-freshness** — draft — status freshness")
-    );
-    assert!(index.contains("- **0002-scan-groups** — draft — scan groups"));
-}
-
-#[test]
-fn task_list_and_show() {
-    let tmp = init_tmp();
-    run(tmp.path(), &["task", "new", "status-freshness"]);
-    run(tmp.path(), &["task", "new", "scan-groups"]);
-
-    let (out, _, code) = run(tmp.path(), &["task", "list"]);
-    assert_eq!(code, 0);
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 2, "got {out}");
-    assert_eq!(lines[0], "0001  draft  status freshness");
-    assert_eq!(lines[1], "0002  draft  scan groups");
-
-    let (out, _, code) = run(tmp.path(), &["task", "show", "1"]);
-    assert_eq!(code, 0);
-    assert!(
-        out.starts_with("0001-status-freshness — draft"),
-        "got {out}"
-    );
-    assert!(out.contains("Plan:     0/0 steps done"));
-    assert!(out.contains("Next:     Fill Plan, scope, and Acceptance"));
-}
-
-#[test]
-fn task_output_formats() {
-    let tmp = init_tmp();
-    run(tmp.path(), &["task", "new", "status-freshness"]);
-
-    let (out, _, code) = run(
+fn task_commands_and_the_hidden_issue_alias_reach_the_store() {
+    let tmp = TempDir::new().unwrap();
+    let (socket, server) = fake_server(
         tmp.path(),
-        &["task", "show", "status-freshness", "--format", "json"],
+        vec![
+            ("200 OK", r#"{"tasks":[]}"#.into()),
+            ("200 OK", r#"{"tasks":[]}"#.into()),
+        ],
     );
-    assert_eq!(code, 0);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
-    assert_eq!(json["id"], "0001-status-freshness");
-    assert_eq!(json["status"], "draft");
-    assert_eq!(json["plan"]["total"], 0);
+    for command in ["task", "issue"] {
+        let (out, err, code) =
+            run_with_socket(tmp.path(), &socket, &[command, "list"], "");
+        assert_eq!((code, out.trim(), err.as_str()), (0, "no tasks", ""));
+    }
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| { request.starts_with("GET /v1/tasks HTTP/1.1\r\n") })
+    );
 
-    let (out, _, code) = run(tmp.path(), &["--format", "json", "task", "list"]);
+    let (help, _, code) = run(tmp.path(), &["--help"]);
     assert_eq!(code, 0);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
-    assert_eq!(json["tasks"][0]["id"], "0001-status-freshness");
-    assert_eq!(json["tasks"][0]["title"], "status freshness");
-
-    let (out, _, code) = run(tmp.path(), &["--format", "toon", "task", "list"]);
-    assert_eq!(code, 0);
-    assert!(out.contains("status freshness"), "got {out}");
-
-    let (out, _, code) = run(tmp.path(), &["list", "--stats", "--format", "json"]);
-    assert_eq!(code, 0);
-    let json: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
-    assert_eq!(json["files"][0]["file"], "overview.md");
+    assert!(
+        help.lines()
+            .any(|line| line.trim_start().starts_with("task "))
+    );
+    assert!(!help.contains("issue"), "alias stays hidden: {help}");
 }
 
 #[test]
@@ -368,41 +373,6 @@ fn scan_and_status_support_structured_formats() {
 }
 
 #[test]
-fn task_errors_exit_nonzero() {
-    let tmp = init_tmp();
-    let (_, err, code) = run(tmp.path(), &["task", "new", "Bad_Slug"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("invalid slug"), "got {err}");
-
-    let (_, err, code) = run(tmp.path(), &["task", "show", "42"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("no task matching"), "got {err}");
-
-    let bare = TempDir::new().unwrap();
-    let (_, err, code) = run(bare.path(), &["task", "list"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("specdev init"), "got {err}");
-}
-
-#[test]
-fn broken_task_file_is_a_warning_not_a_failure() {
-    let tmp = init_tmp();
-    let tasks = tmp.path().join("specs").join("tasks");
-    fs::write(tasks.join("0005-broken.md"), "no frontmatter\n").unwrap();
-
-    let (_, err, code) = run(tmp.path(), &["task", "new", "next-one"]);
-    assert_eq!(code, 0);
-    assert!(
-        err.contains("0005-broken.md:1: warning[frontmatter]"),
-        "got {err}"
-    );
-    assert!(
-        tasks.join("0006-next-one.md").exists(),
-        "number 5 stays reserved"
-    );
-}
-
-#[test]
 fn scan_without_specs_dir_is_ok() {
     let tmp = TempDir::new().unwrap();
     let (_out, err, code) = run(tmp.path(), &["scan"]);
@@ -416,46 +386,6 @@ fn status_without_specs_dir_is_ok() {
     let (_out, err, code) = run(tmp.path(), &["status"]);
     assert_eq!(code, 0);
     assert!(err.contains("No specs/ directory found"), "got {err}");
-}
-
-#[test]
-fn task_index_regenerates_index() {
-    let tmp = init_tmp();
-    let tasks = tmp.path().join("specs").join("tasks");
-    let index = tasks.join("_index.md");
-
-    let (_, err, code) = run(tmp.path(), &["task", "index"]);
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(
-        fs::read_to_string(&index)
-            .unwrap()
-            .contains("No tasks yet.")
-    );
-
-    run(tmp.path(), &["task", "new", "a-one"]);
-    run(tmp.path(), &["task", "new", "b-two"]);
-    fs::remove_file(&index).unwrap();
-    let (out, err, code) = run(tmp.path(), &["task", "index"]);
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("specs/tasks/_index.md (2 tasks)"), "got {out}");
-    let text = fs::read_to_string(&index).unwrap();
-    assert!(text.contains("**0001-a-one**"), "got {text}");
-    assert!(text.contains("**0002-b-two**"), "got {text}");
-
-    fs::remove_file(tasks.join("0002-b-two.md")).unwrap();
-    fs::write(&index, "junk\n").unwrap();
-    let (_, _, code) = run(tmp.path(), &["task", "index"]);
-    assert_eq!(code, 0);
-    let text = fs::read_to_string(&index).unwrap();
-    assert!(text.starts_with("<!-- generated by specdev; do not edit -->\n"));
-    assert!(!text.contains("junk"));
-    assert!(text.contains("**0001-a-one**"));
-    assert!(!text.contains("b-two"), "got {text}");
-
-    let (out, _, code) = run(tmp.path(), &["--format", "json", "task", "index"]);
-    assert_eq!(code, 0);
-    assert!(out.contains("\"path\""), "got {out}");
-    assert!(out.contains("\"tasks\": 1"), "got {out}");
 }
 
 #[test]
@@ -852,80 +782,34 @@ fn status_reports_warnings() {
     );
 }
 
-/// A valid task, as the Phase 4 commands would leave it, at `ready`.
-fn ready_task(id: &str) -> String {
-    let title = id.split_once('-').unwrap().1;
-    format!(
-        "---\nid: {id}\nstatus: ready\nscope: [src/a.rs]\ncreated: 2026-10-03\n---\n# Task: {title}\n\n## Plan\n\n- [ ] do it\n\n## Acceptance\n\n- [ ] cargo test\n\n## Log\n\n- 2026-10-03 created: {title}\n- 2026-10-03 advance draft → ready\n- 2026-10-03 scope approved: src/a.rs\n"
-    )
-}
-
-/// `ready_task` advanced to in-progress/implement.
-fn active_task(id: &str) -> String {
-    format!(
-        "{}- 2026-10-04 advance ready → in-progress/implement\n",
-        ready_task(id)
-    )
-    .replace("status: ready", "status: in-progress\nstage: implement")
-}
-
 #[test]
-fn check_fresh_project_and_new_task() {
+fn check_without_a_server_warns_once_and_still_passes() {
     let tmp = init_tmp();
     let (out, err, code) = run(tmp.path(), &["check"]);
     assert_eq!(code, 0, "stderr: {err}");
-    assert_eq!(out, "OK\n");
-
-    run(tmp.path(), &["task", "new", "x"]);
-    let (out, err, code) = run(tmp.path(), &["check"]);
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("warning[scope-empty]"), "got {out}");
-    assert!(out.contains("0 errors, 3 warnings"), "got {out}");
+    assert_eq!(out.matches("store-unreachable").count(), 1, "{out}");
+    assert!(out.contains("0 errors, 1 warning"), "{out}");
 }
 
 #[test]
-fn check_catches_hand_edited_state() {
+fn legacy_task_directory_is_ignored() {
     let tmp = init_tmp();
-    run(tmp.path(), &["task", "new", "x"]);
-    let path = tmp.path().join("specs/tasks/0001-x.md");
-    let content = fs::read_to_string(&path).unwrap();
-    fs::write(&path, content.replace("status: draft", "status: ready")).unwrap();
+    let legacy = tmp.path().join("specs").join("tasks");
+    fs::create_dir_all(legacy.join("done")).unwrap();
+    fs::write(legacy.join("0001-broken.md"), [0xff, 0xfe]).unwrap();
+    fs::write(legacy.join("done/0000-old.md"), [0xff, 0xfe]).unwrap();
 
-    let (out, err, code) = run(tmp.path(), &["check"]);
-    assert_eq!(code, 1);
-    assert!(
-        out.contains("0001-x.md: error[log-mismatch]: frontmatter status is `ready` but the log replays to `draft`"),
-        "got {out}"
-    );
-    assert!(err.contains("check failed"), "got {err}");
-}
-
-#[test]
-fn check_valid_task_passes_and_repo_rules_fail() {
-    let tmp = init_tmp();
-    fs::create_dir(tmp.path().join("src")).unwrap();
-    let tasks = tmp.path().join("specs/tasks");
-    fs::write(tasks.join("0001-a.md"), ready_task("0001-a")).unwrap();
-    run(tmp.path(), &["task", "index"]);
-    let (out, err, code) = run(tmp.path(), &["check"]);
-    assert_eq!(code, 0, "stderr: {err}");
-    assert_eq!(out, "OK\n");
-
-    fs::write(tasks.join("0001-a.md"), active_task("0001-a")).unwrap();
-    fs::write(tasks.join("0002-b.md"), active_task("0002-b")).unwrap();
-    fs::remove_file(tasks.join("_index.md")).unwrap();
-    let (out, _, code) = run(tmp.path(), &["--format", "json", "check"]);
-    assert_eq!(code, 1);
-    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(json["errors"], 3, "got {out}");
-    assert_eq!(json["warnings"], 0, "got {out}");
-    let codes: Vec<&str> = json["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d["code"].as_str().unwrap())
-        .collect();
-    assert_eq!(codes, ["active-tasks", "active-tasks", "index-stale"]);
+    for args in [
+        vec!["check"],
+        vec!["scan"],
+        vec!["list"],
+        vec!["fmt", "--check"],
+    ] {
+        let (out, err, code) = run(tmp.path(), &args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(!out.contains("0001-broken"), "{args:?}: {out}");
+        assert!(!out.contains("0000-old"), "{args:?}: {out}");
+    }
 }
 
 #[test]
@@ -934,175 +818,6 @@ fn check_without_specs_dir_fails() {
     let (_, err, code) = run(tmp.path(), &["check"]);
     assert_eq!(code, 1);
     assert!(err.contains("specdev init"), "got {err}");
-}
-
-/// Run a command that must succeed, then `check`, which must pass too.
-fn step(dir: &Path, args: &[&str]) -> String {
-    let (out, err, code) = run(dir, args);
-    assert_eq!(code, 0, "{args:?} failed: {err}");
-    let (check, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 0, "check failed after {args:?}:\n{check}");
-    out
-}
-
-/// Run a command that must be refused, leaving `file` unchanged.
-fn refused(dir: &Path, file: &Path, args: &[&str], why: &str) {
-    let before = fs::read_to_string(file).unwrap();
-    let (_, err, code) = run(dir, args);
-    assert_eq!(code, 1, "{args:?} should be refused");
-    assert!(err.contains(why), "{args:?}: expected {why:?}, got {err}");
-    assert_eq!(fs::read_to_string(file).unwrap(), before, "{args:?} wrote");
-}
-
-/// Replace text in a task file, as an agent editing prose would.
-fn edit(file: &Path, from: &str, to: &str) {
-    let content = fs::read_to_string(file).unwrap();
-    assert!(content.contains(from), "{from:?} not in {content}");
-    fs::write(file, content.replacen(from, to, 1)).unwrap();
-}
-
-/// `init` + `task new x` with a scope and one Plan and Acceptance item.
-fn drafted() -> (TempDir, std::path::PathBuf) {
-    let tmp = init_tmp();
-    fs::create_dir(tmp.path().join("src")).unwrap();
-    step(tmp.path(), &["task", "new", "x"]);
-    let file = tmp.path().join("specs/tasks/0001-x.md");
-    step(
-        tmp.path(),
-        &["task", "scope", "x", "add", "src/a.rs", "--reason", "core"],
-    );
-    step(
-        tmp.path(),
-        &["task", "approve", "x", "--note", "plan looks good"],
-    );
-    edit(&file, "## Plan\n\n", "## Plan\n\n- [ ] build it\n\n");
-    edit(
-        &file,
-        "## Acceptance\n\n",
-        "## Acceptance\n\n- [ ] cargo test\n\n",
-    );
-    (tmp, file)
-}
-
-#[test]
-fn draft_approval_gate() {
-    // An unapproved draft can't move to ready; `task approve` records the
-    // human's words, and a trip back to draft voids the approval.
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    fs::create_dir(dir.join("src")).unwrap();
-    step(dir, &["task", "new", "x"]);
-    let file = dir.join("specs/tasks/0001-x.md");
-    edit(&file, "## Plan\n\n", "## Plan\n\n- [ ] build it\n\n");
-    edit(
-        &file,
-        "## Acceptance\n\n",
-        "## Acceptance\n\n- [ ] cargo test\n\n",
-    );
-
-    // No approval recorded: draft → ready refuses, with or without scope.
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x"],
-        "no recorded human approval",
-    );
-    step(
-        dir,
-        &["task", "scope", "x", "add", "src/a.rs", "--reason", "core"],
-    );
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x"],
-        "no recorded human approval",
-    );
-
-    // Approve records the quote; the advance moves.
-    step(dir, &["task", "approve", "x", "--note", "ship it"]);
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(
-        content.contains("draft approved: ship it\n"),
-        "got {content}"
-    );
-    step(dir, &["task", "advance", "x"]);
-
-    // Approve is for drafts only.
-    refused(
-        dir,
-        &file,
-        &["task", "approve", "x", "--note", "too late"],
-        "only a draft can be approved",
-    );
-
-    // A bounce back to draft voids the approval; the note is optional.
-    step(dir, &["task", "advance", "x", "--to", "draft"]);
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x"],
-        "no recorded human approval",
-    );
-    step(dir, &["task", "approve", "x"]);
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(content.contains("draft approved\n"), "got {content}");
-    step(dir, &["task", "advance", "x"]);
-}
-
-#[test]
-fn task_grades_shape_the_quality_gate() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    // A tight default grade and a roomy named one.
-    fs::write(
-        dir.join("specdev.toml"),
-        "[quality.task]\nmax_lines = 10\n\n[quality.grade.big]\nmax_lines = 30\n",
-    )
-    .unwrap();
-    step(dir, &["task", "new", "manual"]);
-    let file = dir.join("specs/tasks/0001-manual.md");
-    edit(
-        &file,
-        "## Plan\n\n",
-        "## Plan\n\n- [ ] a step\n\n## Context\n\nA working manual that legitimately runs long.\n",
-    );
-
-    // Over the default grade: a warning naming the remedies.
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 0, "warning: {out}");
-    assert!(out.contains("warning[quality-lines]"), "got {out}");
-    assert!(
-        out.contains("raise the grade (`specdev task set <id> grade <name>`)"),
-        "got {out}"
-    );
-
-    // Unknown grades are refused by `set` and flagged by `check` when
-    // hand-edited into the frontmatter.
-    refused(
-        dir,
-        &file,
-        &["task", "set", "manual", "grade", "enormous"],
-        "unknown grade `enormous`",
-    );
-    edit(&file, "status: draft", "status: draft\ngrade: enormous");
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 1, "got {out}");
-    assert!(
-        out.contains("error[grade]: unknown grade `enormous`"),
-        "got {out}"
-    );
-    edit(&file, "grade: enormous\n", "");
-
-    // The grade raises the limits; clearing it restores them.
-    step(dir, &["task", "set", "manual", "grade", "big"]);
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(content.contains("grade: big\n"), "got {content}");
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 0, "got {out}");
-    assert!(!out.contains("quality-lines"), "got {out}");
-    step(dir, &["task", "set", "manual", "grade", ""]);
-    let (out, _, _) = run(dir, &["check"]);
-    assert!(out.contains("quality-lines"), "cleared: {out}");
 }
 
 #[test]
@@ -1402,325 +1117,6 @@ fn skill_update_rewrites_a_stale_block_in_place() {
     assert!(ignores(SKILL_FILE));
 }
 
-#[test]
-fn task_lifecycle_through_commands() {
-    let (tmp, file) = drafted();
-    let dir = tmp.path();
-
-    let out = step(dir, &["task", "advance", "x"]);
-    assert_eq!(out, "0001-x — draft → ready\n", "one line per move");
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(
-        content.contains(" scope approved: src/a.rs\n"),
-        "got {content}"
-    );
-    step(dir, &["task", "advance", "1"]);
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x"],
-        "1 of 1 `## Plan` items unticked",
-    );
-    edit(&file, "- [ ] build it", "- [x] build it");
-    step(dir, &["task", "advance", "x"]);
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x"],
-        "`## Acceptance` items unticked",
-    );
-    step(dir, &["task", "advance", "x", "--to", "fix"]);
-    step(dir, &["task", "advance", "x"]);
-    edit(&file, "- [ ] cargo test", "- [x] cargo test");
-    // One walk from verify to approval; each step's gate still applies.
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x", "--to", "approval"],
-        "stopped at `in-progress/review → approval`: `0001-x` needs a `## Review`",
-    );
-    edit(&file, "## Log", "## Review\n\nMatches the plan.\n\n## Log");
-    let out = step(dir, &["task", "advance", "x", "--to", "approval"]);
-    assert_eq!(
-        out,
-        "0001-x — in-progress/verify → approval (via in-progress/review)\n"
-    );
-
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(content.contains("status: approval\n"), "got {content}");
-    assert!(content.contains("attempts: 1\n"), "got {content}");
-    let log: Vec<&str> = content
-        .split("## Log\n\n")
-        .nth(1)
-        .unwrap()
-        .lines()
-        .map(|l| l.split_once(' ').unwrap().1.split_once(' ').unwrap().1)
-        .collect();
-    assert_eq!(
-        log,
-        [
-            "created: x",
-            "scope add src/a.rs — core",
-            "draft approved: plan looks good",
-            "advance draft → ready",
-            "scope approved: src/a.rs",
-            "advance ready → in-progress/implement",
-            "advance in-progress/implement → in-progress/verify",
-            "advance in-progress/verify → in-progress/fix (attempts 1)",
-            "advance in-progress/fix → in-progress/verify",
-            "advance in-progress/verify → in-progress/review",
-            "advance in-progress/review → approval",
-        ]
-    );
-    let index = fs::read_to_string(dir.join("specs/tasks/_index.md")).unwrap();
-    assert!(index.contains("## Active"), "got {index}");
-
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x"],
-        "choose where it goes with --to",
-    );
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x", "--to", "done"],
-        "task done",
-    );
-}
-
-#[test]
-fn state_commands_refuse_bad_changes() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    step(dir, &["task", "new", "x"]);
-    let file = dir.join("specs/tasks/0001-x.md");
-
-    // Safety net: draft → ready with empty scope/Plan/Acceptance adds errors.
-    step(dir, &["task", "approve", "x"]);
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x"],
-        "would make `specdev check` fail",
-    );
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x", "--to", "fix"],
-        "can't move from `draft`",
-    );
-    refused(
-        dir,
-        &file,
-        &["task", "set", "x", "status", "ready"],
-        "use `task advance`",
-    );
-    refused(
-        dir,
-        &file,
-        &["task", "set", "x", "owner", "me"],
-        "unknown field `owner`",
-    );
-    refused(
-        dir,
-        &file,
-        &["task", "scope", "x", "add", "**", "--reason", "all"],
-        "scope-glob",
-    );
-    refused(
-        dir,
-        &file,
-        &["task", "scope", "x", "rm", "src/a.rs"],
-        "not in scope",
-    );
-    refused(
-        dir,
-        &file,
-        &["task", "set", "x", "depends", "9"],
-        "no task matching `9`",
-    );
-
-    let (tmp, file) = drafted();
-    let dir = tmp.path();
-    edit(&file, "- [ ] build it", "- [ ] build it\n\n^^^ really?");
-    refused(dir, &file, &["task", "advance", "x"], "open ^^^ remark");
-    edit(&file, "\n\n^^^ really?", "");
-
-    step(dir, &["task", "advance", "x"]);
-    step(dir, &["task", "advance", "x"]);
-    step(dir, &["task", "new", "y"]);
-    let y = dir.join("specs/tasks/0002-y.md");
-    step(
-        dir,
-        &["task", "scope", "y", "add", "src/b.rs", "--reason", "r"],
-    );
-    edit(&y, "## Plan\n\n", "## Plan\n\n- [ ] b\n\n");
-    edit(&y, "## Acceptance\n\n", "## Acceptance\n\n- [ ] t\n\n");
-    step(dir, &["task", "approve", "y", "--note", "ok"]);
-    step(dir, &["task", "advance", "y"]);
-    refused(
-        dir,
-        &y,
-        &["task", "advance", "y"],
-        "`0001-x` is already in progress",
-    );
-
-    // A hand edit breaks the log; commands refuse until it's repaired.
-    edit(&y, "status: ready", "status: draft");
-    refused(
-        dir,
-        &y,
-        &["task", "set", "y", "source", "gh-1"],
-        "disagrees with its own log",
-    );
-}
-
-#[test]
-fn attempts_cap_blocks_the_task() {
-    let (tmp, file) = drafted();
-    let dir = tmp.path();
-    fs::write(dir.join("specdev.toml"), "[pipeline]\nmax_attempts = 1\n").unwrap();
-    edit(&file, "- [ ] build it", "- [x] build it");
-    for _ in 0..3 {
-        step(dir, &["task", "advance", "x"]);
-    }
-    step(dir, &["task", "advance", "x", "--to", "fix"]);
-    step(dir, &["task", "advance", "x"]);
-    // Review notes and user feedback are revisions: they never hit the cap.
-    edit(&file, "- [ ] cargo test", "- [x] cargo test");
-    for _ in 0..3 {
-        step(dir, &["task", "advance", "x"]);
-        step(dir, &["task", "advance", "x", "--to", "fix"]);
-        step(dir, &["task", "advance", "x"]);
-    }
-    let content = fs::read_to_string(&file).unwrap();
-    assert_eq!(
-        content.matches("in-progress/fix (revision)").count(),
-        3,
-        "got {content}"
-    );
-    // A second failed verify is a second repair: blocked.
-    let out = step(dir, &["task", "advance", "x", "--to", "fix"]);
-    assert!(out.contains("in-progress/verify → blocked"), "got {out}");
-    assert!(
-        out.contains("Note: not moved to fix: repair attempts cap reached (1)"),
-        "got {out}"
-    );
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(
-        content.contains("blocked_reason: repair attempts cap reached (1)\n"),
-        "got {content}"
-    );
-    assert!(content.contains("attempts: 1\n"), "got {content}");
-}
-
-#[test]
-fn block_set_and_scope_commands() {
-    let (tmp, file) = drafted();
-    let dir = tmp.path();
-    step(dir, &["task", "advance", "x"]);
-
-    let out = step(
-        dir,
-        &["task", "block", "x", "--reason", "waiting on design"],
-    );
-    assert!(out.contains("ready → blocked"), "got {out}");
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(content.contains("blocked_reason: waiting on design\n"));
-    refused(
-        dir,
-        &file,
-        &["task", "advance", "x"],
-        "choose where it goes with --to",
-    );
-    step(dir, &["task", "advance", "x", "--to", "ready"]);
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(!content.contains("blocked_reason"), "got {content}");
-
-    step(dir, &["task", "new", "y"]);
-    step(dir, &["task", "set", "y", "source", "gh issue 12"]);
-    step(dir, &["task", "set", "y", "depends", "x"]);
-    let y = fs::read_to_string(dir.join("specs/tasks/0002-y.md")).unwrap();
-    assert!(y.contains("source: gh issue 12\n"), "got {y}");
-    assert!(y.contains("depends: [0001-x]\n"), "got {y}");
-    assert!(y.contains("set depends 0001-x\n"), "got {y}");
-    step(dir, &["task", "set", "y", "depends", ""]);
-    let y = fs::read_to_string(dir.join("specs/tasks/0002-y.md")).unwrap();
-    assert!(!y.contains("depends: ["), "got {y}");
-    assert!(y.contains("set depends \"\"\n"), "got {y}");
-
-    // After approval, scope changes are measured against the approved scope.
-    step(
-        dir,
-        &[
-            "task",
-            "scope",
-            "x",
-            "add",
-            "tests/cli.rs",
-            "--reason",
-            "e2e",
-        ],
-    );
-    step(dir, &["task", "scope", "x", "rm", "src/a.rs"]);
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(content.contains("scope: [tests/cli.rs]\n"), "got {content}");
-
-    let (out, _, code) = run(
-        dir,
-        &["--format", "json", "task", "set", "y", "source", "x"],
-    );
-    assert_eq!(code, 0);
-    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(json["id"], "0002-y");
-    assert_eq!(json["to"], "draft");
-    assert!(json["log"][0].as_str().unwrap().ends_with("set source x"));
-}
-
-#[test]
-fn drop_closes_open_tasks_without_a_changelog_entry() {
-    let (tmp, file) = drafted();
-    let dir = tmp.path();
-    step(dir, &["task", "advance", "x"]);
-    step(dir, &["task", "block", "x", "--reason", "waiting"]);
-    step(dir, &["task", "new", "y"]);
-    let changelog = fs::read_to_string(dir.join("CHANGELOG.md")).unwrap();
-    let drop = ["task", "drop", "x", "y", "--reason", "superseded by 0003"];
-
-    // A bad id stops the whole batch; a dry run writes nothing.
-    refused(
-        dir,
-        &file,
-        &["task", "drop", "x", "nope", "--reason", "r"],
-        "nothing dropped",
-    );
-    let out = step(dir, &[&drop[..], &["--dry-run"]].concat());
-    assert!(out.contains("Would drop"), "got {out}");
-    assert!(file.exists());
-
-    let out = step(dir, &drop);
-    assert!(out.contains("0001-x — blocked → dropped"), "got {out}");
-    assert!(out.contains("0002-y — draft → dropped"), "got {out}");
-    assert!(!file.exists());
-    let x = fs::read_to_string(dir.join("specs/tasks/done/0001-x.md")).unwrap();
-    assert!(x.contains("status: dropped\n"), "got {x}");
-    assert!(!x.contains("blocked_reason"), "got {x}");
-    assert!(x.contains(" dropped: superseded by 0003\n"), "got {x}");
-    assert!(dir.join("specs/tasks/done/0002-y.md").exists());
-    let index = fs::read_to_string(dir.join("specs/tasks/_index.md")).unwrap();
-    assert!(index.contains("## Dropped\n"), "got {index}");
-    assert!(!index.contains("## Done\n"), "got {index}");
-    assert_eq!(
-        fs::read_to_string(dir.join("CHANGELOG.md")).unwrap(),
-        changelog
-    );
-
-    let (_, err, code) = run(dir, &["task", "drop", "x", "--reason", "again"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("archived in done/"), "got {err}");
-}
-
 /// Run git in `dir` (isolated from this repository); must succeed.
 fn git(dir: &Path, args: &[&str]) {
     let out = isolated("git", dir)
@@ -1738,565 +1134,6 @@ fn git(dir: &Path, args: &[&str]) {
         out.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-/// `drafted()` advanced to in-progress/implement.
-fn implementing(dir: &Path) {
-    step(dir, &["task", "advance", "x"]);
-    step(dir, &["task", "advance", "x"]);
-}
-
-#[test]
-fn scope_check_against_git_working_tree() {
-    let (tmp, _) = drafted();
-    let dir = tmp.path();
-    fs::write(dir.join("src/a.rs"), "// a\n").unwrap();
-    git(dir, &["init", "-q"]);
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "-q", "-m", "baseline"]);
-    implementing(dir);
-
-    // In scope, under specs/, or allowlisted: fine (`init`'s default config
-    // allowlists nothing extra but exempts specs/).
-    fs::write(dir.join("src/a.rs"), "// a, edited\n").unwrap();
-    fs::write(dir.join("specs/ctx.md"), "# Current Task Context: x\n").unwrap();
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!((code, out.as_str()), (0, "OK\n"));
-
-    // Default (`explicit_only = true`): a stray file is a warning — a small
-    // direct fix must not pressure the agent into creating a task.
-    fs::write(dir.join("src/b.rs"), "// b\n").unwrap();
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 0, "warnings don't fail: {out}");
-    assert!(out.contains("src/b.rs: warning[out-of-scope]"), "got {out}");
-
-    // Strict projects (`explicit_only = false`) keep the error.
-    fs::write(
-        dir.join("specdev.toml"),
-        "[task]\nexplicit_only = false\n\n[scope]\nalways_allowed = [\"Cargo.lock\"]\n",
-    )
-    .unwrap();
-    git(dir, &["add", "specdev.toml"]);
-    git(dir, &["commit", "-q", "-m", "strict config"]);
-    fs::write(dir.join("Cargo.lock"), "# lock\n").unwrap();
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 1);
-    assert!(out.contains("src/b.rs: error[out-of-scope]"), "got {out}");
-    assert!(out.contains("task scope 0001-x add src/b.rs"), "got {out}");
-    assert!(!out.contains("Cargo.lock"), "allowlisted: {out}");
-    step(
-        dir,
-        &[
-            "task", "scope", "x", "add", "src/b.rs", "--reason", "helper",
-        ],
-    );
-
-    // --staged looks only at the index and only warns.
-    fs::write(dir.join("README.md"), "staged\n").unwrap();
-    fs::write(dir.join("NOTES.md"), "not staged\n").unwrap();
-    git(dir, &["add", "README.md"]);
-    let (out, _, code) = run(dir, &["check", "--staged"]);
-    assert_eq!(code, 0, "got {out}");
-    assert!(
-        out.contains("README.md: warning[out-of-scope]"),
-        "got {out}"
-    );
-    assert!(!out.contains("NOTES.md"), "got {out}");
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 1);
-    assert!(out.contains("README.md: error[out-of-scope]"), "got {out}");
-    assert!(out.contains("NOTES.md: error[out-of-scope]"), "got {out}");
-
-    // A file another open task covers: the error names that task. (`step`
-    // can't be used here: this test keeps standing out-of-scope errors.)
-    let (_, err, code) = run(dir, &["task", "new", "other-thing"]);
-    assert_eq!(code, 0, "{err}");
-    let (_, err, code) = run(
-        dir,
-        &[
-            "task",
-            "scope",
-            "other-thing",
-            "add",
-            "src/z.rs",
-            "--reason",
-            "lives there",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    fs::write(dir.join("src/z.rs"), "// z\n").unwrap();
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 1);
-    assert!(
-        out.contains("in scope of `0002-other-thing` (draft)"),
-        "got {out}"
-    );
-
-    // `scope rm` takes an optional reason and logs it (the change itself is
-    // reverted first, so the removal adds no out-of-scope error).
-    fs::remove_file(dir.join("src/b.rs")).unwrap();
-    let (_, err, code) = run(
-        dir,
-        &[
-            "task",
-            "scope",
-            "x",
-            "rm",
-            "src/b.rs",
-            "--reason",
-            "never touched",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let content = fs::read_to_string(dir.join("specs/tasks/0001-x.md")).unwrap();
-    assert!(
-        content.contains("scope rm src/b.rs — never touched"),
-        "got {content}"
-    );
-}
-
-#[test]
-fn scope_check_before_the_first_commit() {
-    // Without a commit every file is a change, `init`'s own files included.
-    // Those predate the task: its start baseline keeps them out of scope
-    // until they change again.
-    let (tmp, file) = drafted();
-    let dir = tmp.path();
-    fs::write(dir.join("specdev.toml"), "[task]\nexplicit_only = false\n").unwrap();
-    git(dir, &["init", "-q"]);
-    for _ in 0..2 {
-        let (_, err, code) = run(dir, &["task", "advance", "x"]);
-        assert_eq!(code, 0, "{err}");
-    }
-    let content = fs::read_to_string(&file).unwrap();
-    assert!(content.contains(" baseline: AGENTS.md@"), "got {content}");
-    fs::write(dir.join("src/a.rs"), "// a\n").unwrap();
-    fs::write(dir.join("src/z.rs"), "// z\n").unwrap();
-    git(dir, &["add", "src/a.rs"]);
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 1, "got {out}");
-    assert!(out.contains("src/z.rs: error[out-of-scope]"), "got {out}");
-    assert!(!out.contains("AGENTS.md"), "baseline file: {out}");
-    assert!(!out.contains("src/a.rs:"), "got {out}");
-    assert!(!out.contains("specs/"), "got {out}");
-    assert!(!out.contains("scope-skipped"), "got {out}");
-
-    fs::write(dir.join("AGENTS.md"), "# AGENTS.md\n\nedited by the task\n")
-        .unwrap();
-    // `task done` writes CHANGELOG.md: specdev's file, never out of scope.
-    fs::write(dir.join("CHANGELOG.md"), "# Changelog\n\n## new entry\n").unwrap();
-    let (out, _, _) = run(dir, &["check"]);
-    assert!(out.contains("AGENTS.md: error[out-of-scope]"), "got {out}");
-    assert!(!out.contains("CHANGELOG.md: error"), "got {out}");
-}
-
-#[test]
-fn scope_check_skipped_without_git() {
-    let (tmp, _) = drafted();
-    let dir = tmp.path();
-    implementing(dir);
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 0, "got {out}");
-    assert!(
-        out.contains("warning[scope-skipped]: scope check skipped"),
-        "got {out}"
-    );
-}
-
-#[test]
-fn task_new_prefills_acceptance_defaults() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    fs::write(
-        dir.join("specdev.toml"),
-        "[acceptance]\ndefault = [\"cargo test\", \"cargo clippy\"]\n",
-    )
-    .unwrap();
-    step(dir, &["task", "new", "x"]);
-    let content = fs::read_to_string(dir.join("specs/tasks/0001-x.md")).unwrap();
-    assert!(
-        content.contains(
-            "## Acceptance\n\n- [ ] `cargo test`\n- [ ] `cargo clippy`\n\n## Log\n"
-        ),
-        "got {content}"
-    );
-}
-
-/// A new task `slug` with scope, ticked Plan and Acceptance, and a Summary:
-/// everything `advance` and `done` need, walked to `ready`.
-fn ready_to_go(dir: &Path, slug: &str) -> std::path::PathBuf {
-    step(dir, &["task", "new", slug]);
-    let file = fs::read_dir(dir.join("specs/tasks"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.to_string_lossy().ends_with(&format!("-{slug}.md")))
-        .unwrap();
-    step(
-        dir,
-        &["task", "scope", slug, "add", "src/a.rs", "--reason", "r"],
-    );
-    step(dir, &["task", "approve", slug, "--note", "go"]);
-    edit(&file, "## Plan\n\n", "## Plan\n\n- [x] build it\n\n");
-    edit(
-        &file,
-        "## Acceptance\n\n",
-        "## Acceptance\n\n- [x] cargo test\n\n## Review\n\nMatches the plan.\n\n",
-    );
-    step(dir, &["task", "advance", slug]);
-    file
-}
-
-/// ready → in-progress → … → approval.
-fn to_approval(dir: &Path, slug: &str) {
-    for _ in 0..4 {
-        step(dir, &["task", "advance", slug]);
-    }
-}
-
-#[test]
-fn advance_walks_forward_checking_every_gate() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    fs::create_dir(dir.join("src")).unwrap();
-
-    // Never out of draft: approving the draft is the user's step.
-    step(dir, &["task", "new", "d"]);
-    let d = dir.join("specs/tasks/0001-d.md");
-    refused(
-        dir,
-        &d,
-        &["task", "advance", "d", "--to", "implement"],
-        "can't move from `draft` to `in-progress/implement`",
-    );
-
-    // A failing gate on the way refuses the whole walk.
-    let x = ready_to_go(dir, "x");
-    edit(&x, "- [x] cargo test", "- [ ] cargo test");
-    refused(
-        dir,
-        &x,
-        &["task", "advance", "x", "--to", "approval"],
-        "stopped at `in-progress/verify → in-progress/review`: `0002-x`: 1 of 1 `## Acceptance` items unticked",
-    );
-
-    // All gates pass: ready to approval in one call, one log line per step.
-    edit(&x, "- [ ] cargo test", "- [x] cargo test");
-    let out = step(dir, &["task", "advance", "x", "--to", "approval"]);
-    assert_eq!(
-        out,
-        "0002-x — ready → approval (via in-progress/implement, in-progress/verify, in-progress/review)\n"
-    );
-    let content = fs::read_to_string(&x).unwrap();
-    for line in [
-        " advance ready → in-progress/implement\n",
-        " advance in-progress/implement → in-progress/verify\n",
-        " advance in-progress/verify → in-progress/review\n",
-        " advance in-progress/review → approval\n",
-    ] {
-        assert!(content.contains(line), "missing {line:?} in {content}");
-    }
-}
-
-#[test]
-fn task_done_walks_an_accepted_task_to_done() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    fs::create_dir(dir.join("src")).unwrap();
-    let changelog = dir.join("CHANGELOG.md");
-    let before = fs::read_to_string(&changelog).unwrap();
-
-    // Draft and blocked never walk: those moves are the user's.
-    step(dir, &["task", "new", "d"]);
-    let d = dir.join("specs/tasks/0001-d.md");
-    refused(
-        dir,
-        &d,
-        &["task", "done", "d", "--approval", "ok"],
-        "only ready or in-progress tasks walk to done",
-    );
-    let b = ready_to_go(dir, "b");
-    step(
-        dir,
-        &["task", "block", "b", "--reason", "waiting on a decision"],
-    );
-    refused(
-        dir,
-        &b,
-        &["task", "done", "b", "--approval", "ok"],
-        "only ready or in-progress tasks walk to done",
-    );
-
-    // A failing gate on the way writes nothing, changelog included.
-    let x = ready_to_go(dir, "x");
-    edit(&x, "## Log", "## Summary\n\nShips x.\n\n## Log");
-    edit(&x, "- [x] cargo test", "- [ ] cargo test");
-    refused(
-        dir,
-        &x,
-        &["task", "done", "x", "--approval", "Accepted 0003: ships x."],
-        "stopped at `in-progress/verify → in-progress/review`: `0003-x`: 1 of 1 `## Acceptance` items unticked",
-    );
-    assert_eq!(fs::read_to_string(&changelog).unwrap(), before);
-
-    // All gates pass: one call from ready, every step logged.
-    edit(&x, "- [ ] cargo test", "- [x] cargo test");
-    let (out, _, code) = run(
-        dir,
-        &[
-            "task",
-            "done",
-            "x",
-            "--approval",
-            "Accepted 0003: ships x.",
-            "--dry-run",
-        ],
-    );
-    assert_eq!(code, 0);
-    assert!(out.contains("via in-progress/implement"), "got {out}");
-    assert!(x.exists());
-    let out = step(
-        dir,
-        &["task", "done", "x", "--approval", "Accepted 0003: ships x."],
-    );
-    assert!(
-        out.starts_with(
-            "0003-x — ready → done (via in-progress/implement, in-progress/verify, in-progress/review, approval)"
-        ),
-        "got {out}"
-    );
-    let archived =
-        fs::read_to_string(dir.join("specs/tasks/done/0003-x.md")).unwrap();
-    assert!(
-        archived.contains(" advance ready → in-progress/implement\n")
-            && archived.contains(" advance in-progress/review → approval\n")
-            && archived.contains(" approved: Accepted 0003: ships x.\n")
-            && archived.ends_with(" advance approval → done\n"),
-        "got {archived}"
-    );
-}
-
-#[test]
-fn task_done_closes_a_batch_all_or_nothing() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    fs::create_dir(dir.join("src")).unwrap();
-    let changelog = dir.join("CHANGELOG.md");
-    let x = ready_to_go(dir, "x");
-    let y = ready_to_go(dir, "y");
-    let z = ready_to_go(dir, "z");
-    // Tasks waiting in approval don't hold the slot: all three get there.
-    for slug in ["x", "y", "z"] {
-        to_approval(dir, slug);
-    }
-    edit(&x, "## Log", "## Summary\n\nShips x.\n\n## Log");
-    edit(
-        &y,
-        "## Log",
-        "## Manual checks\n\n- [ ] look at it\n\n## Summary\n\nShips y.\n\n## Log",
-    );
-
-    // One blocked task stops the batch; every blocker is reported.
-    let before = fs::read_to_string(&changelog).unwrap();
-    let (_, err, code) = run(dir, &["task", "done", "x", "y", "z"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("nothing closed"), "got {err}");
-    assert!(
-        err.contains("`0002-y`: 1 of 1 `## Manual checks`"),
-        "got {err}"
-    );
-    assert!(
-        err.contains("`0003-z` needs a one-line `## Summary`"),
-        "got {err}"
-    );
-    assert!(x.exists() && y.exists() && z.exists());
-    assert_eq!(fs::read_to_string(&changelog).unwrap(), before);
-
-    edit(
-        &y,
-        "- [ ] look at it",
-        "- [x] look at it — waived by user: \"skip\"",
-    );
-    edit(&z, "## Log", "## Summary\n\nShips z.\n\n## Log");
-    let (out, _, code) = run(dir, &["task", "done", "x", "y", "--dry-run"]);
-    assert_eq!(code, 0);
-    assert!(out.starts_with("Dry run: nothing written"), "got {out}");
-    assert!(x.exists() && y.exists());
-    assert_eq!(fs::read_to_string(&changelog).unwrap(), before);
-
-    let out = step(
-        dir,
-        &["task", "done", "x", "y", "--approval", "both look good"],
-    );
-    assert!(out.contains("0002-y — approval → done"), "got {out}");
-    let archived =
-        fs::read_to_string(dir.join("specs/tasks/done/0001-x.md")).unwrap();
-    assert!(
-        archived.contains(" approved: both look good\n- ")
-            && archived.ends_with(" advance approval → done\n"),
-        "got {archived}"
-    );
-
-    // A retry after a partial close (changelog written, file not moved)
-    // doesn't duplicate the entry.
-    let (with_z, _, _) = run(dir, &["task", "done", "z", "--dry-run"]);
-    assert!(with_z.contains("0003-z"), "got {with_z}");
-    let log = fs::read_to_string(&changelog).unwrap();
-    fs::write(
-        &changelog,
-        log.replacen(
-            "\n## ",
-            "\n## 2026-10-08 — z\n\n- Ships z.\n- Task `0003-z`\n\n## ",
-            1,
-        ),
-    )
-    .unwrap();
-    step(dir, &["task", "done", "z"]);
-    let log = fs::read_to_string(&changelog).unwrap();
-    assert_eq!(log.matches("- Task `0003-z`").count(), 1, "got {log}");
-    assert_eq!(log.matches("- Task `0001-x`").count(), 1, "got {log}");
-}
-
-#[test]
-fn task_done_archives_and_writes_changelog() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    fs::create_dir(dir.join("src")).unwrap();
-    let changelog = dir.join("CHANGELOG.md");
-    let original = fs::read_to_string(&changelog).unwrap();
-
-    let x = ready_to_go(dir, "x");
-    let y = ready_to_go(dir, "y");
-    refused(
-        dir,
-        &x,
-        &["task", "done", "x"],
-        "`0001-x` is `ready`, not in approval; show the user the result and pass their acceptance with --approval",
-    );
-    to_approval(dir, "x");
-    let (out, _, _) = run(dir, &["check"]);
-    assert!(out.contains("warning[summary-missing]"), "got {out}");
-
-    // Gates: a Summary is required; Manual checks must be ticked.
-    refused(
-        dir,
-        &x,
-        &["task", "done", "x"],
-        "needs a one-line `## Summary`",
-    );
-    edit(
-        &x,
-        "## Log",
-        "## Manual checks\n\n- [ ] try it by hand\n\n## Summary\n\nShips x.\n\n## Log",
-    );
-    refused(
-        dir,
-        &x,
-        &["task", "done", "x"],
-        "1 of 1 `## Manual checks` items unticked",
-    );
-    edit(&x, "- [ ] try it", "- [x] try it");
-    // x waits for acceptance without holding the slot: y may start, and then
-    // x can't go back to in-progress while y is there.
-    step(dir, &["task", "advance", "y"]);
-    refused(
-        dir,
-        &x,
-        &["task", "advance", "x", "--to", "fix"],
-        "`0002-y` is already in progress",
-    );
-
-    fs::write(
-        dir.join("specs/ctx.md"),
-        "# Current Task Context: x\n\nTask: specs/tasks/0001-x.md\n",
-    )
-    .unwrap();
-    let out = step(dir, &["task", "done", "x"]);
-    assert_eq!(
-        out,
-        "0001-x — approval → done (specs/tasks/done/0001-x.md)\nUpdated CHANGELOG.md\n"
-    );
-
-    let archived = dir.join("specs/tasks/done/0001-x.md");
-    assert!(!x.exists(), "old file must be gone");
-    let content = fs::read_to_string(&archived).unwrap();
-    assert!(content.contains("status: done\n"), "got {content}");
-    assert!(
-        content.ends_with(" advance approval → done\n"),
-        "got {content}"
-    );
-
-    let log = fs::read_to_string(&changelog).unwrap();
-    assert!(
-        log.starts_with(&original),
-        "existing content must stay intact"
-    );
-    assert!(
-        log.contains(" — x\n\n- Ships x.\n- Task `0001-x`\n"),
-        "got {log}"
-    );
-    let index = fs::read_to_string(dir.join("specs/tasks/_index.md")).unwrap();
-    assert!(
-        index.contains("## Done\n\n- **0001-x** — done — x"),
-        "got {index}"
-    );
-    let (out, _, _) = run(dir, &["check"]);
-    assert!(out.contains("warning[ctx-task-inactive]"), "got {out}");
-
-    let (_, err, code) = run(dir, &["task", "done", "x"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("archived in done/"), "got {err}");
-
-    // The queue moves on; the newer entry goes above the older one.
-    for _ in 0..3 {
-        step(dir, &["task", "advance", "y"]);
-    }
-    edit(&y, "## Log", "## Summary\n\n- Ships y.\n\n## Log");
-    step(dir, &["task", "done", "y"]);
-    let log = fs::read_to_string(&changelog).unwrap();
-    let (at_y, at_x) = (
-        log.find("- Ships y.").unwrap(),
-        log.find("- Ships x.").unwrap(),
-    );
-    assert!(at_y < at_x, "newest entry first: {log}");
-}
-
-#[test]
-fn quality_gate_in_check() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    fs::create_dir(dir.join("src")).unwrap();
-    step(dir, &["task", "new", "x"]);
-    let file = dir.join("specs/tasks/0001-x.md");
-    let steps: String = (0..9).map(|i| format!("- [ ] step {i}\n")).collect();
-    edit(&file, "## Plan\n\n", &format!("## Plan\n\n{steps}\n"));
-
-    // Warnings by default: check passes.
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 0, "got {out}");
-    assert!(
-        out.contains(
-            "warning[quality-plan-steps]: 9 plan steps (max 8 for task files)"
-        ),
-        "got {out}"
-    );
-
-    // Errors when configured; the safety net then refuses growing scope.
-    let config = "[quality]\nerrors = true\n\n[quality.task]\nmax_scope = 1\n";
-    fs::write(dir.join("specdev.toml"), config).unwrap();
-    let (out, _, code) = run(dir, &["check"]);
-    assert_eq!(code, 1, "got {out}");
-    assert!(out.contains("error[quality-plan-steps]"), "got {out}");
-    let (_, err, code) = run(
-        dir,
-        &["task", "scope", "x", "add", "src/a.rs", "--reason", "r"],
-    );
-    assert_eq!(code, 0, "first entry is within max_scope: {err}");
-    refused(
-        dir,
-        &file,
-        &["task", "scope", "x", "add", "src/b.rs", "--reason", "r"],
-        "quality-scope",
     );
 }
 
@@ -2367,27 +1204,13 @@ fn quality_gate_for_spec_files() {
 }
 
 #[test]
-fn scan_and_stats_include_open_task_files() {
-    let tmp = init_tmp();
-    let dir = tmp.path();
-    step(dir, &["task", "new", "x"]);
-    let task = dir.join("specs/tasks/0001-x.md");
-    edit(&task, "## Plan\n\n", "## Plan\n\n^^^ which locale?\n\n");
-    let (out, _, code) = run(dir, &["scan"]);
-    assert_eq!(code, 0);
-    assert!(out.contains("tasks/0001-x.md\n"), "got {out}");
-    assert!(out.contains("[    open]  which locale?"), "got {out}");
-    let (out, _, _) = run(dir, &["list", "--stats"]);
-    assert!(out.contains("tasks/0001-x.md "), "got {out}");
-    assert!(!out.contains("_index"), "got {out}");
-}
-
-#[test]
 fn fmt_normalizes_specs_and_check_flags_unformatted() {
     let tmp = init_tmp();
     let dir = tmp.path();
-    let (out, _, _) = run(dir, &["check"]);
-    assert_eq!(out, "OK\n", "init's templates are already formatted");
+    let (out, _, code) = run(dir, &["check"]);
+    assert_eq!(code, 0, "init's templates are already formatted: {out}");
+    assert!(out.contains("store-unreachable"), "{out}");
+    assert!(!out.contains("unformatted"), "{out}");
 
     let ideas = dir.join("specs/ideas.md");
     let roadmap = dir.join("specs/roadmap.md");
@@ -2426,26 +1249,25 @@ fn fmt_normalizes_specs_and_check_flags_unformatted() {
     assert!(out.contains("Formatted specs/roadmap.md"), "got {out}");
     let (out, _, _) = run(dir, &["fmt"]);
     assert!(out.starts_with("All "), "got {out}");
-    let (out, _, _) = run(dir, &["check"]);
-    assert_eq!(out, "OK\n");
+    let (out, _, code) = run(dir, &["check"]);
+    assert_eq!(code, 0, "formatted specs should pass: {out}");
+    assert!(out.contains("store-unreachable"), "{out}");
+    assert!(!out.contains("unformatted"), "{out}");
 
-    // Task files are covered and stay valid.
-    step(dir, &["task", "new", "x"]);
-    let task = dir.join("specs/tasks/0001-x.md");
-    edit(
-        &task,
-        "## Plan\n\n",
-        "## Plan\n\n* [ ] a step\n  wrapped\n\n",
-    );
+    // Open tracks are covered too.
+    let tracks = dir.join("specs/tracks");
+    fs::create_dir_all(&tracks).unwrap();
+    let track = tracks.join("sample.md");
+    fs::write(
+        &track,
+        "# Track: sample\n\n## Goal\n\n* aim\n\n## Units\n\n## Acceptance\n\n## Checkpoints\n",
+    )
+    .unwrap();
     let (out, _, _) = run(dir, &["check"]);
-    assert!(out.contains("0001-x.md: warning[unformatted]"), "got {out}");
+    assert!(out.contains("sample.md: warning[unformatted]"), "got {out}");
     let (_, err, code) = run(dir, &["fmt"]);
     assert_eq!(code, 0, "{err}");
-    assert!(
-        fs::read_to_string(&task)
-            .unwrap()
-            .contains("- [ ] a step wrapped\n")
-    );
+    assert!(fs::read_to_string(&track).unwrap().contains("- aim\n"));
     let (out, _, code) = run(dir, &["check"]);
     assert_eq!(code, 0, "got {out}");
     assert!(!out.contains("unformatted"), "got {out}");
@@ -2546,7 +1368,6 @@ fn sample_project_commands_work_without_a_server() {
     for args in [
         vec!["check", "--format", "json"],
         vec!["status", "--format", "json"],
-        vec!["task", "list", "--format", "json"],
         vec!["track", "list", "--format", "json"],
     ] {
         let output = isolated(BIN, project.path()).args(args).output().unwrap();
@@ -2556,6 +1377,188 @@ fn sample_project_commands_work_without_a_server() {
             String::from_utf8_lossy(&output.stderr)
         );
         let _: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    }
+}
+
+fn project_record(slug: &str, name: &str, status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "slug": slug, "name": name, "description": "Stored metadata.",
+        "status": status, "created": 1, "updated": 2,
+    })
+}
+
+#[test]
+fn project_list_show_and_set_use_the_store_records() {
+    let tmp = TempDir::new().unwrap();
+    let alpha = project_record("alpha", "Alpha", "active");
+    let beta = project_record("beta", "Beta", "paused");
+    let list = serde_json::json!({"projects": [alpha, beta]});
+    let mut changed = project_record("alpha", "Alpha renamed", "paused");
+    changed["description"] = serde_json::json!("New description.");
+    changed["remote"] = serde_json::json!("https://example.com/alpha.git");
+    changed["updated"] = serde_json::json!(3);
+    let mut cleared = changed.clone();
+    cleared["remote"] = serde_json::Value::Null;
+    cleared["updated"] = serde_json::json!(4);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", list.to_string()),
+            ("200 OK", list.to_string()),
+            ("200 OK", r#"{"projects":[]}"#.into()),
+            ("200 OK", alpha.to_string()),
+            ("200 OK", changed.to_string()),
+            ("200 OK", cleared.to_string()),
+        ],
+    );
+
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["project", "list"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "alpha · active · Alpha\nbeta · paused · Beta");
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["project", "list", "--format", "json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        list
+    );
+
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["project", "list"], "");
+    assert_eq!((code, out.trim(), err.as_str()), (0, "no projects", ""));
+
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["project", "show", "alpha"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "alpha · active · Alpha");
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "project",
+            "set",
+            "alpha",
+            "--name",
+            "Alpha renamed",
+            "--description",
+            "New description.",
+            "--status",
+            "paused",
+            "--remote",
+            "https://example.com/alpha.git",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "alpha · paused · Alpha renamed");
+
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["project", "set", "alpha", "--remote", ""],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "alpha · paused · Alpha renamed");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests[0].starts_with("GET /v1/projects HTTP/1.1\r\n"));
+    assert!(requests[1].starts_with("GET /v1/projects HTTP/1.1\r\n"));
+    assert!(requests[2].starts_with("GET /v1/projects HTTP/1.1\r\n"));
+    assert!(requests[3].starts_with("GET /v1/projects/alpha HTTP/1.1\r\n"));
+    assert!(requests[4].starts_with("POST /v1/projects/alpha/set HTTP/1.1\r\n"));
+    assert_eq!(
+        task_request_json(&requests[4]),
+        serde_json::json!({
+            "name": "Alpha renamed", "description": "New description.",
+            "status": "paused", "remote": "https://example.com/alpha.git"
+        })
+    );
+    assert!(requests[5].starts_with("POST /v1/projects/alpha/set HTTP/1.1\r\n"));
+    assert_eq!(
+        task_request_json(&requests[5]),
+        serde_json::json!({"remote": null})
+    );
+
+    let (_, err, code) = run(tmp.path(), &["project", "set", "alpha"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("needs at least one field"), "{err}");
+    let (_, err, code) = run(tmp.path(), &["project", "show", "Not_Valid"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("invalid project slug"), "{err}");
+    assert!(!err.contains("not running"), "{err}");
+}
+
+#[test]
+fn project_defaults_to_the_trusted_slug_from_a_subfolder() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir(tmp.path().join(".git")).unwrap();
+    let sub = tmp.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let sub = fs::canonicalize(&sub).unwrap();
+    let home = TempDir::new().unwrap();
+    fs::write(
+        home.path().join("trusted.toml"),
+        format!(
+            "[[root]]\npath = \"{}\"\nslug = \"stable-project\"\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let shown = project_record("stable-project", "Stable", "active");
+    let mut changed = shown.clone();
+    changed["name"] = serde_json::json!("Renamed");
+    changed["updated"] = serde_json::json!(3);
+    let (socket, server) = fake_server(
+        &sub,
+        vec![
+            ("200 OK", shown.to_string()),
+            ("200 OK", changed.to_string()),
+        ],
+    );
+    let env = [("SPECDEV_HOME", home.path().to_str().unwrap())];
+
+    let (out, err, code) =
+        msg_with_env(&sub, &socket, &["project", "show"], "", &env);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "stable-project · active · Stable");
+    let (out, err, code) = msg_with_env(
+        &sub,
+        &socket,
+        &["project", "set", "--name", "Renamed"],
+        "",
+        &env,
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "stable-project · active · Renamed");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].starts_with("GET /v1/projects/stable-project HTTP/1.1\r\n")
+    );
+    assert!(
+        requests[1]
+            .starts_with("POST /v1/projects/stable-project/set HTTP/1.1\r\n")
+    );
+    assert_eq!(
+        task_request_json(&requests[1]),
+        serde_json::json!({"name": "Renamed"})
+    );
+    for request in requests {
+        assert!(
+            request.contains(&format!("specdev-root: {}\r\n", sub.display())),
+            "{request}"
+        );
     }
 }
 
@@ -2634,7 +1637,7 @@ fn run_with_socket(
     )
 }
 
-const STATUS_BODY: &str = r#"{"version":"0.1.0","api":"v1","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"0112b05bb7f02bc9","name":"proj","root":"/x/proj"},"project_error":null,"cache":{"projects":2,"files":1,"functions":0}}"#;
+const STATUS_BODY: &str = r#"{"version":"0.1.0","api":"v1","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"proj","name":"proj","root":"/x/proj"},"project_error":null,"cache":{"projects":2,"files":1,"functions":0}}"#;
 
 #[test]
 fn service_status_sends_the_root_header_and_renders() {
@@ -2658,10 +1661,7 @@ fn service_status_sends_the_root_header_and_renders() {
         out.contains("queue: 0 waiting of 8, deadline 30 s"),
         "{out}"
     );
-    assert!(
-        out.contains("project: proj (/x/proj, id 0112b05bb7f02bc9)"),
-        "{out}"
-    );
+    assert!(out.contains("project: proj (/x/proj, id proj)"), "{out}");
     assert!(
         out.contains("cache: 2 projects, 1 file, 0 functions"),
         "{out}"
@@ -2875,67 +1875,6 @@ fn service_errors_are_clear() {
     assert!(err.contains("stdin is not a JSON request"), "{err}");
 }
 
-/// Several agents in one checkout: parallel `task new` gets distinct
-/// numbers, and parallel state changes all land in the index.
-#[test]
-fn parallel_task_commands_neither_collide_nor_lose_updates() {
-    let tmp = init_tmp();
-    let spawn_all = |args: &dyn Fn(usize) -> Vec<String>| {
-        let children: Vec<_> = (0..8)
-            .map(|i| {
-                isolated(BIN, tmp.path())
-                    .args(args(i))
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap()
-            })
-            .collect();
-        for child in children {
-            let output = child.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    };
-
-    spawn_all(&|i| vec!["task".into(), "new".into(), format!("job-{i}")]);
-    let dir = tmp.path().join("specs/tasks");
-    let mut seqs: Vec<String> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains("-job-"))
-        .map(|name| name[..4].to_string())
-        .collect();
-    seqs.sort();
-    let expected: Vec<String> = (1..=8).map(|n| format!("{n:04}")).collect();
-    assert_eq!(seqs, expected, "every task got its own number");
-
-    spawn_all(&|i| {
-        ["task", "block", &format!("job-{i}"), "--reason", "parallel"]
-            .map(String::from)
-            .to_vec()
-    });
-    let index = fs::read_to_string(dir.join("_index.md")).unwrap();
-    let blocked = index.split("## Blocked").nth(1).unwrap_or_default();
-    for i in 0..8 {
-        assert!(blocked.contains(&format!("job-{i}")), "job-{i}:\n{index}");
-    }
-    let leftovers: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".tmp")
-        })
-        .collect();
-    assert!(leftovers.is_empty(), "temp files left behind");
-}
-
 /// Run with the call log on, writing under `home`.
 fn run_logged(
     cwd: &Path,
@@ -2976,11 +1915,11 @@ fn call_log(home: &Path) -> Vec<serde_json::Value> {
 fn call_log_writes_one_envelope_per_call() {
     let tmp = init_tmp();
     let home = TempDir::new().unwrap();
-    run_logged(tmp.path(), home.path(), &["task", "new", "x"], &[]);
+    run_logged(tmp.path(), home.path(), &["track", "new", "x"], &[]);
     let (_, err, code) = run_logged(
         tmp.path(),
         home.path(),
-        &["task", "block", "x", "--reason", "why it waits"],
+        &["track", "checkpoint", "x", "why it waits"],
         &[("SPECDEV_SESSION", "abc")],
     );
     assert_eq!(code, 0, "{err}");
@@ -3001,17 +1940,18 @@ fn call_log_writes_one_envelope_per_call() {
     );
     assert_eq!(
         event["data"]["argv"],
-        serde_json::json!(["task", "new", "x"])
+        serde_json::json!(["track", "new", "x"])
     );
     assert_eq!(event["data"]["exit"], 0);
     assert_eq!(event["data"]["cwd"], project.to_str().unwrap());
     assert!(event["ms"].is_u64());
-    assert_eq!(event["summary"], "task new x");
+    assert_eq!(event["summary"], "track new x");
 
-    // Nothing is trusted: the directory is its own project.
+    // Nothing is trusted: the directory is its own project, identified by the
+    // slug derived from its folder name.
     let id = event["project"]["id"].as_str().unwrap();
-    assert_eq!(id.len(), 16, "{event}");
-    assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(id, specdev_api::trust::Project::at(&project).id);
+    assert!(specdev_api::project::valid_slug(id), "{event}");
     assert_eq!(
         event["project"]["name"],
         project.file_name().unwrap().to_str().unwrap()
@@ -3035,7 +1975,7 @@ fn call_log_writes_one_envelope_per_call() {
     assert!(request(event).starts_with('r') && request(event).len() == 11);
     assert_ne!(request(event), request(&log[1]));
 
-    assert_eq!(log[1]["data"]["argv"][4], "why it waits", "prose kept");
+    assert_eq!(log[1]["data"]["argv"][3], "why it waits", "prose kept");
     assert_eq!(log[1]["session"], "abc");
 
     let path = fs::read_dir(home.path().join("logs"))
@@ -3058,12 +1998,16 @@ fn call_log_writes_one_envelope_per_call() {
 fn call_log_records_refusals_and_bad_flags() {
     let tmp = init_tmp();
     let home = TempDir::new().unwrap();
-    run_logged(tmp.path(), home.path(), &["task", "new", "x"], &[]);
-    let (_, err, code) =
-        run_logged(tmp.path(), home.path(), &["task", "advance", "x"], &[]);
+    run_logged(tmp.path(), home.path(), &["track", "new", "x"], &[]);
+    let (_, err, code) = run_logged(
+        tmp.path(),
+        home.path(),
+        &["track", "checkpoint", "missing", "summary"],
+        &[],
+    );
     assert_eq!(code, 1);
     let (_, _, bad) =
-        run_logged(tmp.path(), home.path(), &["task", "new", "--nope"], &[]);
+        run_logged(tmp.path(), home.path(), &["track", "new", "--nope"], &[]);
     assert_eq!(bad, 2);
     let log = call_log(home.path());
     assert_eq!(log.len(), 3, "{log:?}");
@@ -3074,7 +2018,7 @@ fn call_log_records_refusals_and_bad_flags() {
     let text = err.trim().strip_prefix("error: ").unwrap();
     assert_eq!(
         refusal["summary"],
-        format!("task advance x → {text}"),
+        format!("track checkpoint missing summary → {text}"),
         "the refusal text is the readable line"
     );
     assert_eq!(log[2]["outcome"], "refused");
@@ -3082,7 +2026,7 @@ fn call_log_records_refusals_and_bad_flags() {
     assert_eq!(log[2]["data"]["exit"], 2);
     let summary = log[2]["summary"].as_str().unwrap();
     assert!(
-        summary.starts_with("task new --nope → ") && summary.contains("'--nope'"),
+        summary.starts_with("track new --nope → ") && summary.contains("'--nope'"),
         "{summary}"
     );
     assert!(!summary.contains('\n'), "one line");
@@ -3095,7 +2039,7 @@ fn call_log_opt_outs_and_write_failures() {
     run_logged(
         tmp.path(),
         home.path(),
-        &["task", "list"],
+        &["track", "list"],
         &[("SPECDEV_CALL_LOG", "0")],
     );
     assert!(call_log(home.path()).is_empty(), "env opt-out");
@@ -3104,7 +2048,7 @@ fn call_log_opt_outs_and_write_failures() {
     let original = fs::read_to_string(&config).unwrap();
     fs::write(&config, format!("{original}\n[log]\ncalls = false\n")).unwrap();
     let (_, err, code) =
-        run_logged(tmp.path(), home.path(), &["task", "list"], &[]);
+        run_logged(tmp.path(), home.path(), &["track", "list"], &[]);
     assert_eq!(code, 0, "{err}");
     assert!(call_log(home.path()).is_empty(), "config opt-out");
     fs::write(&config, original).unwrap();
@@ -3113,7 +2057,7 @@ fn call_log_opt_outs_and_write_failures() {
     // the command doesn't.
     let blocked = home.path().join("blocked");
     fs::write(&blocked, "").unwrap();
-    let (_, err, code) = run_logged(tmp.path(), &blocked, &["task", "list"], &[]);
+    let (_, err, code) = run_logged(tmp.path(), &blocked, &["track", "list"], &[]);
     assert_eq!(code, 0, "{err}");
 }
 
@@ -3304,12 +2248,14 @@ fn call_log_names_the_trusted_project_of_a_subdirectory() {
     fs::write(
         home.path().join("trusted.toml"),
         format!(
-            "[[root]]\npath = \"{}\"\nadded = \"2026-11-25\"\n",
+            "[[root]]\npath = \"{}\"\nslug = \"stable-project\"\nadded = \"2026-11-25\"\n",
             root.display()
         ),
     )
     .unwrap();
-    assert_eq!(project(&sub), at_root);
+    let trusted_root = project(&root);
+    assert_eq!(trusted_root["id"], "stable-project");
+    assert_eq!(project(&sub), trusted_root);
 }
 
 /// Run `specdev msg` against `socket` with more environment (the agent's
@@ -3353,15 +2299,15 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
     let sent = json!({"id": "mxyz01", "thread": "tabcde"});
     let thread = json!({
         "id": "tabcde", "project": "p", "subject": "Implement unit 2",
-        "task": "task-store/2", "participants": ["orch", "coder"], "status": "open",
-        "created_by": "orch", "created": 1, "updated": 2,
+        "task": "task-store/2", "participants": ["orch@p", "coder@p"], "status": "open",
+        "created_by": "orch@p", "created": 1, "updated": 2,
     });
     let first = json!({
-        "id": "mabc12", "project": "p", "thread": "tabcde", "from": "orch", "to": "coder",
+        "id": "mabc12", "project": "p", "thread": "tabcde", "from": "orch@p", "to": "coder@p",
         "kind": "prompt", "body": "first", "created": 1_700_000_000_000_i64,
     });
     let reply = json!({
-        "id": "mxyz01", "project": "p", "thread": "tabcde", "from": "coder", "to": "",
+        "id": "mxyz01", "project": "p", "thread": "tabcde", "from": "coder@p", "to": "",
         "kind": "report", "body": "done", "reply_to": "mabc12", "created": 1_700_000_000_001_i64,
     });
     let shown = json!({"message": reply, "thread": thread, "count": 2});
@@ -3371,7 +2317,7 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
         json!({"threads": [{"thread": thread, "unseen": 2, "latest": "mxyz01"}]});
     let closed = json!({
         "id": "tabcde", "project": "p", "subject": "Implement unit 2",
-        "participants": ["orch", "coder"], "status": "closed", "created_by": "orch",
+        "participants": ["orch@p", "coder@p"], "status": "closed", "created_by": "orch@p",
         "created": 1, "updated": 3,
     });
     let text = |value: serde_json::Value| value.to_string();
@@ -3451,10 +2397,10 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
     assert_eq!(lines.len(), 3, "{out}");
     assert_eq!(
         lines[0],
-        "tabcde  Implement unit 2  (task task-store/2)  [orch, coder]  2 messages"
+        "tabcde  Implement unit 2  (task task-store/2)  [orch@p, coder@p]  2 messages"
     );
     assert!(
-        lines[1].starts_with("mxyz01  coder → all  report  "),
+        lines[1].starts_with("mxyz01  coder@p → all  report  "),
         "{out}"
     );
     assert!(lines[1].ends_with("  (reply to mabc12)"), "{out}");
@@ -3483,19 +2429,19 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
     assert_eq!(lines.len(), 6, "{out}");
     assert_eq!(
         lines[0],
-        "tabcde  Implement unit 2  (task task-store/2)  [orch, coder]  2 messages"
+        "tabcde  Implement unit 2  (task task-store/2)  [orch@p, coder@p]  2 messages"
     );
     assert!(
-        lines[1].starts_with("mabc12  orch → coder  prompt  "),
+        lines[1].starts_with("mabc12  orch@p → coder@p  prompt  "),
         "{out}"
     );
     assert!(
-        lines[2].starts_with("mxyz01  coder → all  report  "),
+        lines[2].starts_with("mxyz01  coder@p → all  report  "),
         "{out}"
     );
     assert_eq!(lines[3], "", "a blank line before the bodies");
     assert!(
-        lines[4].starts_with("mxyz01  coder → all  report  "),
+        lines[4].starts_with("mxyz01  coder@p → all  report  "),
         "{out}"
     );
     assert_eq!(lines[5], "done");
@@ -3507,7 +2453,7 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
         (code, out.trim(), err.as_str()),
         (
             0,
-            "tabcde: 2 new, latest mxyz01 (Implement unit 2; task task-store/2; coder)",
+            "tabcde: 2 new, latest mxyz01 (Implement unit 2; task task-store/2; coder@p)",
             ""
         )
     );
@@ -3555,7 +2501,7 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
     assert_eq!(
         body,
         Some(
-            json!({"to": "coder", "body": "ok", "kind": "report", "thread": "tabcde", "reply_to": "mxyz01"})
+            json!({"to": "coder@p", "body": "ok", "kind": "report", "thread": "tabcde", "reply_to": "mxyz01"})
         ),
         "answered to the sender of the message the server returned"
     );
@@ -3594,6 +2540,102 @@ fn msg_names_the_caller_and_prints_one_line_per_item() {
     );
     assert_eq!(code, 1);
     assert!(err.contains("--wait must be 0..=3600 seconds"), "{err}");
+}
+
+#[test]
+fn msg_send_preserves_qualified_recipients_and_refuses_unknown_projects() {
+    let tmp = TempDir::new().unwrap();
+    let sent = serde_json::json!({"id": "mxyz01", "thread": "tabcde"});
+    let missing = serde_json::json!({
+        "error": {"code": "not_found", "message": "project missing not found"}
+    });
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", sent.to_string()),
+            ("404 Not Found", missing.to_string()),
+        ],
+    );
+
+    let (out, err, code) = msg_with_env(
+        tmp.path(),
+        &socket,
+        &[
+            "msg",
+            "send",
+            "--as",
+            "worker-2",
+            "--to",
+            "orch@other",
+            "--subject",
+            "cross-project",
+            "--body",
+            "go",
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "mxyz01 in tabcde", "")
+    );
+
+    let (out, err, code) = msg_with_env(
+        tmp.path(),
+        &socket,
+        &[
+            "msg",
+            "send",
+            "--as",
+            "worker-2",
+            "--to",
+            "orch@missing",
+            "--subject",
+            "cross-project",
+            "--body",
+            "go",
+        ],
+        "",
+        &[],
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("project missing not found"), "{err}");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("POST /v1/mail/send HTTP/1.1\r\n"));
+    assert_eq!(
+        task_request_json(&requests[0]),
+        serde_json::json!({
+            "to": "orch@other", "body": "go", "kind": "prompt",
+            "subject": "cross-project"
+        })
+    );
+    assert!(requests[1].starts_with("POST /v1/mail/send HTTP/1.1\r\n"));
+
+    for address in ["Coder", "coder@", "@other", "coder@Bad", "coder@a@b"] {
+        let (out, err, code) = msg_with_env(
+            tmp.path(),
+            &tmp.path().join("no-server.sock"),
+            &[
+                "msg",
+                "send",
+                "--as",
+                "worker-2",
+                "--to",
+                address,
+                "--subject",
+                "bad",
+                "--body",
+                "go",
+            ],
+            "",
+            &[],
+        );
+        assert_eq!((code, out.as_str()), (2, ""), "{address}: {err}");
+        assert!(err.contains("invalid recipient"), "{address}: {err}");
+        assert!(!err.contains("not running"), "{address}: {err}");
+    }
 }
 
 #[test]
@@ -3879,7 +2921,31 @@ mod ws {
     }
 }
 
-fn issue_task() -> serde_json::Value {
+fn task_at(
+    status: &str,
+    stage: Option<&str>,
+    version: u64,
+    body: &str,
+) -> serde_json::Value {
+    let mut task = task_fixture();
+    task["status"] = serde_json::json!(status);
+    task["stage"] =
+        stage.map_or(serde_json::Value::Null, |stage| serde_json::json!(stage));
+    task["version"] = serde_json::json!(version);
+    task["body"] = serde_json::json!(body);
+    task
+}
+
+fn task_move_reply(mut task: serde_json::Value, from: &str) -> String {
+    task["from"] = serde_json::json!(from);
+    task.to_string()
+}
+
+fn task_view(task: serde_json::Value) -> String {
+    serde_json::json!({"task": task, "links": []}).to_string()
+}
+
+fn task_fixture() -> serde_json::Value {
     serde_json::json!({
         "id": "k7f3",
         "project": "p",
@@ -3894,11 +2960,15 @@ fn issue_task() -> serde_json::Value {
         "parent": "a2b3",
         "source": "specs/tracks/task-store.md",
         "scope": ["src", "crates/api"],
+        "body": "## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n",
         "goal": "Create and read stored tasks.",
         "plan": "Call the task routes.",
         "acceptance": "The CLI tests pass.",
         "review": "Pending.",
         "summary": "Done.",
+        "attempts": 0,
+        "approved_scope": [],
+        "baseline": [],
         "created": 1,
         "updated": 2,
         "version": 3,
@@ -3906,9 +2976,174 @@ fn issue_task() -> serde_json::Value {
 }
 
 #[test]
-fn issue_new_posts_the_task_and_names_the_caller() {
+fn check_uses_stored_scope_baseline_and_staged_changes() {
+    let tmp = init_tmp();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/owned.rs"), "// owned\n").unwrap();
+    fs::write(dir.join("src/prior.rs"), "// prior\n").unwrap();
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "baseline"]);
+
+    let mut active = task_at("in-progress", Some("implement"), 3, "");
+    active["scope"] = serde_json::json!(["src/owned.rs"]);
+    active["baseline"] = serde_json::json!(["src/prior.rs"]);
+    let list = serde_json::json!({"tasks": [active]}).to_string();
+    let (socket, server) =
+        fake_server(dir, vec![("200 OK", list.clone()), ("200 OK", list)]);
+
+    fs::write(dir.join("src/owned.rs"), "// owned, edited\n").unwrap();
+    fs::write(dir.join("src/prior.rs"), "// prior, already changed\n").unwrap();
+    fs::write(dir.join("src/stray.rs"), "// stray\n").unwrap();
+    fs::write(dir.join("src/staged.rs"), "// staged\n").unwrap();
+    git(dir, &["add", "src/staged.rs"]);
+
+    let (out, err, code) = run_with_socket(dir, &socket, &["check"], "");
+    assert_eq!(code, 0, "warnings do not fail: {err}");
+    assert!(out.contains("src/stray.rs: warning[out-of-scope]"), "{out}");
+    assert!(
+        out.contains("src/staged.rs: warning[out-of-scope]"),
+        "{out}"
+    );
+    assert!(!out.contains("src/prior.rs"), "baseline: {out}");
+    assert!(!out.contains("src/owned.rs:"), "in scope: {out}");
+
+    let (out, err, code) =
+        run_with_socket(dir, &socket, &["check", "--staged"], "");
+    assert_eq!(code, 0, "staged warnings do not fail: {err}");
+    assert!(
+        out.contains("src/staged.rs: warning[out-of-scope]"),
+        "{out}"
+    );
+    assert!(!out.contains("src/stray.rs"), "unstaged: {out}");
+    assert!(!out.contains("src/prior.rs"), "baseline: {out}");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2, "one list request per check");
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.starts_with("GET /v1/tasks HTTP/1.1\r\n"))
+    );
+}
+
+#[test]
+fn check_warns_when_ctx_points_at_a_done_stored_task() {
+    let tmp = init_tmp();
+    fs::write(
+        tmp.path().join("specs/ctx.md"),
+        "# Current Task Context\n\nActive task: k7f3\n",
+    )
+    .unwrap();
+    let done = task_at("done", None, 3, "");
+    let list = serde_json::json!({"tasks": [done]}).to_string();
+    let (socket, server) = fake_server(tmp.path(), vec![("200 OK", list)]);
+
+    let (out, err, code) = run_with_socket(tmp.path(), &socket, &["check"], "");
+    assert_eq!(code, 0, "warning only: {err}");
+    assert!(
+        out.contains("specs/ctx.md:3: warning[ctx-task-inactive]"),
+        "{out}"
+    );
+    assert!(out.contains("`done`, not in progress or approval"), "{out}");
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn check_reports_open_remarks_from_open_stored_bodies() {
+    let tmp = init_tmp();
+    let draft = task_at("draft", None, 1, "## Plan\n\n^^^ open question\n");
+    let mut done = task_at("done", None, 2, "^^^ closed question\n");
+    done["id"] = serde_json::json!("a2b3");
+    let list = serde_json::json!({"tasks": [draft, done]}).to_string();
+    let (socket, server) = fake_server(tmp.path(), vec![("200 OK", list)]);
+
+    let (out, err, code) = run_with_socket(tmp.path(), &socket, &["check"], "");
+    assert_eq!(code, 0, "remark warning only: {err}");
+    assert!(
+        out.contains(
+            "task k7f3:3: warning[task-remark]: open ^^^ remark: open question"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("closed question"), "{out}");
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn scan_includes_open_stored_task_bodies_only() {
+    let tmp = init_tmp();
+    let body = "\
+## Plan
+
+^^^ open question
+
+^^^ answered question
+&&& yes
+
+```
+^^^ code example
+```
+";
+    let draft = task_at("draft", None, 1, body);
+    let mut done = task_at("done", None, 2, "^^^ closed task\n");
+    done["id"] = serde_json::json!("a2b3");
+    let list = serde_json::json!({"tasks": [draft, done]}).to_string();
+    let (socket, server) = fake_server(tmp.path(), vec![("200 OK", list)]);
+
+    let (out, err, code) = run_with_socket(tmp.path(), &socket, &["scan"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("task k7f3"), "{out}");
+    assert!(out.contains("[    open]  open question"), "{out}");
+    assert!(out.contains("[resolved]  answered question"), "{out}");
+    assert!(!out.contains("code example"), "{out}");
+    assert!(!out.contains("closed task"), "{out}");
+    assert!(
+        out.contains("Total: 1 open, 1 resolved across 6 files"),
+        "{out}"
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn check_store_failure_warns_once_and_skips_store_rules() {
+    let tmp = init_tmp();
+    fs::write(
+        tmp.path().join("specs/ctx.md"),
+        "# Current Task Context\n\nActive task: k7f3\n",
+    )
+    .unwrap();
+    let failure =
+        r#"{"error":{"code":"store_unavailable","message":"store is down"}}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![("503 Service Unavailable", failure.into())],
+    );
+
+    let (out, err, code) = run_with_socket(tmp.path(), &socket, &["check"], "");
+    assert_eq!(code, 0, "store failure is a warning: {err}");
+    assert_eq!(out.matches("store-unreachable").count(), 1, "{out}");
+    assert!(!out.contains("ctx-task-inactive"), "{out}");
+    assert!(!out.contains("out-of-scope"), "{out}");
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn scan_without_a_server_keeps_local_remarks_and_warns_once() {
+    let tmp = init_tmp();
+    fs::write(tmp.path().join("specs/ideas.md"), "^^^ local question\n").unwrap();
+
+    let (out, err, code) = run(tmp.path(), &["scan"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.matches("store-unreachable").count(), 1, "{out}");
+    assert!(out.contains("[    open]  local question"), "{out}");
+}
+
+#[test]
+fn task_new_posts_the_task_and_names_the_caller() {
     let tmp = TempDir::new().unwrap();
-    let task = issue_task();
+    let task = task_fixture();
     let (socket, server) = fake_server(
         tmp.path(),
         vec![
@@ -3917,12 +3152,12 @@ fn issue_new_posts_the_task_and_names_the_caller() {
             ("200 OK", task.to_string()),
         ],
     );
-    let goal = "Create and read stored tasks.\nKeep the long text intact.\n";
+    let task_body = "## Plan\n\nCall the task routes.\nKeep the long text intact.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n";
     let (out, err, code) = msg_with_env(
         tmp.path(),
         &socket,
         &[
-            "issue",
+            "task",
             "new",
             "Ship task commands",
             "--as",
@@ -3945,12 +3180,8 @@ fn issue_new_posts_the_task_and_names_the_caller() {
             "src",
             "--scope",
             "crates/api",
-            "--goal",
-            goal,
-            "--plan",
-            "Call the task routes.",
-            "--acceptance",
-            "The CLI tests pass.",
+            "--body",
+            task_body,
         ],
         "",
         &[],
@@ -3964,7 +3195,7 @@ fn issue_new_posts_the_task_and_names_the_caller() {
         tmp.path(),
         &socket,
         &[
-            "issue",
+            "task",
             "new",
             "Ship task commands",
             "--kind",
@@ -3981,11 +3212,11 @@ fn issue_new_posts_the_task_and_names_the_caller() {
         task
     );
 
-    // A human needs no agent setup: issue calls default to `operator`.
+    // A human needs no agent setup: task calls default to `operator`.
     let (out, err, code) = msg_with_env(
         tmp.path(),
         &socket,
-        &["issue", "new", "Ship task commands", "--kind", "feature"],
+        &["task", "new", "Ship task commands", "--kind", "feature"],
         "",
         &[("SPECDEV_AGENT", "")],
     );
@@ -4020,9 +3251,10 @@ fn issue_new_posts_the_task_and_names_the_caller() {
             "parent": "a2b3",
             "source": "specs/tracks/task-store.md",
             "scope": ["src", "crates/api"],
-            "goal": goal,
-            "plan": "Call the task routes.",
-            "acceptance": "The CLI tests pass.",
+            "body": task_body,
+            "goal": "",
+            "plan": "",
+            "acceptance": "",
         })
     );
     let (line, worker2, worker1, operator, body) = request(1);
@@ -4037,6 +3269,7 @@ fn issue_new_posts_the_task_and_names_the_caller() {
             "risk": "safe",
             "labels": [],
             "scope": [],
+            "body": "## Plan\n\n## Acceptance\n\n",
             "goal": "",
             "plan": "",
             "acceptance": "",
@@ -4048,9 +3281,9 @@ fn issue_new_posts_the_task_and_names_the_caller() {
 }
 
 #[test]
-fn issue_show_prints_fields_and_passes_json_through() {
+fn task_show_prints_fields_and_passes_json_through() {
     let tmp = TempDir::new().unwrap();
-    let task = issue_task();
+    let task = task_fixture();
     let view = serde_json::json!({
         "task": task,
         "links": [
@@ -4061,7 +3294,7 @@ fn issue_show_prints_fields_and_passes_json_through() {
     let fields = serde_json::json!({
         "task": {
             "title": "Ship task commands",
-            "goal": "Create and read stored tasks.",
+            "body": "## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n",
             "labels": ["api", "task-store"],
             "version": 3,
         },
@@ -4081,21 +3314,19 @@ fn issue_show_prints_fields_and_passes_json_through() {
     );
     let run = |args: &[&str]| msg_with_env(tmp.path(), &socket, args, "", &[]);
 
-    let (out, err, code) = run(&["issue", "show", "k7f3"]);
+    let (out, err, code) = run(&["task", "show", "k7f3"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
-        "k7f3 [in-progress/implement] p1 feature \"Ship task commands\"\n\
-         labels: api, task-store  assignee: worker-2  parent: a2b3  version: 3\n\
-         ## goal\nCreate and read stored tasks.\n\
-         ## plan\nCall the task routes.\n\
-         ## acceptance\nThe CLI tests pass.\n\
-         ## review\nPending.\n\
-         ## summary\nDone.\n\
-         relates a2b3\nblocks c4d5"
+        "# Ship task commands\n\
+         k7f3 · in-progress/implement · feature · p1 · version 3\n\
+         labels: api, task-store\n\
+         assignee: worker-2\n\
+         scope: src, crates/api\n\n\
+         ## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass."
     );
 
-    let (out, err, code) = run(&["issue", "show", "k7f3", "--format", "json"]);
+    let (out, err, code) = run(&["task", "show", "k7f3", "--format", "json"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
@@ -4103,17 +3334,17 @@ fn issue_show_prints_fields_and_passes_json_through() {
     );
 
     let (out, err, code) = run(&[
-        "issue", "show", "k7f3", "--field", "title", "--field", "goal", "--field",
+        "task", "show", "k7f3", "--field", "title", "--field", "body", "--field",
         "labels", "--field", "version",
     ]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
-        "Ship task commands\nCreate and read stored tasks.\napi, task-store\n3"
+        "Ship task commands\n## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n\napi, task-store\n3"
     );
 
     let (out, err, code) = run(&[
-        "issue", "show", "k7f3", "--field", "title", "--field", "goal", "--field",
+        "task", "show", "k7f3", "--field", "title", "--field", "body", "--field",
         "labels", "--field", "version", "--format", "json",
     ]);
     assert_eq!(code, 0, "{err}");
@@ -4122,7 +3353,7 @@ fn issue_show_prints_fields_and_passes_json_through() {
         fields
     );
 
-    let (out, err, code) = run(&["issue", "show", "zzzz"]);
+    let (out, err, code) = run(&["task", "show", "zzzz"]);
     assert_eq!((code, out.as_str()), (1, ""));
     assert_eq!(err.lines().count(), 1, "{err}");
     assert_eq!(
@@ -4142,10 +3373,10 @@ fn issue_show_prints_fields_and_passes_json_through() {
     assert!(request(0).starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
     assert!(request(1).starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
     assert!(request(2).starts_with(
-        "GET /v1/tasks/k7f3?fields=title,goal,labels,version HTTP/1.1\r\n"
+        "GET /v1/tasks/k7f3?fields=title,body,labels,version HTTP/1.1\r\n"
     ));
     assert!(request(3).starts_with(
-        "GET /v1/tasks/k7f3?fields=title,goal,labels,version HTTP/1.1\r\n"
+        "GET /v1/tasks/k7f3?fields=title,body,labels,version HTTP/1.1\r\n"
     ));
     assert!(request(4).starts_with("GET /v1/tasks/zzzz HTTP/1.1\r\n"));
     for head in (0..5).map(request) {
@@ -4154,9 +3385,9 @@ fn issue_show_prints_fields_and_passes_json_through() {
 }
 
 #[test]
-fn issue_list_sends_filters_and_prints_one_line_per_task() {
+fn task_list_sends_filters_and_prints_one_line_per_task() {
     let tmp = TempDir::new().unwrap();
-    let task = issue_task();
+    let task = task_fixture();
     let mut ready = task.clone();
     ready["id"] = serde_json::json!("a2b3");
     ready["title"] = serde_json::json!("Verify the routes");
@@ -4183,7 +3414,7 @@ fn issue_list_sends_filters_and_prints_one_line_per_task() {
         )
     };
     let filters = [
-        "issue",
+        "task",
         "list",
         "--status",
         "in-progress",
@@ -4214,7 +3445,7 @@ fn issue_list_sends_filters_and_prints_one_line_per_task() {
         list
     );
 
-    let (out, err, code) = run(&["issue", "list"]);
+    let (out, err, code) = run(&["task", "list"]);
     assert_eq!((code, out.trim(), err.as_str()), (0, "no tasks", ""));
 
     let requests = server.join().unwrap();
@@ -4236,15 +3467,17 @@ fn issue_list_sends_filters_and_prints_one_line_per_task() {
 }
 
 #[test]
-fn issue_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
+fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
     let tmp = TempDir::new().unwrap();
-    let mut changed = issue_task();
+    let mut changed = task_fixture();
     changed["title"] = serde_json::json!("Ship stored-task writes");
-    changed["plan"] = serde_json::json!("Use the versioned set route.");
+    changed["body"] = serde_json::json!(
+        "## Plan\n\nUse the versioned set route.\n\n## Acceptance\n\n- [ ] Tests pass.\n"
+    );
     changed["version"] = serde_json::json!(4);
     let mut relisted = changed.clone();
     relisted["labels"] = serde_json::json!(["cli", "store"]);
-    relisted["scope"] = serde_json::json!(["src/issue.rs", "tests/cli.rs"]);
+    relisted["scope"] = serde_json::json!(["src/task.rs", "tests/cli.rs"]);
     relisted["version"] = serde_json::json!(5);
     let (socket, server) = fake_server(
         tmp.path(),
@@ -4258,28 +3491,28 @@ fn issue_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
         tmp.path(),
         &socket,
         &[
-            "issue",
+            "task",
             "set",
             "k7f3",
             "--version",
             "3",
             "--title",
             "Ship stored-task writes",
-            "--plan",
-            "Use the versioned set route.",
+            "--body",
+            "## Plan\n\nUse the versioned set route.\n\n## Acceptance\n\n- [ ] Tests pass.\n",
         ],
         "",
     );
     assert_eq!(
         (code, out.trim(), err.as_str()),
-        (0, "k7f3 v4: set title, plan", "")
+        (0, "k7f3 v4: set title, body", "")
     );
 
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &socket,
         &[
-            "issue",
+            "task",
             "set",
             "k7f3",
             "--version",
@@ -4288,25 +3521,28 @@ fn issue_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
             "cli",
             "--label",
             "store",
-            "--scope",
-            "src/issue.rs",
-            "--scope",
-            "tests/cli.rs",
         ],
         "",
     );
     assert_eq!(
         (code, out.trim(), err.as_str()),
-        (0, "k7f3 v5: set labels, scope", "")
+        (0, "k7f3 v5: set labels", "")
     );
 
     // No field is a usage refusal, not an attempted connection.
     let (out, err, code) =
-        run(tmp.path(), &["issue", "set", "k7f3", "--version", "3"]);
+        run(tmp.path(), &["task", "set", "k7f3", "--version", "3"]);
     assert_eq!((code, out.as_str()), (1, ""));
     assert_eq!(err.lines().count(), 1, "{err}");
-    assert!(err.contains("issue set needs at least one field"), "{err}");
+    assert!(err.contains("task set needs at least one field"), "{err}");
     assert!(!err.contains("not running"), "{err}");
+
+    let (_, err, code) = run(
+        tmp.path(),
+        &["task", "set", "k7f3", "--version", "3", "--scope", "src"],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unexpected argument '--scope'"), "{err}");
 
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
@@ -4325,7 +3561,7 @@ fn issue_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
             "version": 3,
             "patch": {
                 "title": "Ship stored-task writes",
-                "plan": "Use the versioned set route.",
+                "body": "## Plan\n\nUse the versioned set route.\n\n## Acceptance\n\n- [ ] Tests pass.\n",
             },
         })
     );
@@ -4337,85 +3573,510 @@ fn issue_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
             "version": 4,
             "patch": {
                 "labels": ["cli", "store"],
-                "scope": ["src/issue.rs", "tests/cli.rs"],
             },
         })
     );
 }
 
 #[test]
-fn issue_move_posts_status_and_stage_and_uses_an_old_status_when_given() {
+fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
     let tmp = TempDir::new().unwrap();
-    let mut moved = issue_task();
-    moved["version"] = serde_json::json!(5);
-    let mut ready = moved.clone();
-    ready["status"] = serde_json::json!("ready");
-    ready["stage"] = serde_json::Value::Null;
-    ready["version"] = serde_json::json!(6);
+    let body = concat!(
+        "## Plan\n\n- [ ] implement\n\n",
+        "## Acceptance\n\n- [ ] cargo test\n\n",
+        "## Review\n\nThe diff matches Plan and scope.\n\n",
+        "## Summary\n\nShipped stored-task commands.\n"
+    );
+    let plan_done = body.replace("- [ ] implement", "- [x] implement");
+    let acceptance_done = plan_done.replace("- [ ] cargo test", "- [x] cargo test");
+    let draft = task_at("draft", None, 1, body);
+    let mut approved = draft.clone();
+    approved["approval"] = serde_json::json!("go ahead");
+    approved["version"] = serde_json::json!(2);
+    let ready = task_at("ready", None, 3, body);
+    let implement = task_at("in-progress", Some("implement"), 4, body);
+    let plan_ticked = task_at("in-progress", Some("implement"), 5, &plan_done);
+    let verify = task_at("in-progress", Some("verify"), 6, &plan_done);
+    let acceptance_ticked =
+        task_at("in-progress", Some("verify"), 7, &acceptance_done);
+    let review = task_at("in-progress", Some("review"), 8, &acceptance_done);
+    let approval = task_at("approval", None, 9, &acceptance_done);
+    let done = task_at("done", None, 10, &acceptance_done);
+    let old_changelog = "# Changelog\n\n## 2026-11-27 — Older\n\n- Old.\n";
+    fs::write(tmp.path().join("CHANGELOG.md"), old_changelog).unwrap();
     let (socket, server) = fake_server(
         tmp.path(),
         vec![
+            ("200 OK", draft.to_string()),
+            ("200 OK", task_view(draft.clone())),
+            ("200 OK", approved.to_string()),
+            ("200 OK", task_view(approved.clone())),
+            ("200 OK", task_move_reply(ready.clone(), "draft")),
+            ("200 OK", task_view(ready.clone())),
+            ("200 OK", task_move_reply(implement.clone(), "ready")),
+            ("200 OK", task_view(implement.clone())),
+            ("200 OK", plan_ticked.to_string()),
+            ("200 OK", task_view(plan_ticked.clone())),
             (
                 "200 OK",
-                serde_json::json!({"task": moved, "from": "ready"}).to_string(),
+                task_move_reply(verify.clone(), "in-progress/implement"),
             ),
-            ("200 OK", ready.to_string()),
+            ("200 OK", task_view(verify.clone())),
+            ("200 OK", acceptance_ticked.to_string()),
+            ("200 OK", task_view(acceptance_ticked.clone())),
+            (
+                "200 OK",
+                task_move_reply(review.clone(), "in-progress/verify"),
+            ),
+            (
+                "200 OK",
+                task_move_reply(approval.clone(), "in-progress/review"),
+            ),
+            ("200 OK", task_move_reply(done.clone(), "approval")),
         ],
     );
+    let run = |args: &[&str]| run_with_socket(tmp.path(), &socket, args, "");
 
-    let (out, err, code) = run_with_socket(
-        tmp.path(),
-        &socket,
-        &[
-            "issue",
-            "move",
-            "k7f3",
-            "in-progress/implement",
-            "--version",
-            "4",
-        ],
-        "",
-    );
+    let (out, err, code) = run(&[
+        "task",
+        "new",
+        "Ship task commands",
+        "--kind",
+        "feature",
+        "--body",
+        body,
+    ]);
     assert_eq!(
         (code, out.trim(), err.as_str()),
-        (0, "k7f3 v5: ready -> in-progress/implement", "")
+        (0, "k7f3 created: Ship task commands", "")
     );
-    let (out, err, code) = run_with_socket(
-        tmp.path(),
-        &socket,
-        &["issue", "move", "k7f3", "ready", "--version", "5"],
-        "",
+    let (out, err, code) = run(&["task", "approve", "k7f3", "--note", "go ahead"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v2: draft approved", "")
     );
-    assert_eq!((code, out.trim(), err.as_str()), (0, "k7f3 v6: ready", ""));
+    let (out, err, code) = run(&["task", "advance", "k7f3"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v3: draft → ready", "")
+    );
+    let (out, err, code) = run(&["task", "advance", "k7f3"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v4: ready → in-progress/implement", "")
+    );
+    let (out, err, code) = run(&["task", "tick", "k7f3", "Plan", "1"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v5: set body", "")
+    );
+
+    let (out, err, code) = run(&["task", "advance", "k7f3", "--to", "approval"]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(
+        out.trim(),
+        "k7f3 v6: in-progress/implement → in-progress/verify"
+    );
+    assert!(
+        err.contains("stopped at `in-progress/verify → in-progress/review`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("1 of 1 `## Acceptance` items unticked"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("CHANGELOG.md")).unwrap(),
+        old_changelog,
+        "a refused walk must not write the changelog"
+    );
+
+    let (out, err, code) = run(&["task", "tick", "k7f3", "Acceptance", "1"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v7: set body", "")
+    );
+    let (out, err, code) = run(&["task", "done", "k7f3", "--approval", "ship it"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "k7f3 v8: in-progress/verify → in-progress/review\n\
+         k7f3 v9: in-progress/review → approval\n\
+         k7f3 v10: approval → done\n\
+         Updated CHANGELOG.md"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("CHANGELOG.md")).unwrap(),
+        format!(
+            "# Changelog\n\n## {} — Ship task commands\n\n- Shipped stored-task commands.\n- Task `k7f3`; source: specs/tracks/task-store.md\n\n{}",
+            chrono::Local::now().date_naive(),
+            old_changelog.strip_prefix("# Changelog\n\n").unwrap()
+        )
+    );
 
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 2);
-    let request = |index: usize| {
-        let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
-        (
-            head.lines().next().unwrap().to_string(),
-            serde_json::from_str::<serde_json::Value>(body).unwrap(),
-        )
-    };
-    let (line, body) = request(0);
-    assert_eq!(line, "POST /v1/tasks/k7f3/move HTTP/1.1");
+    assert_eq!(requests.len(), 17, "{requests:#?}");
+    let request = |index: usize| task_request_parts(&requests[index]);
+    assert_eq!(request(0).0, "POST /v1/tasks HTTP/1.1");
+    assert_eq!(request(1).0, "GET /v1/tasks/k7f3 HTTP/1.1");
+    assert_eq!(request(2).0, "POST /v1/tasks/k7f3/approve HTTP/1.1");
     assert_eq!(
-        body,
-        serde_json::json!({
-            "version": 4,
-            "status": "in-progress",
-            "stage": "implement",
-        })
+        request(2).1,
+        serde_json::json!({"version": 1, "note": "go ahead"})
     );
-    let (line, body) = request(1);
-    assert_eq!(line, "POST /v1/tasks/k7f3/move HTTP/1.1");
-    assert_eq!(body, serde_json::json!({"version": 5, "status": "ready"}));
+    assert_eq!(
+        request(4).1,
+        serde_json::json!({"version": 2, "status": "ready"})
+    );
+    assert_eq!(
+        request(6).1,
+        serde_json::json!({"version": 3, "status": "in-progress", "stage": "implement"})
+    );
+    assert_eq!(
+        request(10).1,
+        serde_json::json!({"version": 5, "status": "in-progress", "stage": "verify"})
+    );
+    assert_eq!(
+        request(14).1,
+        serde_json::json!({"version": 7, "status": "in-progress", "stage": "review"})
+    );
+    assert_eq!(
+        request(15).1,
+        serde_json::json!({"version": 8, "status": "approval"})
+    );
+    assert_eq!(
+        request(16).1,
+        serde_json::json!({"version": 9, "status": "done", "accept": "ship it"})
+    );
 }
 
 #[test]
-fn issue_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
+fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes() {
     let tmp = TempDir::new().unwrap();
-    let task = issue_task();
+    let body = "## Plan\n\n- [x] work\n\n## Acceptance\n\n- [x] test\n";
+    let draft = task_at("draft", None, 3, body);
+    let mut approved = draft.clone();
+    approved["approval"] = serde_json::json!("go ahead");
+    approved["version"] = serde_json::json!(4);
+    let mut added = approved.clone();
+    added["scope"] = serde_json::json!(["src", "tests"]);
+    added["version"] = serde_json::json!(5);
+    let mut removed = added.clone();
+    removed["scope"] = serde_json::json!(["src"]);
+    removed["version"] = serde_json::json!(6);
+    let mut blocked = removed.clone();
+    blocked["status"] = serde_json::json!("blocked");
+    blocked["blocked_reason"] = serde_json::json!("waiting on review");
+    blocked["version"] = serde_json::json!(7);
+    let mut dropped = blocked.clone();
+    dropped["status"] = serde_json::json!("dropped");
+    dropped["blocked_reason"] = serde_json::Value::Null;
+    dropped["version"] = serde_json::json!(8);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", task_view(draft.clone())),
+            ("200 OK", approved.to_string()),
+            ("200 OK", task_view(approved.clone())),
+            ("200 OK", added.to_string()),
+            ("200 OK", task_view(added.clone())),
+            ("200 OK", removed.to_string()),
+            ("200 OK", task_view(removed.clone())),
+            ("200 OK", task_move_reply(blocked.clone(), "draft")),
+            ("200 OK", task_view(blocked.clone())),
+            ("200 OK", task_view(blocked.clone())),
+            ("200 OK", task_move_reply(dropped.clone(), "blocked")),
+        ],
+    );
+    let run = |args: &[&str]| run_with_socket(tmp.path(), &socket, args, "");
+
+    let (out, err, code) = run(&["task", "approve", "k7f3", "--note", "go ahead"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v4: draft approved", "")
+    );
+    let (out, err, code) = run(&[
+        "task",
+        "scope",
+        "k7f3",
+        "add",
+        "tests",
+        "--reason",
+        "cover the CLI",
+    ]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v5: scope add tests", "")
+    );
+    let (out, err, code) = run(&[
+        "task",
+        "scope",
+        "k7f3",
+        "rm",
+        "tests",
+        "--reason",
+        "covered elsewhere",
+    ]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v6: scope rm tests", "")
+    );
+    let (out, err, code) =
+        run(&["task", "block", "k7f3", "--reason", "waiting on review"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v7: draft → blocked", "")
+    );
+    let (out, err, code) = run(&[
+        "task",
+        "drop",
+        "k7f3",
+        "--reason",
+        "superseded",
+        "--dry-run",
+    ]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (
+            0,
+            "Dry run: nothing written. Would drop:\nk7f3 — blocked → dropped",
+            ""
+        )
+    );
+    let (out, err, code) = run(&["task", "drop", "k7f3", "--reason", "superseded"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v8: blocked → dropped", "")
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 11, "{requests:#?}");
+    let request = |index: usize| task_request_parts(&requests[index]);
+    assert_eq!(request(0).0, "GET /v1/tasks/k7f3 HTTP/1.1");
+    assert_eq!(request(1).0, "POST /v1/tasks/k7f3/approve HTTP/1.1");
+    assert_eq!(
+        request(1).1,
+        serde_json::json!({"version": 3, "note": "go ahead"})
+    );
+    assert_eq!(request(3).0, "POST /v1/tasks/k7f3/scope HTTP/1.1");
+    assert_eq!(
+        request(3).1,
+        serde_json::json!({
+            "version": 4,
+            "add": ["tests"],
+            "remove": [],
+            "reason": "cover the CLI"
+        })
+    );
+    assert_eq!(
+        request(5).1,
+        serde_json::json!({
+            "version": 5,
+            "add": [],
+            "remove": ["tests"],
+            "reason": "covered elsewhere"
+        })
+    );
+    assert_eq!(request(7).0, "POST /v1/tasks/k7f3/move HTTP/1.1");
+    assert_eq!(
+        request(7).1,
+        serde_json::json!({
+            "version": 6,
+            "status": "blocked",
+            "reason": "waiting on review"
+        })
+    );
+    assert_eq!(request(8).0, "GET /v1/tasks/k7f3 HTTP/1.1");
+    assert_eq!(request(9).0, "GET /v1/tasks/k7f3 HTTP/1.1");
+    assert_eq!(request(10).0, "POST /v1/tasks/k7f3/move HTTP/1.1");
+    assert_eq!(
+        request(10).1,
+        serde_json::json!({
+            "version": 7,
+            "status": "dropped",
+            "reason": "superseded"
+        })
+    );
+}
+
+#[test]
+fn task_approve_prints_the_server_refusal_for_a_non_draft() {
+    let tmp = TempDir::new().unwrap();
+    let refusal = r#"{"error":{"code":"invalid","message":"only a draft can be approved; the task is ready"}}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", task_view(task_at("ready", None, 3, ""))),
+            ("422 Unprocessable Entity", refusal.into()),
+        ],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "approve", "k7f3", "--note", "go ahead"],
+        "",
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "error: specdev-server: only a draft can be approved; the task is ready (invalid)\n"
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn task_advance_sends_foreign_git_changes_as_the_baseline() {
+    let tmp = TempDir::new().unwrap();
+    let sockets = TempDir::new().unwrap();
+    git(tmp.path(), &["init", "-q"]);
+    fs::create_dir(tmp.path().join("src")).unwrap();
+    fs::write(tmp.path().join("foreign.txt"), "already changed\n").unwrap();
+    fs::write(tmp.path().join("src/owned.txt"), "task scope\n").unwrap();
+    let ready = task_at("ready", None, 3, "");
+    let implement = task_at("in-progress", Some("implement"), 4, "");
+    let (socket, server) = fake_server(
+        sockets.path(),
+        vec![
+            ("200 OK", task_view(ready)),
+            ("200 OK", task_move_reply(implement, "ready")),
+        ],
+    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["task", "advance", "k7f3"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("ready → in-progress/implement"), "{out}");
+    assert!(out.contains("baseline: 1 file(s) already changed"), "{out}");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        task_request_json(&requests[1]),
+        serde_json::json!({
+            "version": 3,
+            "status": "in-progress",
+            "stage": "implement",
+            "baseline": ["foreign.txt"]
+        })
+    );
+}
+
+#[test]
+fn task_advance_sends_the_repair_cap_and_reports_an_auto_block() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("specdev.toml"),
+        "[pipeline]\nmax_attempts = 1\n",
+    )
+    .unwrap();
+    let body = "## Plan\n\n- [x] work\n\n## Acceptance\n\n- [ ] test\n";
+    let mut verify = task_at("in-progress", Some("verify"), 3, body);
+    verify["attempts"] = serde_json::json!(1);
+    let mut blocked = verify.clone();
+    blocked["status"] = serde_json::json!("blocked");
+    blocked["stage"] = serde_json::Value::Null;
+    blocked["attempts"] = serde_json::json!(2);
+    blocked["blocked_reason"] =
+        serde_json::json!("repair budget exhausted after 2 attempts");
+    blocked["version"] = serde_json::json!(4);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", task_view(verify)),
+            ("200 OK", task_move_reply(blocked, "in-progress/verify")),
+        ],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "advance", "k7f3", "--to", "fix"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "k7f3 v4: in-progress/verify → blocked\n\
+         Note: not moved to fix: repair budget exhausted after 2 attempts. The task is blocked; the human decides what happens next."
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        task_request_json(&requests[1]),
+        serde_json::json!({
+            "version": 3,
+            "status": "in-progress",
+            "stage": "fix",
+            "max_attempts": 1
+        })
+    );
+}
+
+#[test]
+fn task_done_preflights_the_whole_batch_and_dry_run_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let good = "## Plan\n\n- [x] work\n\n## Acceptance\n\n- [x] test\n\n## Summary\n\nDone.\n";
+    let unticked = "## Plan\n\n- [ ] work\n\n## Acceptance\n\n- [ ] test\n\n## Summary\n\nDone.\n";
+    let approval = task_at("approval", None, 3, good);
+    let mut ready = task_at("ready", None, 1, unticked);
+    ready["id"] = serde_json::json!("a2b3");
+    let changelog = "# Changelog\n\n## 2026-11-27 — Older\n\n- Old.\n";
+    fs::write(tmp.path().join("CHANGELOG.md"), changelog).unwrap();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", task_view(approval.clone())),
+            ("200 OK", task_view(ready)),
+        ],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "done", "k7f3", "a2b3", "--approval", "ship it"],
+        "",
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("nothing closed; fix these first:"), "{err}");
+    assert!(
+        err.contains(
+            "a2b3: stopped at `in-progress/implement → in-progress/verify`"
+        ),
+        "{err}"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert!(requests.iter().all(|request| request.starts_with("GET ")));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("CHANGELOG.md")).unwrap(),
+        changelog
+    );
+    fs::remove_file(tmp.path().join("fake.sock")).unwrap();
+
+    let (socket, server) =
+        fake_server(tmp.path(), vec![("200 OK", task_view(approval))]);
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "done", "k7f3", "--approval", "ship it", "--dry-run"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "Dry run: nothing written. Would close:\n\
+         k7f3 — approval → done\n\
+         Would update CHANGELOG.md"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET "));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("CHANGELOG.md")).unwrap(),
+        changelog
+    );
+}
+
+#[test]
+fn task_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
+    let tmp = TempDir::new().unwrap();
+    let task = task_fixture();
     let (socket, server) = fake_server(
         tmp.path(),
         vec![("200 OK", task.to_string()), ("200 OK", task.to_string())],
@@ -4425,7 +4086,7 @@ fn issue_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
         tmp.path(),
         &socket,
         &[
-            "issue",
+            "task",
             "comment",
             "k7f3",
             "--kind",
@@ -4442,7 +4103,7 @@ fn issue_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &socket,
-        &["issue", "comment", "k7f3"],
+        &["task", "comment", "k7f3"],
         "Implemented the route.\nKept the tests green.\n",
     );
     assert_eq!(
@@ -4478,7 +4139,7 @@ fn issue_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &tmp.path().join("no-server.sock"),
-        &["issue", "comment", "k7f3", "--body", ""],
+        &["task", "comment", "k7f3", "--body", ""],
         "",
     );
     assert_eq!((code, out.as_str()), (1, ""));
@@ -4487,7 +4148,7 @@ fn issue_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &tmp.path().join("no-server.sock"),
-        &["issue", "comment", "k7f3", "--body", &too_long],
+        &["task", "comment", "k7f3", "--body", &too_long],
         "",
     );
     assert_eq!((code, out.as_str()), (1, ""));
@@ -4497,9 +4158,9 @@ fn issue_comment_reads_stdin_and_refuses_empty_or_oversized_bodies() {
 }
 
 #[test]
-fn issue_link_adds_and_removes_the_requested_relationship() {
+fn task_link_adds_and_removes_the_requested_relationship() {
     let tmp = TempDir::new().unwrap();
-    let task = issue_task();
+    let task = task_fixture();
     let (socket, server) = fake_server(
         tmp.path(),
         vec![("200 OK", task.to_string()), ("200 OK", task.to_string())],
@@ -4507,7 +4168,7 @@ fn issue_link_adds_and_removes_the_requested_relationship() {
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &socket,
-        &["issue", "link", "k7f3", "blocks", "m2q9", "--version", "3"],
+        &["task", "link", "k7f3", "blocks", "m2q9", "--version", "3"],
         "",
     );
     assert_eq!(
@@ -4518,7 +4179,7 @@ fn issue_link_adds_and_removes_the_requested_relationship() {
         tmp.path(),
         &socket,
         &[
-            "issue",
+            "task",
             "link",
             "k7f3",
             "relates",
@@ -4557,7 +4218,7 @@ fn issue_link_adds_and_removes_the_requested_relationship() {
     );
 }
 
-fn issue_event(
+fn task_event(
     id: &str,
     at: i64,
     actor: &str,
@@ -4574,7 +4235,7 @@ fn issue_event(
     })
 }
 
-fn issue_clock(at: i64) -> String {
+fn task_clock(at: i64) -> String {
     chrono::DateTime::from_timestamp_millis(at)
         .unwrap()
         .with_timezone(&chrono::Local)
@@ -4583,16 +4244,16 @@ fn issue_clock(at: i64) -> String {
 }
 
 #[test]
-fn issue_log_prints_one_compact_line_per_event() {
+fn task_log_prints_one_compact_line_per_event() {
     let tmp = TempDir::new().unwrap();
     let at = 1_700_000_000_000;
     let long = "x".repeat(81);
     let events = serde_json::json!({
         "events": [
-            issue_event("e1", at, "orch", "created", ""),
-            issue_event("e2", at + 60_000, "worker-1", "report", "Implemented the route.\nMore detail."),
-            issue_event("e3", at + 120_000, "orch", "transition", ""),
-            issue_event("e4", at + 180_000, "worker-2", "remark", &long),
+            task_event("e1", at, "orch", "created", ""),
+            task_event("e2", at + 60_000, "worker-1", "report", "Implemented the route.\nMore detail."),
+            task_event("e3", at + 120_000, "orch", "transition", ""),
+            task_event("e4", at + 180_000, "worker-2", "remark", &long),
         ],
     });
     let (socket, server) = fake_server(
@@ -4603,23 +4264,23 @@ fn issue_log_prints_one_compact_line_per_event() {
         ],
     );
     let (out, err, code) =
-        run_with_socket(tmp.path(), &socket, &["issue", "log", "k7f3"], "");
+        run_with_socket(tmp.path(), &socket, &["task", "log", "k7f3"], "");
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
         format!(
             "{} orch created\n{} worker-1 report  Implemented the route.…\n{} orch transition\n{} worker-2 remark  {}…",
-            issue_clock(at),
-            issue_clock(at + 60_000),
-            issue_clock(at + 120_000),
-            issue_clock(at + 180_000),
+            task_clock(at),
+            task_clock(at + 60_000),
+            task_clock(at + 120_000),
+            task_clock(at + 180_000),
             "x".repeat(80),
         )
     );
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &socket,
-        &["issue", "log", "k7f3", "--format", "json"],
+        &["task", "log", "k7f3", "--format", "json"],
         "",
     );
     assert_eq!(code, 0, "{err}");
@@ -4638,9 +4299,9 @@ fn issue_log_prints_one_compact_line_per_event() {
 }
 
 #[test]
-fn issue_brief_prints_the_working_fields_and_last_comments() {
+fn task_brief_prints_the_working_fields_and_last_comments() {
     let tmp = TempDir::new().unwrap();
-    let task = issue_task();
+    let task = task_fixture();
     let view = serde_json::json!({
         "task": task,
         "links": [
@@ -4651,11 +4312,11 @@ fn issue_brief_prints_the_working_fields_and_last_comments() {
     let at = 1_700_000_000_000;
     let events = serde_json::json!({
         "events": [
-            issue_event("e1", at, "orch", "created", ""),
-            issue_event("e2", at + 60_000, "worker-1", "report", "Old report."),
-            issue_event("e3", at + 120_000, "worker-1", "review", "Looks good.\nOne concern."),
-            issue_event("e4", at + 180_000, "worker-2", "remark", "Use the API types."),
-            issue_event("e5", at + 240_000, "orch", "approval", "Approved."),
+            task_event("e1", at, "orch", "created", ""),
+            task_event("e2", at + 60_000, "worker-1", "report", "Old report."),
+            task_event("e3", at + 120_000, "worker-1", "review", "Looks good.\nOne concern."),
+            task_event("e4", at + 180_000, "worker-2", "remark", "Use the API types."),
+            task_event("e5", at + 240_000, "orch", "approval", "Approved."),
         ],
     });
     let (socket, server) = fake_server(
@@ -4670,23 +4331,23 @@ fn issue_brief_prints_the_working_fields_and_last_comments() {
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &socket,
-        &["issue", "brief", "k7f3", "--last", "2"],
+        &["task", "brief", "k7f3", "--last", "2"],
         "",
     );
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
         format!(
-            "k7f3 [in-progress/implement] p1 feature \"Ship task commands\"\n\
-             labels: api, task-store  assignee: worker-2  parent: a2b3  version: 3\n\
-             ## goal\nCreate and read stored tasks.\n\
-             ## plan\nCall the task routes.\n\
-             ## acceptance\nThe CLI tests pass.\n\
-             scope: src, crates/api\n\
-             relates a2b3\nblocks c4d5\n\
+            "# Ship task commands\n\
+             k7f3 · in-progress/implement · feature · p1 · version 3\n\
+             labels: api, task-store\n\
+             assignee: worker-2\n\
+             scope: src, crates/api\n\n\
+             ## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n\n\
+             relates a2b3\nblocks c4d5\n\n\
              ## comments\n{} worker-2 remark\nUse the API types.\n\n{} orch approval\nApproved.",
-            issue_clock(at + 180_000),
-            issue_clock(at + 240_000),
+            task_clock(at + 180_000),
+            task_clock(at + 240_000),
         )
     );
     assert!(!out.contains("Old report."), "{out}");
@@ -4703,7 +4364,7 @@ fn issue_brief_prints_the_working_fields_and_last_comments() {
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &socket,
-        &["issue", "brief", "k7f3", "--last", "2", "--format", "json"],
+        &["task", "brief", "k7f3", "--last", "2", "--format", "json"],
         "",
     );
     assert_eq!(code, 0, "{err}");
@@ -4725,11 +4386,10 @@ fn issue_brief_prints_the_working_fields_and_last_comments() {
 }
 
 #[test]
-fn issue_version_conflicts_print_one_recovery_line_and_exit_nonzero() {
+fn task_version_conflicts_print_one_recovery_line_and_exit_nonzero() {
     for args in [
-        vec!["issue", "set", "k7f3", "--version", "3", "--title", "new"],
-        vec!["issue", "move", "k7f3", "ready", "--version", "3"],
-        vec!["issue", "link", "k7f3", "blocks", "m2q9", "--version", "3"],
+        vec!["task", "set", "k7f3", "--version", "3", "--title", "new"],
+        vec!["task", "link", "k7f3", "blocks", "m2q9", "--version", "3"],
     ] {
         let tmp = TempDir::new().unwrap();
         let conflict = r#"{"error":{"code":"conflict","message":"task k7f3 is at version 5; reload it and retry"}}"#;
@@ -4738,10 +4398,386 @@ fn issue_version_conflicts_print_one_recovery_line_and_exit_nonzero() {
         let (out, err, code) = run_with_socket(tmp.path(), &socket, &args, "");
         assert_eq!((code, out.as_str()), (1, ""), "{args:?}: {err}");
         assert_eq!(
-            err, "k7f3: stale version 3, current is 5; re-read with issue show\n",
+            err, "k7f3: stale version 3, current is 5; re-read with task show\n",
             "{args:?}"
         );
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 1, "{args:?}");
     }
+}
+
+#[test]
+fn task_advance_reports_a_move_conflict_with_the_server_current_version() {
+    let tmp = TempDir::new().unwrap();
+    let conflict = r#"{"error":{"code":"conflict","message":"task k7f3 is at version 5; reload it and retry"}}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", task_view(task_at("ready", None, 3, ""))),
+            ("409 Conflict", conflict.into()),
+        ],
+    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["task", "advance", "k7f3"], "");
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "k7f3: stale version 3, current is 5; re-read with task show\n"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("GET "));
+    assert!(requests[1].starts_with("POST /v1/tasks/k7f3/move "));
+}
+
+#[test]
+fn task_no_longer_accepts_the_raw_move_command() {
+    let tmp = TempDir::new().unwrap();
+    let (_, err, code) = run(
+        tmp.path(),
+        &["task", "move", "k7f3", "ready", "--version", "3"],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unrecognized subcommand 'move'"), "{err}");
+}
+
+fn task_request_parts(request: &str) -> (String, serde_json::Value) {
+    let (head, body) = request.split_once("\r\n\r\n").unwrap();
+    let json = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(body).unwrap()
+    };
+    (head.lines().next().unwrap().to_string(), json)
+}
+
+fn task_request_json(request: &str) -> serde_json::Value {
+    task_request_parts(request).1
+}
+
+#[test]
+fn task_new_builds_one_validated_markdown_body_from_each_source() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("specdev.toml"),
+        "[task]\nrequired_sections = [\"Context\", \"Plan\", \"Acceptance\"]\noptional_sections = []\n\n[acceptance]\ndefault = [\"cargo test\"]\n",
+    )
+    .unwrap();
+    let template =
+        "## Context\n\n## Plan\n\n## Acceptance\n\n- [ ] `cargo test`\n\n";
+    let explicit = "## Context\n\nExplicit.\n\n## Plan\n\n- [ ] ship\n\n## Acceptance\n\n- [ ] verify\n";
+    let file = tmp.path().join("body.md");
+    fs::write(&file, explicit).unwrap();
+    let stdin_body = "## Context\n\nStdin.\n\n## Plan\n\n- [ ] ship\n\n## Acceptance\n\n- [ ] verify\n";
+    let mut reply = task_fixture();
+    reply["body"] = serde_json::json!(template);
+    let (socket, server) =
+        fake_server(tmp.path(), vec![("200 OK", reply.to_string()); 4]);
+
+    for (args, stdin) in [
+        (vec!["task", "new", "Template", "--kind", "feature"], ""),
+        (
+            vec![
+                "task", "new", "Explicit", "--kind", "feature", "--body", explicit,
+            ],
+            "",
+        ),
+        (
+            vec![
+                "task",
+                "new",
+                "File",
+                "--kind",
+                "feature",
+                "--body-file",
+                file.to_str().unwrap(),
+            ],
+            "",
+        ),
+        (
+            vec![
+                "task",
+                "new",
+                "Stdin",
+                "--kind",
+                "feature",
+                "--body-file",
+                "-",
+            ],
+            stdin_body,
+        ),
+    ] {
+        let (out, err, code) = run_with_socket(tmp.path(), &socket, &args, stdin);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(out.starts_with("k7f3 created: "), "{out}");
+    }
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (request, expected) in requests
+        .iter()
+        .zip([template, explicit, explicit, stdin_body])
+    {
+        assert!(
+            request.starts_with("POST /v1/tasks HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let body = task_request_json(request);
+        assert_eq!(body["body"], expected);
+        assert_eq!(body["goal"], "");
+        assert_eq!(body["plan"], "");
+        assert_eq!(body["acceptance"], "");
+    }
+
+    let invalid = "---\nid: old\n---\n# Task: Old\n## Log\n## Surprise\n";
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &tmp.path().join("no-server.sock"),
+        &[
+            "task", "new", "Invalid", "--kind", "feature", "--body", invalid,
+        ],
+        "",
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    for problem in [
+        "missing required section `## Context`",
+        "missing required section `## Plan`",
+        "missing required section `## Acceptance`",
+        "`## Log` is not allowed",
+        "unknown `## Surprise` section",
+        "starts with YAML frontmatter",
+        "`# Task:` title lines are not allowed",
+    ] {
+        assert!(err.contains(problem), "{err}");
+    }
+    assert!(!err.contains("not running"), "{err}");
+}
+
+#[test]
+fn task_show_renders_markdown_and_keeps_the_full_json_reply() {
+    let tmp = TempDir::new().unwrap();
+    let mut task = task_fixture();
+    let body = "## Plan\n\n- [ ] one\n\n## Acceptance\n\n- [ ] tests";
+    task["body"] = serde_json::json!(body);
+    let view = serde_json::json!({
+        "task": task,
+        "links": [{"from": "k7f3", "to": "a2b3", "kind": "relates"}],
+    });
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![("200 OK", view.to_string()), ("200 OK", view.to_string())],
+    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["task", "show", "k7f3"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "# Ship task commands\n\
+         k7f3 · in-progress/implement · feature · p1 · version 3\n\
+         labels: api, task-store\n\
+         assignee: worker-2\n\
+         scope: src, crates/api\n\n\
+         ## Plan\n\n- [ ] one\n\n## Acceptance\n\n- [ ] tests\n"
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "show", "k7f3", "--format", "json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        view
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn task_edit_applies_ordered_pairs_and_reapplies_once_after_a_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let initial_body = "## Plan\n\n- [ ] one\n\n## Acceptance\n\n- [ ] tests\n";
+    let latest_body = "## Plan\n\nConcurrent note.\n\n- [ ] one\n\n## Acceptance\n\n- [ ] tests\n";
+    let edited_body = latest_body
+        .replace("- [ ] one", "- [x] one")
+        .replace("- [ ] tests", "- [ ] cargo test");
+    let mut initial = task_fixture();
+    initial["body"] = serde_json::json!(initial_body);
+    let mut latest = initial.clone();
+    latest["body"] = serde_json::json!(latest_body);
+    latest["version"] = serde_json::json!(5);
+    let mut edited = latest.clone();
+    edited["body"] = serde_json::json!(edited_body);
+    edited["version"] = serde_json::json!(6);
+    let conflict = r#"{"error":{"code":"conflict","message":"task k7f3 is at version 5; reload it and retry"}}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            (
+                "200 OK",
+                serde_json::json!({"task": initial, "links": []}).to_string(),
+            ),
+            ("409 Conflict", conflict.into()),
+            (
+                "200 OK",
+                serde_json::json!({"task": latest, "links": []}).to_string(),
+            ),
+            ("200 OK", edited.to_string()),
+        ],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "task",
+            "edit",
+            "k7f3",
+            "--version",
+            "3",
+            "--old",
+            "- [ ] one",
+            "--new",
+            "- [x] one",
+            "--old",
+            "- [ ] tests",
+            "--new",
+            "- [ ] cargo test",
+        ],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v6: set body", "")
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
+    assert!(requests[1].starts_with("POST /v1/tasks/k7f3/set HTTP/1.1\r\n"));
+    assert!(requests[2].starts_with("GET /v1/tasks/k7f3 HTTP/1.1\r\n"));
+    assert!(requests[3].starts_with("POST /v1/tasks/k7f3/set HTTP/1.1\r\n"));
+    assert_eq!(task_request_json(&requests[1])["version"], 3);
+    let retry = task_request_json(&requests[3]);
+    assert_eq!(retry["version"], 5);
+    assert_eq!(retry["patch"], serde_json::json!({"body": edited_body}));
+
+    let tmp = TempDir::new().unwrap();
+    let mut initial = task_fixture();
+    initial["body"] = serde_json::json!(initial_body);
+    let mut latest = initial.clone();
+    latest["body"] = serde_json::json!(
+        "## Plan\n\nConcurrent replacement.\n\n## Acceptance\n\n- [ ] tests\n"
+    );
+    latest["version"] = serde_json::json!(5);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            (
+                "200 OK",
+                serde_json::json!({"task": initial, "links": []}).to_string(),
+            ),
+            ("409 Conflict", conflict.into()),
+            (
+                "200 OK",
+                serde_json::json!({"task": latest, "links": []}).to_string(),
+            ),
+        ],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "task",
+            "edit",
+            "k7f3",
+            "--version",
+            "3",
+            "--old",
+            "- [ ] one",
+            "--new",
+            "- [x] one",
+        ],
+        "",
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("edit pair 1"), "{err}");
+    assert!(err.contains("version 5"), "{err}");
+    assert_eq!(server.join().unwrap().len(), 3);
+}
+
+#[test]
+fn task_tick_selects_a_section_checkbox_and_retries_like_edit() {
+    let tmp = TempDir::new().unwrap();
+    let body = concat!(
+        "## Plan\n\n- [ ] first\n- [ ] second\n\n",
+        "```\n- [ ] example only\n```\n\n",
+        "## Acceptance\n\n- [ ] other\n"
+    );
+    let ticked = body.replace("- [ ] second", "- [x] second");
+    let mut initial = task_fixture();
+    initial["body"] = serde_json::json!(body);
+    let mut latest = initial.clone();
+    latest["body"] =
+        serde_json::json!(body.replace("## Plan", "## Plan\n\nConcurrent note."));
+    latest["version"] = serde_json::json!(5);
+    let mut changed = latest.clone();
+    changed["body"] =
+        serde_json::json!(ticked.replace("## Plan", "## Plan\n\nConcurrent note."));
+    changed["version"] = serde_json::json!(6);
+    let conflict = r#"{"error":{"code":"conflict","message":"task k7f3 is at version 5; reload it and retry"}}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            (
+                "200 OK",
+                serde_json::json!({"task": initial, "links": []}).to_string(),
+            ),
+            ("409 Conflict", conflict.into()),
+            (
+                "200 OK",
+                serde_json::json!({"task": latest, "links": []}).to_string(),
+            ),
+            ("200 OK", changed.to_string()),
+        ],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "tick", "k7f3", "Plan", "2"],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "k7f3 v6: set body", "")
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    let retry = task_request_json(&requests[3]);
+    assert_eq!(retry["version"], 5);
+    assert_eq!(retry["patch"]["body"], changed["body"]);
+    assert!(
+        retry["patch"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("- [ ] example only")
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let mut task = task_fixture();
+    task["body"] = serde_json::json!(body);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![(
+            "200 OK",
+            serde_json::json!({"task": task, "links": []}).to_string(),
+        )],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "tick", "k7f3", "Plan", "9"],
+        "",
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("no checkbox 9 in `## Plan`"), "{err}");
+    assert_eq!(server.join().unwrap().len(), 1);
 }

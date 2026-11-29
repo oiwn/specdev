@@ -1,6 +1,6 @@
 # specdev.toml Reference
 
-Read this before editing `specdev.toml`. The file is the project's task contract; every key changes agent behavior, and unknown keys are rejected (a typo fails loudly instead of silently doing nothing). Current values for this project live in the file itself; `specdev init` writes a fully commented template.
+Read this before editing `specdev.toml`. The file is the project's stored-task contract and local workflow settings; every key changes agent behavior, and unknown keys are rejected (a typo fails loudly instead of silently doing nothing). Current values for this project live in the file itself; `specdev init` writes a fully commented template.
 
 ## Rules that apply everywhere
 
@@ -9,20 +9,20 @@ Read this before editing `specdev.toml`. The file is the project's task contract
 - **Unknown keys are rejected.** If `specdev` errors on the config, the key doesn't exist — check the spelling against this file.
 - **Nothing here is agent-secret.** The agent reads this file the same way you do; the contract works because both sides see it.
 
-## `[task]` — the task file contract
+## `[task]` — the stored-body contract
 
 ```toml
 [task]
 required_sections = ["Plan", "Acceptance"]
 optional_sections = ["Summary", "Manual checks", "Context", "Findings", "Review", "Spec updates"]
-extra_fields = []
-explicit_only = true
 ```
 
-- **`required_sections`** — every task file must have these `##` sections; `check` errors on a missing one. `task new` creates them.
-- **`optional_sections`** — sections `check` knows but doesn't require. Anything else in a task body is plain prose (fine, just unvalidated).
-- **`extra_fields`** — project-specific frontmatter fields the agent may set with `task set` (e.g. `owner`, `labels`). Built-ins (`source`, `grade`, `depends`, …) need no listing.
-- **`explicit_only`** — while `true` (the default), tasks are created only when the user asks, and working-tree out-of-scope findings are **warnings**, so a small direct fix doesn't pressure the agent into creating a task. Set `false` for strict task-per-change projects; that also restores out-of-scope **errors**. `check --staged` (the pre-commit hook) warns either way.
+- **`required_sections`** — every stored task body must have these `##` sections. `task new` creates them, and body edits are refused if one is missing.
+- **`optional_sections`** — sections the body validator knows but does not require. Any other `##` section is refused; add a genuinely needed section here. `## Log`, YAML frontmatter, and `# Task:` title lines are never valid in a stored body.
+
+Removed and rejected: `[task] extra_fields`, `[task] explicit_only`, `[quality.task]`, and `[quality.grade.*]`.
+
+A task's `grade` is free text with no configured limits; no grade names or per-grade size tables are defined.
 
 ## `[pipeline]` — repair budget
 
@@ -31,7 +31,7 @@ explicit_only = true
 max_attempts = 3
 ```
 
-**`max_attempts`** caps failed verifies: each `verify → fix` move counts, and past the cap the task blocks itself instead of looping. Revisions (review notes, user feedback) never count — new or changed work is not a failure.
+**`max_attempts`** caps failed verifies: each `verify → fix` move counts, and past the cap the server blocks the task instead of looping. Revisions (review notes, user feedback) never count — new or changed work is not a failure.
 
 ## `[acceptance]` — pre-filled checks
 
@@ -40,7 +40,7 @@ max_attempts = 3
 default = ["cargo test"]
 ```
 
-**`default`** items are written into every new task's `## Acceptance` by `task new`. Put here whatever the repo's hooks and CI run. specdev never executes them; the agent does, and ticks only what it ran.
+**`default`** items are written into every new task's `## Acceptance` by `task new`. Put here whatever the repo's hooks and CI run. specdev never executes them; the agent does, and ticks only what it ran. The built-in default is empty.
 
 ## `[scope]` — what never counts as out of scope
 
@@ -49,32 +49,14 @@ default = ["cargo test"]
 always_allowed = ["Cargo.lock", "Cargo.toml"]
 ```
 
-**`always_allowed`** globs are exempt from the scope check, on top of everything under `specs/` and specdev's own files (`CHANGELOG.md`). Use it for files any task may touch incidentally; prefer exact paths over broad globs.
+**`always_allowed`** globs are exempt from the scope check, on top of everything under `specs/` and specdev's own files (`CHANGELOG.md`). Use it for files any task may touch incidentally; prefer exact paths over broad globs. The built-in default is empty.
 
-## `[quality]` — size limits and content rules
+## `[quality]` — local file limits and content rules
 
 ```toml
 [quality]
 errors = false
 forbid_tables = false
-
-[quality.task]
-max_lines = 150
-max_words = 1000
-max_plan_steps = 8
-max_scope = 6
-
-[quality.grade.tiny]
-max_lines = 80
-max_words = 500
-max_plan_steps = 5
-max_scope = 3
-
-[quality.grade.huge]
-max_lines = 300
-max_words = 2500
-max_plan_steps = 12
-max_scope = 12
 
 [quality.track]
 max_lines = 300
@@ -93,16 +75,26 @@ max_lines = 400
 max_words = 3000
 ```
 
-- **`errors`** — `false` (default): quality violations are warnings. `true`: they become errors — and the state commands' safety net then also refuses changes that would add one (e.g. a `scope add` past `max_scope`).
-- **`forbid_tables`** — flag Markdown tables and ASCII box diagrams in `specs/` and task files; they read badly in terminal editors.
-- **Kind tables** — `task` (open task files), `track` (open tracks in `specs/tracks/`), `ctx`, `overview`, `changelog`; other `specs/*.md` get only the table rule. Metrics per file: lines, words, plan steps (tasks), scope entries (tasks).
-- **`[quality.task]` is the default grade** — limits for tasks that declare no grade.
+- **`errors`** — `false` (default): quality violations are warnings. `true`: they become errors in `specdev check`. Task state commands enforce body and pipeline gates, not these file-size thresholds.
+- **`forbid_tables`** — flag Markdown tables and ASCII box diagrams in `specs/`, open tracks, and `CHANGELOG.md`; they read badly in terminal editors.
+- **Kind tables** — `track` (open tracks in `specs/tracks/`), `ctx`, `overview`, and `changelog`; other `specs/*.md` get only the table rule. The only metrics are lines and words. Stored task bodies have no quality table or grade-specific limits.
+
+## `[stats.rust]` — code-stat hotspots
+
+```toml
+[stats.rust]
+complexity_warn = 10
+nesting_warn = 4
+length_warn = 60
+```
+
+The three thresholds flag functions at or above a cyclomatic complexity, nesting depth, or line length in `specdev stats`. They are signal only, never a gate or a task acceptance check.
 
 ## `[log]` — the call log
 
 ```toml
 [log]
-calls = true   # record every specdev call made in this project
+calls = true
 ```
 
 - Calls go to `~/.specdev/logs/calls-YYYY-MM.jsonl` as event envelopes (message bodies as lengths); see `references/cli.md` (Call log). `false` stops it for this project; `SPECDEV_CALL_LOG=0` stops it everywhere. Turning it off is the user's choice: don't change it to hide calls.
@@ -111,26 +103,22 @@ calls = true   # record every specdev call made in this project
 
 ```toml
 [tui]
-confirm_delete = true  # ask y/n before `d` deletes a ^^^ remark (default true)
+confirm_delete = true
+confirm_quit = true
 
 [tui.palette]
-remark = "#ff875f"     # ^^^ blocks (rounded border and text)
-answer = "#5fd7ff"     # &&& blocks (rounded border and text)
-selection = "#ffd75f"  # cursor: solid bar in the files pane, thick border around the selected block
+remark = "#ff875f"
+answer = "#5fd7ff"
+selection = "#ffd75f"
 ```
 
-- Colors the `specdev tui` viewer. Each key is a color name (`yellow`, `light red`, `dark gray`, …) or `#rrggbb`; unknown keys and unknown colors fail at startup with the key named.
-- Keys: `heading` (also group headers), `muted` (hints, unfocused titles), `frontmatter`, `code`, `checkbox_done`, `checkbox_open`, `remark`, `answer`, `selection`, `dialog` (focused pane frame, comment modal), `border` (unfocused pane frame). Copy only what you change; the rest keep saturated truecolor defaults, chosen because terminal themes often render the `light *` ANSI names washed out.
-
-## Grades — sizing tasks honestly
-
-A task declares its size with `specdev task set <id> grade <name>`; the name must exist as a `[quality.grade.<name>]` table or `check` errors. `tiny` and `huge` ship by default; defining a table with the same name replaces it, and other built-ins stay. Keys set in a grade win; the rest inherit from `[quality.task]`. A task file's grade sits in its frontmatter (`grade: huge`), visible at the draft review.
-
-The philosophy, in one line: **prefer splitting into smaller tasks ordered by `depends` over raising limits.** A grade you reach for every time is a sign the tasks are the wrong shape; `huge` is for user-mandated umbrella/working-manual tasks, and the human sees the grade at the draft gate. Over-limit warnings say both options — split, or raise the grade.
+- **`confirm_delete`** — ask y/n before `d` deletes a `^^^` remark (default `true`).
+- **`confirm_quit`** — ask y/n before `q` or Esc quits (default `true`).
+- **Palette keys** — `heading` (also group headers), `muted`, `frontmatter`, `code`, `checkbox_done`, `checkbox_open`, `remark`, `answer`, `selection`, `dialog`, and `border`. Each value is a color name (`yellow`, `light red`, `dark gray`, …) or `#rrggbb`; unknown keys and unknown colors fail at startup with the key named. Unset keys keep the built-in truecolor defaults. Copy only what you change.
 
 ## Recipes
 
-- **Strict scope discipline:** `[task] explicit_only = false` — every change outside the active task's scope is an error again.
-- **A project grade set:** add `[quality.grade.manual]` with the limits a working manual really needs; agents then say `grade: manual` instead of living with warnings.
-- **Hard-fail quality:** `[quality] errors = true` — for teams where warnings rot. The safety net enforces it on every state command too.
+- **A custom body section:** add its name to `[task] optional_sections`, then use it in stored task bodies.
+- **Repo-wide Acceptance:** put the exact hook and CI commands in `[acceptance] default` so every new task starts with them.
+- **Local Markdown discipline:** set `[quality] forbid_tables = true`, or tune one file kind's line and word limits.
 - **Minimal repo:** no file at all — every default applies; add the file only when a default is wrong for this project.

@@ -5,6 +5,8 @@
 //! - [`calllog`]: the event log both binaries append to.
 //! - [`event`]: the telemetry envelope, the shape of every line of it.
 //! - [`paths`]: `~/.specdev`, the socket path, and root-relative path checks.
+//! - [`pipeline`]: the task lifecycle's legal status and stage moves.
+//! - [`project`]: project metadata stored in the task store.
 //! - [`task`]: stored tasks, their history and links, and route bodies.
 //! - [`trust`]: which project a request is for, from the trusted roots that
 //!   `specdev init` writes.
@@ -13,6 +15,8 @@
 pub mod calllog;
 pub mod event;
 pub mod paths;
+pub mod pipeline;
+pub mod project;
 pub mod task;
 pub mod trust;
 pub mod v1;

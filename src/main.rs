@@ -3,20 +3,23 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 
 mod calllog;
+mod changelog;
 mod check;
 mod config;
 mod diag;
 mod events;
 mod fmt;
+mod gate;
 mod init;
-mod issue;
 mod list;
 mod lock;
 mod md;
 mod msg;
 mod output;
+mod project;
 mod quality;
 mod scan;
+mod scope;
 mod service;
 mod skill;
 mod stats;
@@ -80,6 +83,9 @@ enum Commands {
         /// Trust this directory for specdev-server without asking
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Stored project slug ([a-z0-9-]{1,32}); default: the folder name
+        #[arg(long, value_name = "SLUG")]
+        slug: Option<String>,
     },
     /// Scan specs/ for unresolved ^^^ markers
     Scan,
@@ -87,20 +93,20 @@ enum Commands {
     Status,
     /// Normalize spec Markdown: unwrap paragraphs, `-` bullets, blank lines around headings
     Fmt {
-        /// Files to format; must be inside the default set (specs/*.md and open task files)
+        /// Files to format; must be inside the default set (specs/*.md and open tracks)
         files: Vec<PathBuf>,
         /// Report files that would change without writing; exit 1 if any
         #[arg(long)]
         check: bool,
     },
-    /// Validate task files, their logs, the task index, scope, and spec rules
+    /// Validate spec, track, quality, and formatting rules
     Check {
-        /// Check only staged files against the scope, as warnings (pre-commit)
-        #[arg(long)]
-        staged: bool,
         /// List every size warning instead of summarizing those for unchanged files
         #[arg(long)]
         verbose: bool,
+        /// Check only staged changes, as in a pre-commit hook
+        #[arg(long)]
+        staged: bool,
     },
     /// List spec files; use --stats for a structural breakdown
     List {
@@ -108,7 +114,7 @@ enum Commands {
         #[arg(long)]
         stats: bool,
     },
-    /// Interactive spec viewer: browse specs, tasks, and tracks, and add
+    /// Interactive spec viewer: browse specs, stored tasks, and tracks, and add
     /// one-line ^^^ remarks on a block
     Tui,
     /// Per-function code stats for Rust sources (complexity, nesting, length),
@@ -124,17 +130,18 @@ enum Commands {
         #[command(subcommand)]
         command: SkillCommands,
     },
-    /// Manage task files in specs/tasks/
-    Task {
-        #[command(subcommand)]
-        command: TaskCommands,
-    },
     /// Manage tasks stored by specdev-server
-    Issue {
+    #[command(name = "task", alias = "issue")]
+    Task {
         #[command(flatten)]
-        agent: issue::As,
+        agent: task::As,
         #[command(subcommand)]
-        command: issue::IssueCommands,
+        command: task::TaskCommands,
+    },
+    /// Inspect and update projects stored by specdev-server
+    Project {
+        #[command(subcommand)]
+        command: project::ProjectCommands,
     },
     /// Manage tracks (continuous tasks) in specs/tracks/
     Track {
@@ -205,108 +212,6 @@ enum TrackCommands {
 }
 
 #[derive(Subcommand, Debug, PartialEq)]
-enum TaskCommands {
-    /// Create a draft task file from the specdev.toml task definition
-    New {
-        /// Lowercase words joined by dashes, e.g. status-freshness
-        slug: String,
-    },
-    /// List open tasks in queue order (done tasks excluded)
-    List,
-    /// Show a task: state, plan progress, log, and the next step
-    Show {
-        /// Task id, sequence number, or slug
-        id: String,
-    },
-    /// Regenerate specs/tasks/_index.md
-    Index,
-    /// Move a task to its next status/stage, or to one named with --to
-    Advance {
-        /// Task id, sequence number, or slug
-        id: String,
-        /// Target: draft, ready, approval, or a stage (implement, verify, review, fix).
-        /// A later stage is walked to step by step, checking every gate (never out of draft)
-        #[arg(long)]
-        to: Option<String>,
-    },
-    /// Block a task; the human decides where it goes next
-    Block {
-        /// Task id, sequence number, or slug
-        id: String,
-        /// Why the task can't proceed
-        #[arg(long)]
-        reason: String,
-    },
-    /// Record the human's approval of a draft (required before advance to ready)
-    Approve {
-        /// Task id, sequence number, or slug
-        id: String,
-        /// The human's words, quoted
-        #[arg(long)]
-        note: Option<String>,
-    },
-    /// Set a plain frontmatter field: source, depends, or a configured extra field
-    Set {
-        /// Task id, sequence number, or slug
-        id: String,
-        field: String,
-        /// New value; "" clears. depends takes comma-separated task ids
-        value: String,
-    },
-    /// Finish accepted tasks: log them, move them to done/, add CHANGELOG entries.
-    /// With --approval, a ready or in-progress task first walks to approval, every gate checked
-    Done {
-        /// Task ids, sequence numbers, or slugs; all are checked before any is closed
-        #[arg(required = true)]
-        ids: Vec<String>,
-        /// The user's acceptance in their words, recorded in each task's log
-        #[arg(long)]
-        approval: Option<String>,
-        /// Show what would be closed, or why not, without writing anything
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Close tasks that won't be done: log the reason, move them to done/; no CHANGELOG entry
-    Drop {
-        /// Task ids, sequence numbers, or slugs; all are checked before any is dropped
-        #[arg(required = true)]
-        ids: Vec<String>,
-        /// Why the task won't be done (e.g. "superseded by 0073"), recorded in each task's log
-        #[arg(long)]
-        reason: String,
-        /// Show what would be dropped, or why not, without writing anything
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Add or remove a scope entry; every change is logged
-    Scope {
-        /// Task id, sequence number, or slug
-        id: String,
-        #[command(subcommand)]
-        action: ScopeAction,
-    },
-}
-
-#[derive(Subcommand, Debug, PartialEq)]
-enum ScopeAction {
-    /// Add files or globs to the task's scope
-    Add {
-        #[arg(required = true)]
-        paths: Vec<String>,
-        /// Why the task needs it
-        #[arg(long)]
-        reason: String,
-    },
-    /// Remove a scope entry
-    Rm {
-        path: String,
-        /// Why the entry is dropped (optional)
-        #[arg(long)]
-        reason: Option<String>,
-    },
-}
-
-#[derive(Subcommand, Debug, PartialEq)]
 enum SkillCommands {
     /// Install the specdev skill to an agents skills directory
     Install {
@@ -331,19 +236,18 @@ fn main() {
         }
     };
     let format = cli.format;
-    // The name a `msg` or `issue` command runs as: the call log's actor.
+    // The name a `msg` or `task` command runs as: the call log's actor.
     let actor = match &cli.command {
         Commands::Msg { agent, .. } => agent.name.clone(),
-        Commands::Issue { agent, .. } => agent.name.clone(),
+        Commands::Task { agent, .. } => agent.name.clone(),
         _ => None,
     };
     let result = match cli.command {
-        Commands::Init { yes } => {
-            output::require_text("init", format).and_then(|()| init::run(yes))
-        }
+        Commands::Init { yes, slug } => output::require_text("init", format)
+            .and_then(|()| init::run(yes, slug.as_deref())),
         Commands::Scan => scan::run(Path::new(""), format),
         Commands::Status => status::run(Path::new(""), format),
-        Commands::Check { staged, verbose } => {
+        Commands::Check { verbose, staged } => {
             check::run(Path::new(""), staged, verbose, format)
         }
         Commands::Fmt { files, check } => {
@@ -365,10 +269,10 @@ fn main() {
                 SkillCommands::Check => skill::check(),
                 SkillCommands::Update => skill::update(),
             }),
-        Commands::Task { command } => run_task(command, format),
-        Commands::Issue { agent, command } => {
-            issue::run(command, agent.name.as_deref(), format)
+        Commands::Task { agent, command } => {
+            task::run(command, agent.name.as_deref(), format)
         }
+        Commands::Project { command } => project::run(command, format),
         Commands::Track { command } => run_track(command, format),
         Commands::Service { command } => match command {
             ServiceCommands::Start => service::start(format),
@@ -387,67 +291,13 @@ fn main() {
     call.finish(actor.as_deref(), result.as_ref().err());
     if let Err(e) = result {
         if !matches!(e, Error::Unhealthy) {
-            if let Some(line) = issue::conflict_line(&e) {
+            if let Some(line) = task::conflict_line(&e) {
                 eprintln!("{line}");
             } else {
                 eprintln!("error: {e}");
             }
         }
         std::process::exit(1);
-    }
-}
-
-fn run_task(command: TaskCommands, format: Format) -> Result<(), Error> {
-    let root = Path::new("");
-    // Commands that write hold the project lock for their whole
-    // read-modify-write; see `lock.rs`.
-    let writes = !matches!(
-        command,
-        TaskCommands::List
-            | TaskCommands::Show { .. }
-            | TaskCommands::Done { dry_run: true, .. }
-            | TaskCommands::Drop { dry_run: true, .. }
-    );
-    let _lock = if writes {
-        lock::ProjectLock::acquire(root)?
-    } else {
-        None
-    };
-    match command {
-        TaskCommands::New { slug } => task::cmd::new(root, &slug, format),
-        TaskCommands::List => task::cmd::list(root, format),
-        TaskCommands::Show { id } => task::cmd::show(root, &id, format),
-        TaskCommands::Index => task::cmd::index(root, format),
-        TaskCommands::Done {
-            ids,
-            approval,
-            dry_run,
-        } => task::done::done(root, &ids, approval.as_deref(), dry_run, format),
-        TaskCommands::Drop {
-            ids,
-            reason,
-            dry_run,
-        } => task::drop::drop(root, &ids, &reason, dry_run, format),
-        TaskCommands::Advance { id, to } => {
-            task::state::advance(root, &id, to.as_deref(), format)
-        }
-        TaskCommands::Block { id, reason } => {
-            task::state::block(root, &id, &reason, format)
-        }
-        TaskCommands::Approve { id, note } => {
-            task::state::approve(root, &id, note.as_deref(), format)
-        }
-        TaskCommands::Set { id, field, value } => {
-            task::state::set(root, &id, &field, &value, format)
-        }
-        TaskCommands::Scope { id, action } => match action {
-            ScopeAction::Add { paths, reason } => {
-                task::state::scope_add(root, &id, &paths, &reason, format)
-            }
-            ScopeAction::Rm { path, reason } => {
-                task::state::scope_rm(root, &id, &path, reason.as_deref(), format)
-            }
-        },
     }
 }
 
@@ -485,14 +335,20 @@ mod tests {
 
     #[test]
     fn parses_init() {
-        assert!(matches!(
+        assert_eq!(
             cli(&["init"]).unwrap(),
-            Commands::Init { yes: false }
-        ));
-        assert!(matches!(
-            cli(&["init", "-y"]).unwrap(),
-            Commands::Init { yes: true }
-        ));
+            Commands::Init {
+                yes: false,
+                slug: None
+            }
+        );
+        assert_eq!(
+            cli(&["init", "-y", "--slug", "stable-project"]).unwrap(),
+            Commands::Init {
+                yes: true,
+                slug: Some("stable-project".into())
+            }
+        );
     }
 
     #[test]
@@ -510,15 +366,22 @@ mod tests {
         assert_eq!(
             cli(&["check"]).unwrap(),
             Commands::Check {
+                verbose: false,
                 staged: false,
-                verbose: false
             }
         );
         assert_eq!(
-            cli(&["check", "--staged", "--verbose"]).unwrap(),
+            cli(&["check", "--verbose"]).unwrap(),
             Commands::Check {
+                verbose: true,
+                staged: false,
+            }
+        );
+        assert_eq!(
+            cli(&["check", "--staged"]).unwrap(),
+            Commands::Check {
+                verbose: false,
                 staged: true,
-                verbose: true
             }
         );
     }
@@ -542,90 +405,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_task_state_commands() {
-        let task = |args: &[&str]| match cli(args).unwrap() {
-            Commands::Task { command } => command,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            task(&["task", "advance", "3", "--to", "fix"]),
-            TaskCommands::Advance {
-                id: "3".into(),
-                to: Some("fix".into())
+    fn parses_task_and_its_hidden_issue_alias() {
+        assert!(matches!(
+            cli(&["task", "list"]).unwrap(),
+            Commands::Task {
+                command: task::TaskCommands::List { .. },
+                ..
             }
-        );
-        assert_eq!(
-            task(&[
-                "task", "scope", "3", "add", "src/a.rs", "src/b.rs", "--reason",
-                "r"
-            ]),
-            TaskCommands::Scope {
-                id: "3".into(),
-                action: ScopeAction::Add {
-                    paths: vec!["src/a.rs".into(), "src/b.rs".into()],
-                    reason: "r".into()
-                }
+        ));
+        assert!(matches!(
+            cli(&["issue", "list"]).unwrap(),
+            Commands::Task {
+                command: task::TaskCommands::List { .. },
+                ..
             }
-        );
-        assert!(cli(&["task", "scope", "3", "add", "--reason", "r"]).is_err());
-        assert_eq!(
-            task(&["task", "scope", "3", "rm", "src/a.rs"]),
-            TaskCommands::Scope {
-                id: "3".into(),
-                action: ScopeAction::Rm {
-                    path: "src/a.rs".into(),
-                    reason: None
-                }
-            }
-        );
-        assert_eq!(
-            task(&[
-                "task",
-                "scope",
-                "3",
-                "rm",
-                "src/a.rs",
-                "--reason",
-                "not needed"
-            ]),
-            TaskCommands::Scope {
-                id: "3".into(),
-                action: ScopeAction::Rm {
-                    path: "src/a.rs".into(),
-                    reason: Some("not needed".into())
-                }
-            }
-        );
-        assert_eq!(
-            task(&["task", "set", "3", "source", ""]),
-            TaskCommands::Set {
-                id: "3".into(),
-                field: "source".into(),
-                value: String::new()
-            }
-        );
-        assert!(
-            cli(&["task", "block", "3"]).is_err(),
-            "--reason is required"
-        );
-        assert_eq!(
-            task(&["task", "done", "3", "5", "--approval", "looks good"]),
-            TaskCommands::Done {
-                ids: vec!["3".into(), "5".into()],
-                approval: Some("looks good".into()),
-                dry_run: false
-            }
-        );
-        assert!(cli(&["task", "done"]).is_err(), "an id is required");
-        assert_eq!(
-            task(&["task", "drop", "3", "5", "--reason", "superseded by 0007"]),
-            TaskCommands::Drop {
-                ids: vec!["3".into(), "5".into()],
-                reason: "superseded by 0007".into(),
-                dry_run: false
-            }
-        );
-        assert!(cli(&["task", "drop", "3"]).is_err(), "--reason is required");
+        ));
     }
 
     #[test]

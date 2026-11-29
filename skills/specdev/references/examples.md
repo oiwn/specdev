@@ -1,364 +1,244 @@
-# Examples: Spec Editing and Compression
+# Examples: Spec Editing, Stored Tasks, and Compression
 
-## Example 1: Addressing a remark
+## Example 1: A stored task from draft to done
 
-**Before** (user added a remark to `ctx.md`):
+Start the service, create a draft from the project's section template, and read the assigned id and version. Tasks belong to the current project.
 
-```md
-## Next Steps
-
-- [ ] Implement user authentication
-- [ ] Add session management
-
-^^^ Should we use JWT or session cookies here?
+```sh
+specdev service start
+specdev task new "Fix empty captions" --kind bug --source "user report" --scope src/caption.rs --scope tests/caption.rs
+specdev task show k7f3
 ```
 
-**After** (agent addresses the remark):
+In this example the project has only the default required sections and no default Acceptance items. The body starts with empty `## Plan` and `## Acceptance` sections at version 1. Fill them with exact-match edits. Repeat `--old`/`--new` pairs for several changes; each old string must match exactly once, and pairs apply in order.
 
-```md
-## Next Steps
+```sh
+specdev task edit k7f3 --version 1 \
+  --old '## Plan' --new '## Plan
 
-- [ ] Implement user authentication
-- [ ] Add session management
+- [ ] Add a regression test
+- [ ] Fix the empty caption' \
+  --old '## Acceptance' --new '## Acceptance
 
-^^^ Should we use JWT or session cookies here?
-&&& Addressed: session cookies. JWT adds complexity for rotation and
-revocation that we don't need. Cookies with `httpOnly` + `sameSite` are
-simpler and sufficient for this project.
+- [ ] `cargo test caption`'
 ```
 
-## Example 2: Addressing with a clarifying question
+The edit returns version 2. Present the draft and end with: "To approve, confirm: `Approved k7f3: fix empty captions; scope src/caption.rs, tests/caption.rs.`" After the user confirms, record their exact string, move to ready, then start implementation before touching code.
 
-**Before:**
-
-```md
-## Architecture
-
-The API gateway routes requests to microservices.
-
-^^^ Not sure about microservices — is this project big enough?
+```sh
+specdev task approve k7f3 --note "Approved k7f3: fix empty captions; scope src/caption.rs, tests/caption.rs."
+specdev task advance k7f3
+specdev task advance k7f3
 ```
 
-**While waiting:** Leave the spec unchanged and ask the user in conversation
-what scale they expect. The remark remains unresolved, so do not add an
-`&&&` answer yet.
+The first advance enters ready; the second enters in-progress/implement. Implement inside scope, ticking each Plan item by its 1-based position. Run the Acceptance command and tick it only after it passes.
 
-## Example 2b: Instruction and dialogue remarks together
+```sh
+specdev task tick k7f3 Plan 1
+specdev task tick k7f3 Plan 2
+specdev task advance k7f3
+cargo test caption
+specdev task tick k7f3 Acceptance 1
+```
 
-**Before** (user reviewed a draft task):
+Now in verify, add a written Review. Read the current version from `task show` or the previous write; here it is 9.
 
-```md
-## Plan
+```sh
+specdev task edit k7f3 --version 9 \
+  --old '## Acceptance
 
-- [ ] Add `--json` output to `report`
-- [ ] Cache results in `~/.cache/tool`
+- [x] `cargo test caption`' \
+  --new '## Acceptance
+
+- [x] `cargo test caption`
+
+## Review
+
+The diff adds the regression test and fixes the empty caption within scope.'
+```
+
+Add the one-line Summary that will become the CHANGELOG entry. This edit returns version 11.
+
+```sh
+specdev task edit k7f3 --version 10 \
+  --old 'The diff adds the regression test and fixes the empty caption within scope.' \
+  --new 'The diff adds the regression test and fixes the empty caption within scope.
+
+## Summary
+
+Empty captions now show their text.'
+```
+
+One advance walks verify → review → approval and checks both gates. Present the result and end with: "To accept, confirm: `Accepted k7f3: empty captions now show their text.`" After confirmation, preview the close, close it, and reconcile `ctx.md`.
+
+```sh
+specdev task advance k7f3 --to approval
+specdev task done k7f3 --approval "Accepted k7f3: empty captions now show their text." --dry-run
+specdev task done k7f3 --approval "Accepted k7f3: empty captions now show their text."
+specdev check
+```
+
+`task done` records acceptance, closes the task in the store, and writes the CHANGELOG entry. Set `Active task: k7f3` while it is active; after close, point `ctx.md` at the next task or reset it to the header.
+
+## Example 2: An edit that applies an instruction and answers dialogue
+
+A draft body at version 4 contains these adjacent lines in `## Plan`:
+
+- Add `--json` output to `report`.
+- Cache results in `~/.cache/tool`.
+- ``^^^ drop the cache, not needed yet``
+- Document the flag in README.
+- ``^^^ should the flag be `--format json` instead?``
+
+The first remark is an instruction: remove it and its obsolete step. The second is dialogue: preserve the question and add an adjacent answer. One versioned edit does both.
+
+```sh
+specdev task edit k7f3 --version 4 \
+  --old '- [ ] Cache results in `~/.cache/tool`
 ^^^ drop the cache, not needed yet
-- [ ] Document the flag in README
-^^^ should the flag be `--format json` instead?
+' \
+  --new '' \
+  --old '^^^ should the flag be `--format json` instead?' \
+  --new '^^^ should the flag be `--format json` instead?
+&&& Yes: reuse the existing global flag so every command has one convention.'
 ```
 
-**After** (agent's pass):
+Report: "Applied: dropped the cache step. Answered: flag naming. Open: your agreement on `--format json`." If the user later confirms the dialogue, compress the resolved pair into the Plan during draft approval.
 
-```md
-## Plan
+## Example 3: A refused gate and the correct recovery
 
-- [ ] Add `--json` output to `report`
-- [ ] Document the flag in README
-^^^ should the flag be `--format json` instead?
-&&& Yes: the other commands already take `--format text|json`; reusing it keeps one convention. Plan updated if you agree.
+A task is in verify with one unticked Acceptance item. This command is refused:
+
+```sh
+specdev task advance k7f3 --to review
 ```
 
-The first remark is an instruction: the agent applied it and removed the line, with no `&&&`. The second asks a question, so it is dialogue and gets an answer. The reply says: "Applied: dropped the cache step. Answered: flag naming (open for you)."
+The diagnostic says: "1 of 1 `## Acceptance` items unticked". Run the missing command, then tick the item and retry once.
 
-## Example 2c: Writing a long note for a human reader
-
-**Before** (one bullet carrying five ideas):
-
-```md
-- **LLM e2e tests.** A harness in `e2e/` drives a real agent through scripted user turns in a throwaway git repo, then asserts on specdev's deterministic state: status, log lines, `check`, no commits. Scenarios: small task, revision, partial praise. CI: `workflow_dispatch` + weekly, not a required check (cost, secrets, nondeterminism). Start with a local spike, run 3 times, to measure reliability.
+```sh
+cargo test caption
+specdev task tick k7f3 Acceptance 1
+specdev task advance k7f3 --to review
 ```
 
-**After** (lead-in labels, bold on the words that carry the point, code for literals, nested detail):
+If the command fails, do not tick it. Move to fix with `specdev task advance k7f3 --to fix`, repair the failure, and verify again. The same pattern applies to unticked Plan items before verify, missing Review prose before approval, and unticked Manual checks or a missing Summary before done.
 
-```md
-- **LLM e2e tests.** A harness in `e2e/` drives **a real agent** through scripted user turns in a throwaway git repo, then asserts on specdev's **deterministic state**: status, log lines, `check`, no commits.
-  - **Scenarios:** small task, revision, partial praise.
-  - **CI:** `workflow_dispatch` + weekly, **not a required check** (cost, secrets, nondeterminism).
-  - **Next:** a local spike, *run 3 times*, to measure reliability.
+A draft → ready refusal names its own remedy: resolve open `^^^` remarks with `task edit`, record the user's confirmed draft string with `task approve --note`, compress resolved dialogue, then advance. Never bypass a gate by changing state some other way.
+
+## Example 4: A remark in a spec file
+
+For a file-based spec, make a surgical edit rather than a task command.
+
+- **Before:** under `## Next Steps`, keep `^^^ Should we use JWT or session cookies here?`
+- **After:** keep that question and add the adjacent line `&&& Session cookies: rotation and revocation are simpler here, and httpOnly plus sameSite is sufficient.`
+- **While waiting:** if the answer needs a user decision, leave the `^^^` open and ask in conversation. Don't invent an `&&&`.
+
+An applied instruction needs no answer marker. For example, remove `^^^ drop the cache, not needed yet` and delete the obsolete cache step; the edit itself is the answer.
+
+## Example 5: Compression after approval
+
+**Before compression**, a resolved exchange sits next to the decision it explains:
+
+- `^^^ What format are the CSV files in?`
+- `&&& Standard RFC 4180 CSV with UTF-8 encoding, semicolon delimiters, and a header row.`
+- `^^^ Should we validate before or after import?`
+- `&&& Validate before import; reject the batch and log failing rows.`
+
+**After compression**, the decisions remain next to the import description:
+
+- Import CSV files from the legacy system. Files use standard RFC 4180 format with UTF-8 encoding, semicolon delimiters, and a header row.
+- Validate before import: reject the entire batch if any row fails, and log failing rows for manual review.
+
+For a stored task, make that replacement with `task edit`. For a spec, edit surgically. Approving a draft authorizes compression of that task's resolved dialogue; a general rewrite request does not.
+
+## Example 6: Partial compression
+
+- **Before:** `^^^ REST or GraphQL?` is answered with `&&& REST; the API is small and well-defined.` A second remark, `^^^ Should the API be versioned?`, is answered with `&&& Yes, URL-based versioning.` A third remark, `^^^ What about rate limiting?`, has no answer.
+- **After:** write "REST API with URL-based versioning; the surface is small and well-defined." Keep `^^^ What about rate limiting?` unchanged.
+
+Compress resolved pairs only. Never move them into a detached Q&A transcript.
+
+## Example 7: Routing a cluttered ctx.md
+
+A design task has accumulated scope, deferred ideas, roadmap pointers, and SurrealDB gotchas. Route each piece instead of rewriting everything into a longer `ctx.md`.
+
+- **Before:** the context includes a portal overview plan, a v1.9 roadmap pointer, deferred content and chart ideas, and database quirks.
+- **After in `ctx.md`:** keep `# Current Task Context: portal overview page (v1)`, `State: in progress`, the two current Plan checkboxes, the date-window context, and `## Next` with the immediate query work.
+- **In `roadmap.md`:** keep the separate v1.9 daily-digest item.
+- **In `ideas.md`:** keep generated daily content and charts as uncommitted possibilities.
+- **In `overview.md`:** keep the durable SurrealDB quirks.
+
+If the work is a stored task instead, `ctx.md` needs only the focus, `Active task: k7f3`, and `## Next`. Keep its Plan and scope in the store.
+
+## Example 8: A long note made readable
+
+- **Before:** one bullet combines the e2e harness, deterministic assertions, scenarios, CI schedule, cost concerns, and a reliability spike.
+- **After:** lead with **LLM e2e tests**, then nest **Scenarios**, **CI**, and **Next**. State that CI is **not required**, and make the next step a local spike *run 3 times*.
+
+Nothing is cut. The highlighted words tell the story, and each decision is easy to find.
+
+## Example 9: Feedback adds a requirement
+
+Task `k7f3` is in approval. The user says, "headings look good, but translate the pagination too".
+
+- Treat that as a revision, not acceptance: `specdev task advance k7f3 --to fix`. A review/approval → fix move does not consume a repair attempt.
+- Add the pagination step with `task edit`. If it touches new paths, run `specdev task scope k7f3 add <paths>... --reason "pagination labels"` before editing them.
+- Replace stale Findings or Review prose instead of appending a paragraph per round.
+- Verify, review, return to approval, and show the result again.
+
+## Example 10: Batch acceptance before the PR commit
+
+Tasks `k7f3`, `a2b3`, and `c4d5` are in approval. Present one string naming all three: `Accepted k7f3, a2b3, c4d5: new app icon; counter links open the filtered list; abbreviations expand on hover.` A clear yes confirms that exact batch.
+
+Preview every task before closing any:
+
+```sh
+specdev task done k7f3 a2b3 c4d5 --approval "Accepted k7f3, a2b3, c4d5: new app icon; counter links open the filtered list; abbreviations expand on hover." --dry-run
 ```
 
-Nothing was cut, but it reads better: the highlighted words alone tell the story, and the CI decision can be found without reading the whole note.
+The preview reports that `a2b3` still has its `zh-CN mobile layout` Manual check. Ask once: "Did you check the zh-CN mobile layout, or waive it?" If the user says "skip it", add `— waived by user: "skip it"` with `task edit`, tick that Manual check, then close the batch.
 
-## Example 3: Compression
-
-**Before compression** (all remarks resolved):
-
-```md
-## Data Pipeline
-
-We need to import CSV files from the legacy system.
-
-^^^ What format are the CSV files in?
-&&& Addressed: standard RFC 4180 CSV with UTF-8 encoding, semicolon
-delimiters, and a header row.
-
-The import runs nightly.
-
-^^^ Should we validate before or after import?
-&&& Addressed: validate before import. Reject the entire batch if any row
-fails validation, and log the failing rows for manual review.
-
-^^^ How do we handle duplicates?
-&&& Addressed: upsert on a composite key of (source_id, timestamp). Existing
-records get updated; new records get inserted.
+```sh
+specdev task tick a2b3 "Manual checks" 1
+specdev task done k7f3 a2b3 c4d5 --approval "Accepted k7f3, a2b3, c4d5: new app icon; counter links open the filtered list; abbreviations expand on hover."
+specdev check
 ```
 
-**After compression** (user requested "compress this spec"):
+Tell the user the worktree passes the repo's checks and is ready for them to commit. Specdev does not commit, merge, or deploy.
 
-```md
-## Data Pipeline
+## Example 11: A required check fails after it looked done
 
-Import CSV files from the legacy system. Files use standard RFC 4180 format
-with UTF-8 encoding, semicolon delimiters, and a header row.
+A focused test passed, but the full Acceptance command `cargo test --workspace --all-features` fails in verify.
 
-The import runs nightly. Validation happens before import: reject the entire
-batch if any row fails, and log failing rows for manual review. Handle
-duplicates via upsert on composite key (source_id, timestamp). Existing
-records are updated; new records are inserted.
-```
+- Run `specdev task advance k7f3 --to fix`; verify → fix counts as a repair attempt.
+- Fix the failure, rerun the *full* command, then tick it.
+- If the repair budget is exhausted, the task becomes blocked. Stop and let the user decide its next move.
+- If the repo's default Acceptance omitted the command, add it to `[acceptance] default` in `specdev.toml` when that config change is in scope.
 
-The dialogue is gone. The decisions remain as clear prose.
+## Example 12: A defect found after close
 
-## Example 4: Partial compression
+Task `k7f3` is done and the user reports a broken sitemap link. Don't reopen it.
 
-**Before compression** (one remark still open):
+- Create a follow-up with `specdev task new "Fix the sitemap link" --kind bug --source "user report"`.
+- Read the new task's version, then run `specdev task link <new-id> depends k7f3 --version N`.
+- Keep the original task done; the follow-up owns the repair and its acceptance.
 
-```md
-## API Design
+## Example 13: Checking a spec change
 
-^^^ REST or GraphQL?
-&&& Addressed: REST. The API surface is small and well-defined. GraphQL
-adds complexity we don't need.
+A task rewrites login behavior in `specs/auth.md`. Text searches cannot prove the design is right.
 
-^^^ Should the API be versioned?
-&&& Addressed: yes, URL-based versioning (/v1/, /v2/).
+- **Bad Acceptance:** `grep` for `httpOnly`, `revoke`, and the absence of `JWT`.
+- **Good Acceptance:** `specdev check` plus the repo's real checks.
+- **Manual checks:** `specs/auth.md`, sessions: logins use `httpOnly` session cookies and JWT is gone; `specs/auth.md`, logout: logout revokes the session on the server.
 
-^^^ What about rate limiting?
-```
+Each Manual check names where to look and what must be true. A person checks the meaning; the commands check the repository.
 
-**After compression:**
+## Example 14: Snippets, not implementation
 
-```md
-## API Design
+A task adds a rate limiter. Don't paste the function body and its tests into the body.
 
-REST API with URL-based versioning (/v1/, /v2/). The API surface is small
-and well-defined, so GraphQL is not needed.
+- Record the decision: a token-bucket `Limiter`, one per client.
+- If useful, record only the type and signature: `pub struct Limiter { rate: f64, burst: f64, last: Instant }` and `pub fn allow(&mut self, now: Instant) -> bool;`.
+- Describe tests in one line each: a full bucket allows `burst` calls and then rejects; tokens refill at `rate` and never exceed `burst`.
 
-^^^ What about rate limiting?
-```
-
-The resolved dialogue is compressed. The open question stays as `^^^`.
-
-## Example 5: Routing a cluttered ctx.md
-
-The most common failure mode: an agent dumps scope, deferred items, roadmap
-pointers, and gotchas into `ctx.md`. The fix is **not** to rewrite the prose —
-it is to route each piece to its right home.
-
-**Before** (cluttered `ctx.md`):
-
-```md
-Active task: **portal overview page (v1)** — implementation not started.
-Roadmap pointer: this supersedes/absorbs the dashboard part of v1.8 in
-`specs/roadmap.md`.
-
-Scope:
-1. PriceTicker on / — reuse `latest_price_snapshots("usd")`.
-2. Trending-entities table — top entities in a 7-day window anchored to the
-   latest record's `publication_date`, not wall-clock "now".
-
-Deferred, own follow-up discussions:
-
-- LLM-generated daily content — how to form the LLM's context needs a
-  dedicated discussion before any subcommand is designed.
-- Charts — deferred; v1 uses tables instead.
-
-v1.9 (calendar/daily-digest page) remains separately unstarted.
-
-## SurrealDB quirks
-
-- `FETCH in` silently fails on relation tables — use `in.field AS alias`
-- Case-insensitive search: `string::lowercase(field) CONTAINS $query`
-```
-
-**After** — content routed to its home:
-
-`specs/ctx.md` (only the current task, as a checkbox plan):
-
-```md
-# Current Task Context: portal overview page (v1)
-State: in progress
-
-## Plan
-- [ ] PriceTicker on / — reuse `latest_price_snapshots("usd")`
-- [ ] Trending-entities table — 7-day window anchored to latest publication_date
-
-## Context
-Need a date-bounded variant of top_entity_summaries (repository.rs). Window
-anchors to the latest record's publication_date, not wall-clock now.
-
-## Next
-Implement the trending-entities query.
-```
-
-`specs/roadmap.md` (committed future direction):
-
-```md
-- v1.9 calendar/daily-digest page (separate, not yet started)
-```
-
-`specs/ideas.md` (uncommitted possibilities):
-
-```md
-- LLM-generated daily content: needs a discussion on how to form the LLM's
-  context before designing a wisdom subcommand.
-- Charts: deferred for v1 (tables instead); revisit rendering approach if back
-  in scope.
-```
-
-`specs/overview.md` → Gotchas / Knowledge:
-
-```md
-## Gotchas / Knowledge
-
-### SurrealDB
-- `FETCH in` silently fails on relation tables — use `in.field AS alias`.
-- Case-insensitive search: `string::lowercase(field) CONTAINS $query`.
-```
-
-Nothing was lost. Everything went where it belongs, and `ctx.md` is now narrow
-enough that any agent can resume the task in one read.
-
-## Example 6: Small task, immediate approval
-
-Task 0007 changes one caption string. Acceptance holds the repo's hook commands; there are no Manual checks.
-
-1. `task new caption-parens`, `task scope 7 add src/components/caption.rs --reason "the literal"`, write Plan, Acceptance, Summary. User: "go".
-2. `advance 7` (ready), `advance 7` (implement), edit, tick Plan, run Acceptance and tick, write one Review line, then `advance 7 --to approval` — one call walks verify and review, checking each gate.
-3. Agent: "Caption now reads `… (circles scaled linearly by radius)`. Checks pass. To accept, confirm: `Accepted 0007: caption shows (circles scaled linearly by radius).`"
-4. User: "looks good".
-5. `specdev task done 7 --approval "Accepted 0007: caption shows (circles scaled linearly by radius)."`, point `ctx.md` at the next task. No further questions.
-
-## Example 7: Feedback adds a requirement
-
-Task 0008 is in approval. User: "headings look good, but translate the pagination too".
-
-- That is a revision, not acceptance. `advance 8 --to fix` (logged as a revision; it doesn't use the repair budget).
-- Add a Plan step for pagination; if it touches new files, `task scope 8 add <paths>... --reason "pagination labels"`.
-- Replace the Findings/Review paragraphs with the current state; don't add a new paragraph per round.
-- Verify, review, approval, show the user again.
-
-## Example 8: Batch acceptance and closing before the PR commit
-
-Tasks 0009, 0011, and 0013 are in approval. Agent: "0009 icon, 0011 counter links, 0013 abbreviations are ready. To accept, confirm: `Accepted 0009, 0011, 0013: new app icon; counter links open the filtered list; abbreviations expand on hover.`" User: "all three look good".
-
-1. `specdev task done 9 11 13 --dry-run` → shows any blocker per task. 0011 has a Manual check left: "zh-CN mobile layout".
-2. Agent asks once: "0011 still has the zh-CN mobile check — did you look, or waive it?" User: "skip it".
-3. Tick: `- [x] zh-CN mobile layout — waived by user: "skip it"`.
-4. `specdev task done 9 11 13 --approval "Accepted 0009, 0011, 0013: new app icon; counter links open the filtered list; abbreviations expand on hover."`. Reconcile `ctx.md`.
-5. Agent: "Closed 0009, 0011, 0013. Worktree passes `specdev check` and the hooks; ready for you to commit." The user commits (version bump included), merges, deploys.
-
-## Example 9: A required check fails after it looked done
-
-Task 0010 is in verify. The focused tests passed, but the repo's hook command `cargo test --workspace --all-features` fails.
-
-- `advance 10 --to fix` from verify counts as a repair attempt. Fix, rerun the *full* command, tick, continue.
-- Add the full command to Acceptance (and to `[acceptance] default` in `specdev.toml`) so the next task runs it.
-
-## Example 10: Defect found after a task closed
-
-0012 is in `tasks/done/`; the user reports a broken sitemap link.
-
-- Don't reopen 0012. `task new sitemap-link-fix`, `task set 15 depends 0012-seo-audit-fixes`, `task set 15 source "user report: broken sitemap link"`.
-- The history of 0012 stays intact; the fix is its own task.
-
-## Example 11: Checking a spec change
-
-Task 0016 rewrites the login design in `specs/auth.md`.
-
-**Before** (text searches that pass even if the design is wrong):
-
-```md
-## Acceptance
-
-- [ ] `grep -n 'httpOnly' specs/auth.md`
-- [ ] `grep -n 'revoke' specs/auth.md`
-- [ ] `! grep -n 'JWT' specs/auth.md`
-- [ ] `specdev check`
-```
-
-**After** (the tool checks the file, a person checks the meaning):
-
-```md
-## Acceptance
-
-- [ ] `specdev check`
-
-## Manual checks
-
-- [ ] `specs/auth.md`, sessions: logins use `httpOnly` session cookies, and JWT is gone
-- [ ] `specs/auth.md`, logout: logout revokes the session on the server
-```
-
-Each Manual check names where to look and what must be true, so the user can confirm it in one read.
-
-## Example 12: Snippets, not implementation
-
-Task 0017 adds a rate limiter.
-
-**Bad** (the implementation and its tests are pasted into the spec):
-
-````md
-## Plan
-
-- [ ] Add the limiter:
-
-```rust
-pub fn allow(&mut self, now: Instant) -> bool {
-    let elapsed = now.duration_since(self.last).as_secs_f64();
-    self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
-    self.last = now;
-    if self.tokens < 1.0 {
-        return false;
-    }
-    self.tokens -= 1.0;
-    true
-}
-
-#[test]
-fn rejects_when_empty() {
-    let now = Instant::now();
-    let mut limiter = Limiter::new(1.0, 1.0, now);
-    assert!(limiter.allow(now));
-    assert!(!limiter.allow(now));
-}
-```
-````
-
-**Good** (the decisions, a type, and a signature):
-
-````md
-## Plan
-
-- [ ] Add a token-bucket `Limiter`, one per client:
-
-```rust
-pub struct Limiter { rate: f64, burst: f64, tokens: f64, last: Instant }
-pub fn allow(&mut self, now: Instant) -> bool;
-```
-
-- [ ] Test: a full bucket allows `burst` calls, then rejects
-- [ ] Test: tokens refill at `rate` and never exceed `burst`
-````
-
-The reviewer sees the design at a glance, and the code exists in one place: the repo.
+The reviewer sees the design at a glance, and the implementation exists in one place: the repo.

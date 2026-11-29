@@ -174,7 +174,11 @@ async fn serve() -> Result<()> {
         store: Store::default(),
         database: database.clone(),
         mail: Arc::new(SurrealMail::new(database.clone())),
+        projects: Arc::new(crate::project::SurrealProjects::new(database.clone())),
         tasks: Arc::new(SurrealTasks::new(database)),
+        ensured_projects: Arc::new(tokio::sync::Mutex::new(
+            std::collections::HashSet::new(),
+        )),
         events,
         started,
         shutdown: shutdown.clone(),

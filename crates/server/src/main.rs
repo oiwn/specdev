@@ -4,6 +4,7 @@ mod decide;
 mod events;
 mod http;
 mod mail;
+mod project;
 mod server;
 mod store;
 mod task;

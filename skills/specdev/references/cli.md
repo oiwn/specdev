@@ -4,27 +4,31 @@ Every command and flag of the `specdev` CLI, for agents. `SKILL.md` says when to
 
 ## Conventions
 
-- Run every command from the project root (the directory holding `specs/` and `specdev.toml`).
-- `--format text|json|toon` works on every command; default `text`. Use `json` or `toon` when you parse the output. `init` and `skill` accept only `text`.
+- Run every command from the project root (the directory holding `specs/` and `specdev.toml`). Tasks and the caller's project identity use that root's trusted slug; mail addresses qualify names with a project slug.
+- Stored tasks, projects, and mail need a running `specdev-server` and a configured SurrealDB store. Start the server with `specdev service start`; apply the schema as described in `docs/server.md`.
+- `--format text|json|toon` works on every command; default `text`. Use `json` or `toon` when you parse the output. `init`, `skill`, and `tui` accept only `text`.
 - Exit codes: `0` success; `1` error, refusal, or `check`/`fmt --check` failure. Errors go to stderr as `error: …`.
-- Task ids accept the full id (`0007-status-freshness`), the number (`7` or `0007`), or the slug (`status-freshness`).
-- Commands that write task or track files (`task` subcommands except `list`, `show`, and `done --dry-run`; `track new` and `track checkpoint`; `fmt` without `--check`) wait for each other through a lock on `specs/tasks/`, so several agents in one project folder can run them at once. Every rewrite replaces the file in one step; nobody sees half a file.
-- specdev never runs project commands (tests, builds, lints), never writes to git, and never launches agents. You run the commands; specdev checks the ticked boxes.
+- Task ids are four lowercase base32 characters (`a-z2-7`), such as `k7f3`, unique within one project. Project slugs are 1–32 lowercase letters, digits, or hyphens, without edge hyphens. Mail ids are `t` or `m` plus five base32 characters.
+- `task --as <name>` names the actor; otherwise `SPECDEV_AGENT`, otherwise `operator`. Every `msg` command needs `--as <name>` or `SPECDEV_AGENT`; there is no default. Names match `[a-z0-9-]{1,32}`.
+- Writes that name a version refuse a stale one with the current version. Re-read with `task show`, then retry; never guess. `task edit` and `tick` retry once after a write conflict by re-reading and reapplying the exact change.
+- specdev never runs project commands (tests, builds, lints), never writes to git, and never launches agents. The herdr workspace commands are the documented exception; you run the project checks yourself.
 
 ## Setup and skill
 
-- `specdev init [-y]` — creates the missing scaffold: `specs/` (overview, ctx, roadmap, ideas, cleanup, `tasks/`, `tasks/done/`), `specdev.toml`, root `CHANGELOG.md` and `AGENTS.md` (adds the managed specdev section once). Existing files are kept; safe to re-run. In a git root it asks whether to trust the project for `specdev-server` (`~/.specdev/trusted.toml`); without a terminal it prints a hint instead. `-y` trusts without asking: never pass it unless the user tells you to.
+- `specdev init [-y|--yes] [--slug <SLUG>]` — creates missing scaffold files: `specs/` (overview, ctx, roadmap, ideas, cleanup), `specdev.toml`, root `CHANGELOG.md`, and the managed specdev section in `AGENTS.md`. It creates no task directory and no task files. Existing files are kept; safe to re-run. In a git root it offers to trust the project for `specdev-server` (`~/.specdev/trusted.toml`); without a terminal it prints a hint instead. `--slug` sets or changes the stored project identity; invalid slugs are refused. `-y` trusts without asking: never pass it unless the user tells you to.
 - `specdev skill install [--local]` — installs the bundled skills (this one, `decide`, `code-health`, and with the default `herdr` feature `orchestrator`, `crew`, `workspace`). `--local` installs into the project's `.agents/skills/`; without it, globally. Overwrites installed files with the bundled version. With `--local` in a git repository, it also adds specdev's exceptions to `.agents/.gitignore` when that file ignores the installed skills (a `# BEGIN specdev` block specdev owns); the rest of the file stays as it is.
 - `specdev skill update` — after the CLI is upgraded, brings the bundled skills to its version in each scope where any of them is installed (`~/.agents/skills/` and the project's `.agents/skills/`), and reports each skill as `skill install` does; any other scope is `not installed, skipped`. Writes only the bundled skills: other skills in those folders, and other files inside a bundled skill's folder, stay as they are. Sees to the project's `.agents/.gitignore` as `skill install --local` does.
 - `specdev skill check` — reports whether each installed skill is current, stale (older specdev), or modified. Fix with `specdev skill update`; never hand-edit an installed skill. `specdev check` says the same for the project's local skill (`skill-stale`).
 
 ## Inspecting specs
 
-- `specdev check [--staged] [--verbose]` — validates task files and their logs, `_index.md`, scope, ctx, tracks (`track-section`: a missing `## Goal`, `## Units`, or `## Checkpoints`), size limits, formatting, and the local skill. Errors exit 1, warnings don't. `--staged` checks only staged files against the scope, as warnings (pre-commit hook use). `--verbose` lists every size warning instead of summarizing those for unchanged files. Run it once per logical step, not after every state command.
-- `specdev status` — health summary: open remarks, ctx progress, open tracks with their current unit, whether `specdev-server` is up, ctx warnings, archive nudge (a nudge means ask the user, not archive).
-- `specdev scan` — `^^^` remarks across `specs/`, open task files, and open tracks, open vs resolved (`&&&` answered).
+- `specdev check [--verbose]` — validates local spec, track, quality, and formatting rules, plus the local skill. Errors exit 1; warnings do not. `--verbose` lists every size warning instead of summarizing those for unchanged files. Run it once per logical step, not after every state command.
+- With the server up, `check` also compares git changes with the in-progress stored task's scope and baseline, checks `ctx.md` task references, and checks remarks in stored bodies. If the store cannot be reached, it warns `store-unreachable` and skips those store checks; the local checks still run.
+- `specdev status` — health summary: open remarks, ctx progress, open tracks with their current unit, whether `specdev-server` is up, ctx warnings, and an archive nudge (a nudge means ask the user, not archive).
+- `specdev scan` — `^^^` remarks across top-level `specs/*.md` and open tracks, open versus resolved (`&&&` answered). Stored task remarks are checked by `specdev check` with the server up.
 - `specdev list [--stats]` — spec files with header and size. `--stats` adds headings, checkboxes, remarks, words, code blocks, and tables per file.
-- `specdev fmt [FILES...] [--check]` — normalizes Markdown in `specs/*.md`, open task files, and open tracks: joins hard-wrapped paragraphs, `-` bullets, one blank line around headings. Code, tables, links, and `^^^`/`&&&` lines stay as written. Explicit FILES must be inside that set; anything else is refused before any write. `--check` writes nothing and exits 1 if a file would change.
+- `specdev fmt [FILES...] [--check]` — normalizes Markdown in `specs/*.md` and open tracks: joins hard-wrapped paragraphs, `-` bullets, and one blank line around headings. Code, tables, links, and `^^^`/`&&&` lines stay as written. Explicit FILES must be inside that set; anything else is refused before any write. `--check` writes nothing and exits 1 if a file would change.
+- `specdev tui` — opens the interactive spec, track, and stored-task viewer. It takes no flags and requires text output.
 
 ## Tracks
 
@@ -37,64 +41,87 @@ A track is `specs/tracks/<slug>.md`: plain Markdown you edit, open while the fil
 
 ## Tasks
 
-A task file is `specs/tasks/<id>.md`: frontmatter and `## Log` are owned by specdev, the body is yours. Statuses: draft, ready, in-progress (stages implement, verify, review, fix), approval, done, blocked. Every state command checks the task before and after and refuses ("refused: this change would make `specdev check` fail") rather than leave it broken.
+A stored task has command-owned fields and one Markdown body in SurrealDB. There is no task file, frontmatter, `## Log`, index, or archive directory. Every task command needs the server. `specdev issue` is a hidden alias for `specdev task` for one release; use `task`.
 
-- `specdev task new <slug>` — creates a draft with the next free number and the sections from `specdev.toml` (Acceptance pre-filled with the project defaults), then regenerates `_index.md`. Slug: lowercase letters, digits, single dashes. Only when the user asks for a task.
-- `specdev task list` — open tasks in queue order: in progress and approval, ready, draft, blocked.
-- `specdev task show <id>` — state, Plan and Acceptance progress, log, and the next step.
-- `specdev task index` — regenerates `specs/tasks/_index.md` (fixes `index-stale`).
-- `specdev task set <id> <field> <value>` — sets `source`, `depends` (comma-separated task ids), `grade` (a name from `[quality.grade.*]`), or a configured extra field. `""` clears. Logged.
-- `specdev task scope <id> add <PATHS...> --reason "…"` — adds files, directories, or globs to the scope; several paths in one call. Free in draft, logged as an expansion after approval. Paths can't contain `, ` or ` — `.
-- `specdev task scope <id> rm <path> [--reason "…"]` — drops one scope entry, logged.
-- `specdev task approve <id> --note "<confirmed string>"` — records the user's approval of a draft, in their words. Required before leaving draft. Only after the user confirmed the string.
-- `specdev task advance <id> [--to <target>]` — moves to the next status or stage. Without `--to`: draft → ready → implement → verify → review → approval; fix → verify. `--to` takes `draft`, `ready`, `approval`, or a stage (`implement`, `verify`, `review`, `fix`); a later stage is walked step by step with every gate checked, and nothing is written if a gate fails. Never walks out of draft. Required from approval and blocked.
-  - Gates: draft → ready needs no open `^^^` and a recorded approval; ready → implement needs no other task in progress or approval; implement → verify needs every Plan box ticked; verify → review needs every Acceptance box ticked; review → approval needs `## Review`. Entering fix past `max_attempts` blocks the task instead (exit 0 with a note).
-- `specdev task block <id> --reason "…"` — blocks from any open status for a real obstacle (not for waiting on review or merge). The user decides where it goes next with `advance --to`.
-- `specdev task drop <ids...> --reason "…" [--dry-run]` — closes tasks that won't be done (superseded, duplicate, out of date) from any open status, blocked included: logs `dropped: <reason>`, sets status `dropped`, moves each file to `specs/tasks/done/`, regenerates `_index.md` (listed under Dropped). No gates and no `CHANGELOG.md` entry. All tasks are checked before any is written. Run it only when the user decided to drop the task; never block a task as a stand-in.
-- `specdev task done <ids...> [--approval "<confirmed string>"] [--dry-run]` — closes accepted tasks from approval. With `--approval`, a task still in `ready` or in-progress first walks to approval with every gate checked and every step logged, as `advance --to approval` does; without it, only tasks in approval close, and draft and blocked never walk. Then it logs the approval, moves each file to `specs/tasks/done/`, writes a dated `CHANGELOG.md` entry from its `## Summary`, regenerates `_index.md`. All tasks are checked before any is written. Refused while `## Manual checks` has unticked boxes or `## Summary` is missing. `--dry-run` shows what would close, or why not, and writes nothing. Never touches git.
+The body has no title or metadata block. `task new` creates the configured required sections and fills `## Acceptance` from `[acceptance] default`. Body edits are refused if they break `[task] required_sections` or `[task] optional_sections`, contain YAML frontmatter or a `# Task:` title, or exceed 65,536 characters. Required sections default to `## Plan` and `## Acceptance`; the default optional sections are `## Summary`, `## Manual checks`, `## Context`, `## Findings`, `## Review`, and `## Spec updates`.
+
+- Kinds: `bug`, `feature`, `chore`, `research`, `maintenance`.
+- Statuses: `draft`, `ready`, `in-progress`, `approval`, `done`, `blocked`, `dropped`. Only `in-progress` has a stage: `implement`, `verify`, `review`, or `fix`.
+- Priorities: `p0`, `p1`, `p2`, `p3`; `new` defaults to `p2`. Risks: `safe`, `needs-approval`, `destructive`; `new` defaults to `safe`.
+- A malformed id or an id outside the current project is `not found`. Labels and assignees use the same name shape as agents. Titles are nonempty and at most 200 characters.
+
+### Reading and writing a task
+
+- `specdev task new "<TITLE>" --kind <K> [--priority <P>] [--risk <R>] [--label <L>]... [--parent <ID>] [--source <S>] [--scope <PATH>]... [--body <TEXT> | --body-file <PATH|->]` — creates a draft at version 1 and prints `<ID> created: <title>`. Without a body flag it uses the project template; `--body-file -` reads stdin. The two body flags conflict. A parent must have a valid task id shape. Create a task only when the user asks.
+- `specdev task show <ID> [--field <NAME>]...` — prints the header, version, links, and stored body, or only the named field values. Unknown field names are refused.
+- `specdev task list [--status <S>] [--kind <K>] [--priority <P>] [--label <L>] [--assignee <A>]` — one line per matching task, newest change first. Filters combine with AND; invalid enum values or malformed label/assignee filters are refused.
+- `specdev task edit <ID> --version <N> (--old <TEXT> --new <TEXT>)...` — applies ordered exact-match replacements to the body. Each pair needs one nonempty `--old` that matches exactly once in the text produced by the preceding pairs; unmatched or duplicate text is refused. The result must satisfy the body contract, and the version must still be current.
+- `specdev task tick <ID> <SECTION> <N> [--undo]` — ticks or unticks the 1-based checkbox in `## <SECTION>`, preserving every other byte. A missing section, index `0`, or an index past the section's checkboxes is refused. No version flag is needed.
+- `specdev task set <ID> --version <N> [--title <T>] [--kind <K>] [--priority <P>] [--risk <R>] [--label <L>]... [--assignee <A>] [--parent <ID>] [--source <S>] [--body <TEXT>]` — patches only the supplied fields. Repeated `--label` values replace the label list; `--body` replaces the complete body and must satisfy the body contract. An empty patch, invalid field value, or stale version is refused. Scope has its own command.
+- `specdev task comment <ID> [--kind <comment|report|review|approval|remark>] [--body <TEXT>]` — appends a comment-like event; the default kind is `comment`. The body comes from `--body` or stdin, must not be blank, and is limited to 4,000 characters. A terminal with no `--body` refuses to wait for input. No version is needed.
+- `specdev task link <ID> <blocks|depends|relates|duplicates> <OTHER> --version <N> [--remove]` — adds or removes a directed relationship between two tasks in the same project. Self-links, unknown tasks, duplicate existing links, and stale versions are refused.
+- `specdev task log <ID>` — the task history, one compact line per event, oldest first.
+- `specdev task brief <ID> [--last <N>]` — the task, links, and recent comment-like events a worker needs. `--last` limits the comments in text output; read this first when handed a task id.
+
+### Scope, approval, and movement
+
+- `specdev task approve <ID> --note "<CONFIRMED STRING>"` — records the user's exact draft approval. Only a draft can be approved; a later approval replaces the earlier note. The note must be one nonempty line of at most 4,000 characters. Record only a string the user actually confirmed.
+- `specdev task scope <ID> add <PATH>... --reason "<WHY>"` — adds project-relative paths to an open task's scope. Existing additions are skipped.
+- `specdev task scope <ID> rm <PATH>... --reason "<WHY>"` — removes paths from an open task's scope; every removal must already be present. Paths must be relative, at most 512 characters, and cannot contain `, ` or ` — `. Reasons must be one nonempty line of at most 4,000 characters. Done, dropped, and blocked tasks refuse scope changes.
+- `specdev task advance <ID> [--to <TARGET>]` — takes the next happy-path step, makes a direct legal move, or walks forward through later happy-path positions. Targets are `draft`, `ready`, `approval`, `implement`, `verify`, `review`, and `fix`; a stage may also be written in full as `in-progress/<stage>`. Bare `in-progress` is invalid. `blocked`, `done`, and `dropped` are decisions made by `block`, `done`, and `drop`, not by `advance`.
+  - Without `--to`: draft → ready → in-progress/implement → verify → review → approval; fix → verify. Approval, blocked, done, and dropped have no default next step.
+  - A forward walk checks and logs every step. A failed gate writes none of that step; earlier successful steps remain. It works from `ready` or an in-progress stage, never out of draft, and never chooses a decision branch such as verify → fix.
+  - Draft → ready needs recorded approval and no open `^^^` remarks. Implement → verify needs every Plan box ticked. Verify → review needs every Acceptance box ticked. Review → approval needs prose in `## Review`.
+  - The server refuses illegal moves and a second in-progress task in the same project; tasks in approval do not hold that slot. Only verify → fix counts as a repair attempt. Past `[pipeline] max_attempts`, the server blocks the task instead of moving to fix and the command exits 0 with an explanatory note.
+  - From blocked, the user chooses `--to draft`, `--to ready`, or an in-progress stage. From approval, use `--to fix` for a revision or `done` to accept the result.
+- `specdev task block <ID> --reason "<WHY>"` — blocks an open task for a real obstacle. The reason must be one nonempty line of at most 4,000 characters. Waiting for review, acceptance, merge, or deploy is not a blocker. Done, dropped, and already-blocked tasks refuse another block.
+- `specdev task drop <ID>... --reason "<WHY>" [--dry-run]` — marks work that will not be done as dropped, with no CHANGELOG entry. Works from any open status or blocked; done and dropped tasks are refused. Duplicate ids are refused. Every task is checked before any is written. The reason follows the same single-line limit. Run it only when the user decided to drop the work.
+- `specdev task done <ID>... --approval "<CONFIRMED STRING>" [--dry-run]` — records acceptance, closes tasks in the store, and writes one CHANGELOG entry per task from its one-line `## Summary`. The approval is required and follows the same single-line limit. Ready and in-progress tasks first walk to approval with every gate checked; draft, blocked, and dropped tasks are refused. An already-done task is accepted so a missing CHANGELOG entry can be restored. Unticked `## Manual checks`, a missing Summary, duplicate ids, or any failed gate refuses the batch before any close. `--dry-run` shows the planned closes and CHANGELOG update without writing. Never touches git.
+
+## Projects
+
+Stored projects are records keyed by slug in the same SurrealDB store. They are separate from trusted filesystem roots: `specdev init --slug <SLUG>` gives a root its stable project identity, and the server ensures its project record on first use if none exists. Project commands need the server and a trusted caller root; list is global, while show and set can name any stored project.
+
+- `specdev project list` — every stored project, ordered by slug, one line each.
+- `specdev project show [<SLUG>]` — one stored project; the default is the current project's slug. Invalid slugs and unknown projects are refused.
+- `specdev project set [<SLUG>] [--name <NAME>] [--description <TEXT>] [--status <active|paused|archived>] [--remote <URL>]` — patches the supplied metadata on one project; the default is the current project. At least one field is required. Names are nonempty and at most 200 characters, descriptions at most 20,000, and nonempty remotes at most 2,000; `--remote ""` clears it. Invalid slugs, empty patches, invalid values, and unknown projects are refused. The slug itself is immutable.
 
 ## Server commands
 
-Need a running `specdev-server` (the service commands are always built; `--no-default-features` only turns off the herdr workspace). When it isn't running, they exit 1 with the command that starts it (`specdev service start`). Each call sends the current directory so the server knows the project; `stats` and `msg` need the project to be trusted (`specdev init`), and `msg` needs the server's `SURREALDB_*` settings and the schema applied (`surrealkit sync`, see `docs/server.md`).
+The service commands are always built; `--no-default-features` only turns off the herdr workspace. When the server is not running, client commands exit 1 with the command that starts it (`specdev service start`). Each call sends the current directory so the server knows the project.
 
 - `specdev service start` — starts `specdev-server` in the background and waits until it answers; prints version, device, and the log path (`~/.specdev/logs/server.log`). Already running: says so, exit 0. The binary is `SPECDEV_SERVER_BIN`, else the one next to `specdev`, else on `PATH`.
 - `specdev service stop` — asks the server to shut down and waits until its socket is gone. Not running: says so, exit 0. Other projects and agents share the server: stop it only when the user asks.
 - `specdev service status` — server version, model state and device, decide queue, this directory's project, and cache counts (projects, files, functions).
+- `specdev service health` — checks both the server and the remote store; exits non-zero unless both are connected.
 - `specdev stats [PATHS...]` — per-function stats for Rust sources: complexity, nesting, length, first line. Paths are files or directories inside the project, relative to the current directory; no path means the current directory. Directories are walked for `.rs` files, skipping `target/`, dot-directories, and symlinks. The server parses and caches per file; the CLI flags hotspots against `[stats.rust]` in `specdev.toml`. Hotspots and parse errors are findings, not failures; a path outside the project or a missing one is an error.
 - `specdev decide` — reads `{"state": "…", "questions": {…}}` on stdin (boolean, choice, or score questions; 1 to 8 per request) and prints probabilities, the top answer, and confidence per question. A full queue is retried automatically (up to 10 times, 1 s apart). Answers are advisory: they never approve, block, or change anything. See the `decide` skill for the request format.
+- `specdev events reindex` — rebuilds the store's `event` table from the JSONL call logs and reports loaded, skipped, and failed counts. Needs the server and store; it changes no command result or task state.
 
 ## Mailbox
 
-`specdev msg` passes prompts, reports, questions, and answers between agents through the task store; a thread is the mailbox. Every command calls as a named agent: `--as <name>` (`[a-z0-9-]{1,32}`, such as `orch`, `coder`, `coder-2`), or `SPECDEV_AGENT` when the flag is not given. `orch` reads and writes every thread and is the only one who closes them; any other name sees only the threads it is in, and anything else is "not found". Needs the running server, a trusted project, and the store with its schema (`docs/server.md`).
+`specdev msg` passes prompts, reports, questions, and answers between agents through the store. Addresses are `name@slug`; a bare name means the caller's project. A new thread belongs to its recipient's project, and later messages stay there. The project's `orch` reads every thread of its own project and is the only name that can close those threads; participants can read and write their threads from any project. Unknown recipient slugs are refused. A thread's optional task id resolves in the recipient's project.
 
-- `specdev msg send --to <NAME> (--thread <TID> | --subject "<S>" [--task <REF>]) [--kind <K>] [--body "<TEXT>"]` — starts a thread (with `--subject`, and `--task` naming a task id or a track unit), or posts into `--thread`. The recipient joins the thread. Prints `<MID> in <TID>`.
-- `specdev msg reply <MID> [--kind <K>] [--body "<TEXT>"]` — answers the message in its thread, to its sender. Prints `<MID> in <TID>`.
-- `specdev msg show <MID>` — prints the thread header (subject, task, participants, message count), the message line, and the body; marks the message seen.
+- `specdev msg send --to <NAME|NAME@SLUG> (--thread <TID> | --subject "<S>") [--task <ID>] [--kind <K>] [--body "<TEXT>"]` — starts a thread with `--subject`, or posts into `--thread`. `--task` names a task id and requires a new thread; it cannot be used with `--thread`. The recipient joins the thread. Prints `<MID> in <TID>`.
+- `specdev msg reply <MID> [--kind <K>] [--body "<TEXT>"]` — reads the message, then answers it in its thread to its sender. Prints `<MID> in <TID>`.
+- `specdev msg show <MID>` — prints the thread header, the message line, and the body; marks the message seen.
 - `specdev msg thread <TID> [--last <N>]` — prints the header, one line per message (all, or the last N), then the bodies of the messages not seen yet; moves the cursor, so the next call shows only what is new.
-- `specdev msg inbox [--wait <SECS>]` — one line per open thread with unseen messages: `<TID>: 2 new, latest <MID> (<subject>; task <ref>; <other participants>)`, or `nothing new`. `--wait` (0 to 3600) keeps asking once a second until something arrives; use it to block until a reply lands. Your own messages never count as new.
-- `specdev msg close <TID>` — closes the thread. `orch` only.
+- `specdev msg inbox [--wait <SECS>]` — one line per open visible thread with unseen messages: `<TID>: 2 new, latest <MID> (<subject>; task <ref>; <other participants>)`, or `nothing new`. `--wait` defaults to 0, accepts 0–3600 seconds, and keeps asking once a second until something arrives; use it to block until a reply lands. Your own messages never count as new.
+- `specdev msg close <TID>` — closes the thread. Only the `orch` of the project that owns it may close it; a foreign `orch` cannot.
 
-The body comes from `--body` or from stdin (a heredoc or a pipe; trailing whitespace is dropped); a terminal refuses to wait for one. Kinds: `prompt` (default for `send`), `report` (default for `reply`), `question`, `answer`, `note`. A body is at most 2,000 characters; a longer one is refused with a hint to put the long text in a file and send the path. Output is one line per item and one line on success; `--format json|toon` prints the server's records with each message's local time as `time`. When an orchestrator hands you a message id, read it with `msg show`, then answer with `msg reply`.
+The body comes from `--body` or from stdin (a heredoc or a pipe; trailing whitespace is dropped); a terminal refuses to wait for one. Kinds: `prompt` (default for `send`), `report` (default for `reply`), `question`, `answer`, `note`. A body must be nonblank and at most 2,000 characters; a subject must be nonempty and at most 200. Posts to a closed thread, inaccessible or unknown ids, invalid addresses, and unknown task references are refused. Output is one line per item and one line on success; `--format json|toon` prints the server's records with each message's local time as `time`. When an orchestrator hands you a message id, read it with `msg show`, then answer with `msg reply`.
 
-## Issues (tasks in the store)
+## Herdr workspace
 
-`specdev issue` works on tasks kept in the task store, beside the Markdown tasks of `specdev task`. Ids are 4 characters (`k7f3`). The caller is `--as <NAME>`, else `SPECDEV_AGENT`, else `operator`. Needs the running server, a trusted project, and the store with its schema.
+These commands exist only with the default `herdr` feature. They read `.ws.ron`; a missing or invalid workspace file, or a herdr failure, is an error. See the `workspace` skill for the file format.
 
-- `specdev issue new "<TITLE>" --kind <bug|feature|chore|research|maintenance> [--priority p0..p3] [--risk safe|needs-approval|destructive] [--label L]... [--scope PATH]... [--parent ID] [--source S] [--goal T] [--plan T] [--acceptance T]` — prints `<ID> created: <title>`; the task starts as `draft`, version 1.
-- `specdev issue list [--status S] [--kind K] [--priority P] [--label L] [--assignee A]` — one line per task, newest change first.
-- `specdev issue show <ID> [--field NAME]...` — header, metadata (version included), text fields, links; `--field` prints only those values.
-- `specdev issue brief <ID> [--last N]` — what a worker needs: header, goal, plan, acceptance, scope, links, the last N comments. Read this first when handed a task id.
-- `specdev issue set <ID> --version <N> [field flags]` — changes only the fields given (`--label`/`--scope` replace the list); also `--assignee`, `--review`, `--summary`.
-- `specdev issue move <ID> <STATUS>[/<STAGE>] --version <N>` — any status; a stage only with `in-progress`.
-- `specdev issue comment <ID> [--kind comment|report|review|remark|approval] [--body T]` — appends to the timeline (stdin when no `--body`, at most 4,000 characters); no version needed.
-- `specdev issue link <ID> <blocks|relates|duplicates> <OTHER> --version <N> [--remove]`.
-- `specdev issue log <ID>` — the timeline, one line per event.
-
-`set`, `move` and `link` refuse a stale version with `<ID>: stale version 3, current is 5; re-read with issue show`: read the task again, then retry with the current version; never guess it. Text values may start with `-`.
+- `specdev ws up [--no-attach]` — builds the configured workspace in `.ws.ron`'s herdr session, then attaches unless `--no-attach` is given. A live workspace is attached to without rebuilding; a stale one is refused so the user can rebuild it deliberately.
+- `specdev ws down` — closes the workspace, including its panes and processes.
+- `specdev ws status` — shows `.ws.ron` next to the live herdr session, or the configured workspace when herdr is not running.
 
 ## Call log
 
-Every `specdev` call, `specdev-server` request and mail write is appended as one event envelope to `~/.specdev/logs/calls-YYYY-MM.jsonl`: kind, actor, session, project, request id, outcome, duration, a one-line summary, and per-kind `data` (arguments, exit code or HTTP status). Message bodies and `decide` input are logged as their length; other prose arguments in full. The server copies the events into its `event` table; `specdev events reindex` rebuilds it. The operator uses it to study how agents use specdev. It never changes a command's output or exit code. Off with `SPECDEV_CALL_LOG=0` or `[log] calls = false`; that is the user's decision, not yours.
+Every `specdev` call, `specdev-server` request, and mail write is appended as one event envelope to `~/.specdev/logs/calls-YYYY-MM.jsonl`: kind, actor, session, project, request id, outcome, duration, a one-line summary, and per-kind `data` (arguments, exit code or HTTP status). Message bodies and `decide` input are logged as their length; other prose arguments in full. The server copies the events into its `event` table; `specdev events reindex` rebuilds it. The operator uses it to study how agents use specdev. It never changes a command's output or exit code. Off with `SPECDEV_CALL_LOG=0` or `[log] calls = false`; that is the user's decision, not yours.
 
 ## Environment
 
@@ -102,5 +129,5 @@ Every `specdev` call, `specdev-server` request and mail write is appended as one
 - `SPECDEV_SERVER_SOCKET` — the server's socket path (default `$SPECDEV_HOME/specdev-server.sock`).
 - `SPECDEV_SERVER_BIN` — the server binary `service start` runs.
 - `SPECDEV_SESSION` — names the session in the call log; default is the project directory. Also sent to the server.
-- `SPECDEV_AGENT` — the agent's name for `specdev msg` when `--as` is not given.
+- `SPECDEV_AGENT` — the agent's name for `specdev task` and `specdev msg` when `--as` is not given. Mail still refuses a missing name.
 - `SPECDEV_CALL_LOG` — `0` turns the call log off.

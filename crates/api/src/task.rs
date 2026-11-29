@@ -16,6 +16,8 @@ use serde_json::Value;
 pub const MAX_TITLE: usize = 200;
 /// Longest task text field, in characters.
 pub const MAX_TEXT: usize = 20_000;
+/// Longest task body, in characters (64 KiB).
+pub const MAX_BODY: usize = 64 * 1024;
 /// Longest task comment, in characters.
 pub const MAX_COMMENT: usize = 4_000;
 
@@ -35,6 +37,16 @@ pub struct ParseError {
     field: &'static str,
     value: String,
     allowed: String,
+}
+
+impl ParseError {
+    pub(crate) fn new(field: &'static str, value: String, allowed: String) -> Self {
+        Self {
+            field,
+            value,
+            allowed,
+        }
+    }
 }
 
 macro_rules! enum_text {
@@ -173,12 +185,14 @@ enum_text!(Risk, "task risk", {
 #[serde(rename_all = "kebab-case")]
 pub enum LinkKind {
     Blocks,
+    Depends,
     Relates,
     Duplicates,
 }
 
 enum_text!(LinkKind, "task link kind", {
     Blocks => "blocks",
+    Depends => "depends",
     Relates => "relates",
     Duplicates => "duplicates",
 });
@@ -190,6 +204,11 @@ pub enum EventKind {
     Created,
     Set,
     Transition,
+    DraftApproved,
+    Scope,
+    Blocked,
+    Dropped,
+    Accepted,
     Comment,
     Report,
     Review,
@@ -201,6 +220,11 @@ enum_text!(EventKind, "task event kind", {
     Created => "created",
     Set => "set",
     Transition => "transition",
+    DraftApproved => "draft-approved",
+    Scope => "scope",
+    Blocked => "blocked",
+    Dropped => "dropped",
+    Accepted => "accepted",
     Comment => "comment",
     Report => "report",
     Review => "review",
@@ -239,6 +263,9 @@ pub struct Task {
     pub stage: Option<Stage>,
     pub priority: Priority,
     pub risk: Risk,
+    /// The grade assigned to the task's implementation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
@@ -250,17 +277,35 @@ pub struct Task {
     pub source: Option<String>,
     /// Project-relative paths the task may change.
     pub scope: Vec<String>,
-    /// At most [`MAX_TEXT`] characters.
+    /// One Markdown document; at most [`MAX_BODY`] characters.
+    #[serde(default)]
+    pub body: String,
+    /// At most [`MAX_TEXT`] characters. Replaced by body; removed in unit 9.
     pub goal: String,
-    /// At most [`MAX_TEXT`] characters.
+    /// At most [`MAX_TEXT`] characters. Replaced by body; removed in unit 9.
     pub plan: String,
-    /// At most [`MAX_TEXT`] characters.
+    /// At most [`MAX_TEXT`] characters. Replaced by body; removed in unit 9.
     pub acceptance: String,
-    /// At most [`MAX_TEXT`] characters.
+    /// At most [`MAX_TEXT`] characters. Replaced by body; removed in unit 9.
     pub review: String,
-    /// Closing summary; absent when empty.
+    /// Closing summary; absent when empty. Replaced by body; removed in unit 9.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+    /// Number of implementation attempts.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Why the task is blocked; absent unless it is blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    /// The recorded draft approval note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
+    /// Project-relative paths in the approved implementation scope.
+    #[serde(default)]
+    pub approved_scope: Vec<String>,
+    /// Project-relative paths already changed when work started.
+    #[serde(default)]
+    pub baseline: Vec<String>,
     /// Milliseconds since the Unix epoch.
     pub created: i64,
     /// Milliseconds since the Unix epoch.
@@ -316,6 +361,9 @@ pub struct NewTask {
     pub source: Option<String>,
     #[serde(default)]
     pub scope: Vec<String>,
+    /// One Markdown document; at most [`MAX_BODY`] characters.
+    #[serde(default)]
+    pub body: String,
     /// At most [`MAX_TEXT`] characters.
     #[serde(default)]
     pub goal: String,
@@ -360,6 +408,8 @@ pub struct TaskPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<Risk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
@@ -369,6 +419,8 @@ pub struct TaskPatch {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,6 +440,27 @@ pub struct SetRequest {
     pub patch: TaskPatch,
 }
 
+/// `POST /v1/tasks/{id}/approve`: record the draft approval note if `version`
+/// is current.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApproveRequest {
+    pub version: u64,
+    /// At most [`MAX_COMMENT`] characters.
+    pub note: String,
+}
+
+/// `POST /v1/tasks/{id}/scope`: add and remove project-relative paths if
+/// `version` is current, recording why the approved implementation changed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScopeRequest {
+    pub version: u64,
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+    pub reason: String,
+}
+
 /// `POST /v1/tasks/{id}/move`: change status and optionally the active
 /// stage if `version` is current.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -396,6 +469,18 @@ pub struct MoveRequest {
     pub status: Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<Stage>,
+    /// Why the task is being blocked or dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Repair-attempt cap for a verify-to-fix move. Exceeding it blocks the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    /// Project-relative paths already changed when ready work starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Vec<String>>,
+    /// The acceptance quote required for a move to done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept: Option<String>,
 }
 
 /// `POST /v1/tasks/{id}/comment`: append a human-readable event. Only
@@ -456,16 +541,23 @@ mod tests {
             stage: Some(Stage::Implement),
             priority: Priority::P1,
             risk: Risk::NeedsApproval,
+            grade: Some("M".into()),
             labels: vec!["api".into(), "task-store".into()],
             assignee: Some("worker-1".into()),
             parent: Some("a2b3".into()),
             source: Some("specs/tracks/task-store.md".into()),
             scope: vec!["crates/api".into()],
+            body: "# Shared task types\n".into(),
             goal: "One wire format".into(),
             plan: "Add the types and tests.".into(),
             acceptance: "Both crates compile.".into(),
             review: "Pending.".into(),
             summary: "Done.".into(),
+            attempts: 1,
+            blocked_reason: None,
+            approval: Some("Go ahead.".into()),
+            approved_scope: vec!["crates/api".into()],
+            baseline: vec!["Cargo.lock".into()],
             created: 1_700_000_000_000,
             updated: 1_700_000_000_001,
             version: 3,
@@ -478,11 +570,13 @@ mod tests {
             kind: None,
             priority: None,
             risk: None,
+            grade: None,
             labels: None,
             assignee: None,
             parent: None,
             source: None,
             scope: None,
+            body: None,
             goal: None,
             plan: None,
             acceptance: None,
@@ -526,11 +620,47 @@ mod tests {
         bare.assignee = None;
         bare.parent = None;
         bare.source = None;
+        bare.grade = None;
+        bare.blocked_reason = None;
+        bare.approval = None;
         let json = serde_json::to_value(&bare).unwrap();
-        for field in ["summary", "stage", "assignee", "parent", "source"] {
+        for field in [
+            "summary",
+            "stage",
+            "assignee",
+            "parent",
+            "source",
+            "grade",
+            "blocked_reason",
+            "approval",
+        ] {
             assert!(json.get(field).is_none(), "{json}");
         }
         round_trip(&bare);
+    }
+
+    #[test]
+    fn old_task_json_defaults_the_pipeline_fields() {
+        let mut json = serde_json::to_value(task()).unwrap();
+        for field in [
+            "body",
+            "grade",
+            "attempts",
+            "blocked_reason",
+            "approval",
+            "approved_scope",
+            "baseline",
+        ] {
+            json.as_object_mut().unwrap().remove(field);
+        }
+        let old: Task = serde_json::from_value(json).unwrap();
+        assert!(old.body.is_empty());
+        assert!(old.grade.is_none());
+        assert_eq!(old.attempts, 0);
+        assert!(old.blocked_reason.is_none());
+        assert!(old.approval.is_none());
+        assert!(old.approved_scope.is_empty());
+        assert!(old.baseline.is_empty());
     }
 
     #[test]
@@ -544,6 +674,7 @@ mod tests {
             parent: Some("k7f3".into()),
             source: Some("issue-42".into()),
             scope: vec!["src".into()],
+            body: "# Fix it\n".into(),
             goal: "Fix it.".into(),
             plan: "Reproduce first.".into(),
             acceptance: "The test passes.".into(),
@@ -561,11 +692,13 @@ mod tests {
             kind: Some(Kind::Maintenance),
             priority: Some(Priority::P2),
             risk: Some(Risk::Safe),
+            grade: Some("L".into()),
             labels: Some(vec!["new".into()]),
             assignee: Some("worker-2".into()),
             parent: Some("a2b3".into()),
             source: Some("spec".into()),
             scope: Some(vec!["crates/api".into()]),
+            body: Some("# New body\n".into()),
             goal: Some("New goal".into()),
             plan: Some("New plan".into()),
             acceptance: Some("New acceptance".into()),
@@ -579,10 +712,24 @@ mod tests {
                 ..empty_patch()
             },
         });
+        round_trip(&ApproveRequest {
+            version: 3,
+            note: "The draft is ready.".into(),
+        });
+        round_trip(&ScopeRequest {
+            version: 3,
+            add: vec!["crates/api".into()],
+            remove: vec!["src".into()],
+            reason: "The shared contract moved.".into(),
+        });
         round_trip(&MoveRequest {
             version: 3,
-            status: Status::Approval,
-            stage: Some(Stage::Review),
+            status: Status::Done,
+            stage: None,
+            reason: None,
+            max_attempts: Some(2),
+            baseline: Some(vec!["Cargo.lock".into()]),
+            accept: Some("All acceptance criteria pass.".into()),
         });
         round_trip(&CommentRequest {
             kind: EventKind::Report,
@@ -663,6 +810,7 @@ mod tests {
         ]);
         check_enum(&[
             ("blocks", LinkKind::Blocks),
+            ("depends", LinkKind::Depends),
             ("relates", LinkKind::Relates),
             ("duplicates", LinkKind::Duplicates),
         ]);
@@ -670,6 +818,11 @@ mod tests {
             ("created", EventKind::Created),
             ("set", EventKind::Set),
             ("transition", EventKind::Transition),
+            ("draft-approved", EventKind::DraftApproved),
+            ("scope", EventKind::Scope),
+            ("blocked", EventKind::Blocked),
+            ("dropped", EventKind::Dropped),
+            ("accepted", EventKind::Accepted),
             ("comment", EventKind::Comment),
             ("report", EventKind::Report),
             ("review", EventKind::Review),
@@ -710,6 +863,7 @@ mod tests {
         assert!(new.parent.is_none());
         assert!(new.source.is_none());
         assert!(new.scope.is_empty());
+        assert!(new.body.is_empty());
         assert!(new.goal.is_empty());
         assert!(new.plan.is_empty());
         assert!(new.acceptance.is_empty());
@@ -717,7 +871,24 @@ mod tests {
         let query: ListQuery = serde_json::from_str("{}").unwrap();
         assert_eq!(serde_json::to_value(query).unwrap(), serde_json::json!({}));
         let patch: TaskPatch = serde_json::from_str("{}").unwrap();
+        assert!(patch.body.is_none());
+        assert!(patch.grade.is_none());
         assert_eq!(serde_json::to_value(patch).unwrap(), serde_json::json!({}));
+        let approve: ApproveRequest =
+            serde_json::from_str(r#"{"version":1,"note":"Go ahead."}"#).unwrap();
+        assert_eq!(approve.note, "Go ahead.");
+        let scope: ScopeRequest =
+            serde_json::from_str(r#"{"version":1,"reason":"A new boundary."}"#)
+                .unwrap();
+        assert!(scope.add.is_empty());
+        assert!(scope.remove.is_empty());
+        let move_request: MoveRequest =
+            serde_json::from_str(r#"{"version":1,"status":"ready","stage":null}"#)
+                .unwrap();
+        assert!(move_request.reason.is_none());
+        assert!(move_request.max_attempts.is_none());
+        assert!(move_request.baseline.is_none());
+        assert!(move_request.accept.is_none());
         let link: LinkRequest =
             serde_json::from_str(r#"{"version":1,"to":"a2b3","kind":"blocks"}"#)
                 .unwrap();
@@ -748,7 +919,16 @@ mod tests {
         ] {
             assert!(kind.is_comment(), "{kind}");
         }
-        for kind in [EventKind::Created, EventKind::Set, EventKind::Transition] {
+        for kind in [
+            EventKind::Created,
+            EventKind::Set,
+            EventKind::Transition,
+            EventKind::DraftApproved,
+            EventKind::Scope,
+            EventKind::Blocked,
+            EventKind::Dropped,
+            EventKind::Accepted,
+        ] {
             assert!(!kind.is_comment(), "{kind}");
         }
     }

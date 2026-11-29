@@ -1,10 +1,12 @@
-//! The y/n confirmation for delete and quit (port of render::draw_confirm and the confirm keys of the old `App`). Owner: tester (task 0048).
+//! Confirmation for delete, quit, and stored-task advances. Advances also
+//! select among legal targets with the arrow keys.
 //!
 //! The model mounts the popup with a question and umounts it once it is
 //! answered. It pushes the box through attributes
 //! (`ConfirmPopup::attributes` builds them from the `Pending`): `Title` is
-//! the box title, `Text` the question. Only `y`, `n` and Esc answer, and
-//! Ctrl-C and Ctrl-D quit at once; every other key is swallowed, so the
+//! the box title, `Text` the question. `y`, `n` and Esc answer; an advance
+//! also takes Up/Down (or j/k) and Enter. Ctrl-C and Ctrl-D quit at once;
+//! every other key is swallowed, so the
 //! panes behind the box stay put and the question waits. What was asked
 //! stays with the model: `Confirmed` only says how it was answered.
 
@@ -65,6 +67,18 @@ impl ConfirmPopup {
                 format!("delete \"^^^ {}\"?", short(remark_text(original))),
                 "y delete · n or Esc keeps it",
             ),
+            Pending::Advance {
+                from,
+                targets,
+                selected,
+                ..
+            } => (
+                targets.get(*selected).map_or_else(
+                    || "advance? y / n".to_string(),
+                    |to| format!("advance {from} → {to}? y / n"),
+                ),
+                "↑↓/jk target · Enter/y advance · Esc cancels",
+            ),
         }
     }
 }
@@ -72,7 +86,10 @@ impl ConfirmPopup {
 impl Component for ConfirmPopup {
     fn view(&mut self, f: &mut Frame, area: Rect) {
         let theme = &self.theme;
-        let popup = centered(area, 40, 5);
+        let advance = self.title.trim().starts_with("advance ");
+        let width = if advance { 56 } else { 40 };
+        let height = self.question.lines().count() as u16 + 4;
+        let popup = centered(area, width, height);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(theme.dialog)
@@ -94,11 +111,13 @@ impl Component for ConfirmPopup {
         keys.extend(key("n", " no", theme.remark));
         keys.push(Span::raw("   "));
         keys.push(Span::styled("esc cancel", theme.muted));
-        let text = vec![
-            Line::styled(self.question.clone(), theme.heading),
-            Line::raw(""),
-            Line::from(keys),
-        ];
+        let mut text: Vec<Line> = self
+            .question
+            .lines()
+            .map(|line| Line::styled(line.to_string(), theme.heading))
+            .collect();
+        text.push(Line::raw(""));
+        text.push(Line::from(keys));
         f.render_widget(Paragraph::new(text).alignment(Alignment::Center), inner);
     }
 
@@ -135,9 +154,13 @@ impl AppComponent<Msg, NoUserEvent> for ConfirmPopup {
         if let Some(msg) = quit_now(*key) {
             return Some(msg);
         }
+        let advance = self.title.trim().starts_with("advance ");
         match key.code {
             Key::Char('y') => Some(Msg::Confirmed(true)),
             Key::Char('n') | Key::Esc => Some(Msg::Confirmed(false)),
+            Key::Enter if advance => Some(Msg::Confirmed(true)),
+            Key::Up | Key::Char('k') if advance => Some(Msg::AdvanceSelect(-1)),
+            Key::Down | Key::Char('j') if advance => Some(Msg::AdvanceSelect(1)),
             // While the box is open only its keys count: the panes behind
             // it stay put, and the question waits.
             _ => None,
@@ -146,10 +169,11 @@ impl AppComponent<Msg, NoUserEvent> for ConfirmPopup {
 }
 
 /// The box title for what is being asked.
-fn title(pending: &Pending) -> &'static str {
+fn title(pending: &Pending) -> String {
     match pending {
-        Pending::Quit => " quit ",
-        Pending::Delete(..) => " delete remark ",
+        Pending::Quit => " quit ".to_string(),
+        Pending::Delete(..) => " delete remark ".to_string(),
+        Pending::Advance { id, .. } => format!(" advance {id} "),
     }
 }
 
@@ -159,6 +183,25 @@ fn question(pending: &Pending) -> String {
         Pending::Quit => "Quit specdev tui?".to_string(),
         Pending::Delete(_, original) => {
             format!("Delete \"^^^ {}\"?", short(remark_text(original)))
+        }
+        Pending::Advance {
+            from,
+            targets,
+            selected,
+            ..
+        } => {
+            let Some(to) = targets.get(*selected) else {
+                return "No legal advance target".to_string();
+            };
+            let mut lines = vec![format!("{from} → {to}")];
+            lines.extend(targets.iter().enumerate().map(|(index, target)| {
+                if index == *selected {
+                    format!("  > {target}")
+                } else {
+                    format!("    {target}")
+                }
+            }));
+            lines.join("\n")
         }
     }
 }
@@ -282,6 +325,49 @@ mod tests {
                 "y delete · n or Esc keeps it"
             )
         );
+    }
+
+    #[test]
+    fn an_advance_box_shows_the_move_and_its_legal_choices() {
+        let from = "in-progress/verify".parse().unwrap();
+        let targets = vec![
+            "in-progress/review".parse().unwrap(),
+            "in-progress/fix".parse().unwrap(),
+        ];
+        let pending = Pending::Advance {
+            id: "k7f3".into(),
+            version: 3,
+            from,
+            targets,
+            selected: 1,
+        };
+        let mut popup = shown(&pending);
+        assert_eq!(popup.title, " advance k7f3 ");
+        assert_eq!(
+            popup.question,
+            "in-progress/verify → in-progress/fix\n    in-progress/review\n  > in-progress/fix"
+        );
+        assert_eq!(
+            ConfirmPopup::bar(&pending),
+            (
+                "advance in-progress/verify → in-progress/fix? y / n".into(),
+                "↑↓/jk target · Enter/y advance · Esc cancels"
+            )
+        );
+        let (_, rows) = drawn(&mut popup, 80, 20);
+        let all = rows.join("\n");
+        assert!(
+            all.contains("in-progress/verify → in-progress/fix"),
+            "{all}"
+        );
+        assert!(all.contains("> in-progress/fix"), "{all}");
+        assert!(all.contains("in-progress/review"), "{all}");
+        assert_eq!(popup.on(&press(Key::Down)), Some(Msg::AdvanceSelect(1)));
+        assert_eq!(
+            popup.on(&press(Key::Char('k'))),
+            Some(Msg::AdvanceSelect(-1))
+        );
+        assert_eq!(popup.on(&press(Key::Enter)), Some(Msg::Confirmed(true)));
     }
 
     #[test]

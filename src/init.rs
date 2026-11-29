@@ -14,7 +14,7 @@ const OVERVIEW_TEMPLATE: &str = "\
 ## Gotchas / Knowledge
 ";
 
-/// ctx.md always carries this header; the no-task state is header-only, not blank.
+/// ctx.md always carries this header; the initial state is header-only, not blank.
 const CTX_TEMPLATE: &str = "# Current Task Context\n";
 
 const ROADMAP_TEMPLATE: &str = "\
@@ -42,7 +42,7 @@ Code smells, duplication, and refactor notes. Read on demand only — not sessio
 const CHANGELOG_TEMPLATE: &str = "\
 # Changelog
 
-Completed tasks, newest entry at the top, dated. `specdev task done` adds an entry for each finished task file; work done directly in `specs/ctx.md` is moved here once every checkbox in its plan is done. Coexists with any conventional release notes already here.
+Completed tasks, newest entry at the top, dated. `specdev task done` adds an entry for each finished stored task; work done directly in `specs/ctx.md` is moved here once every checkbox in its plan is done. Coexists with any conventional release notes already here.
 
 <!-- Entry template:
 ## YYYY-MM-DD — <task title>
@@ -79,7 +79,7 @@ const SPEC_CORE_FILES: [&str; 5] = [
 
 /// Scaffold `specs/`, then offer to trust this directory for specdev-server.
 /// The trust step runs on every `init`, also when specs/ is complete.
-pub fn run(yes: bool) -> Result<(), Error> {
+pub fn run(yes: bool, slug: Option<&str>) -> Result<(), Error> {
     use std::io::IsTerminal;
     init_at(Path::new("specs"))?;
     let root = crate::trust::project_root()?;
@@ -90,7 +90,17 @@ pub fn run(yes: bool) -> Result<(), Error> {
     } else {
         None
     };
-    crate::trust::offer(&root, &crate::trust::home(), yes, input)?;
+    let outcome =
+        crate::trust::offer(&root, &crate::trust::home(), slug, yes, input)?;
+    if matches!(
+        outcome,
+        crate::trust::Outcome::Added
+            | crate::trust::Outcome::Updated
+            | crate::trust::Outcome::AlreadyTrusted
+    ) {
+        let slug = crate::trust::project_slug(&root)?;
+        crate::project::show_if_running(&slug)?;
+    }
     Ok(())
 }
 
@@ -105,7 +115,6 @@ pub fn init_at(specs_dir: &Path) -> Result<(), Error> {
             && root.join("CHANGELOG.md").exists()
             && agents_has_section(root)
             && root.join(CONFIG_FILE).exists()
-            && specs_dir.join("tasks").join("done").is_dir()
         {
             println!("specs/ already initialized with all core files.");
             return Ok(());
@@ -124,18 +133,8 @@ pub fn init_at(specs_dir: &Path) -> Result<(), Error> {
     write_if_missing(&root.join("CHANGELOG.md"), CHANGELOG_TEMPLATE)?;
     ensure_agents_section(root)?;
     write_if_missing(&root.join(CONFIG_FILE), DEFAULT_TOML)?;
-    ensure_dir(&specs_dir.join("tasks"))?;
-    ensure_dir(&specs_dir.join("tasks").join("done"))?;
 
     println!("Done.");
-    Ok(())
-}
-
-fn ensure_dir(path: &Path) -> Result<(), Error> {
-    if !path.is_dir() {
-        fs::create_dir_all(path)?;
-        println!("  Created {}/", path.display());
-    }
     Ok(())
 }
 
@@ -200,8 +199,7 @@ mod tests {
         }
         assert!(tmp.path().join("CHANGELOG.md").exists());
         assert!(tmp.path().join("AGENTS.md").exists());
-        assert!(specs.join("tasks").is_dir());
-        assert!(specs.join("tasks").join("done").is_dir());
+        assert!(!specs.join("tasks").exists(), "no Markdown task directory");
         let config = fs::read_to_string(tmp.path().join(CONFIG_FILE)).unwrap();
         assert_eq!(config, DEFAULT_TOML);
     }

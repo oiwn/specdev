@@ -238,6 +238,49 @@ fn trusted_project(home: &Path) -> PathBuf {
     root
 }
 
+/// The project routes use the same trusted root as every scoped call, need no
+/// agent header, and validate a patch before naming a missing store.
+#[test]
+fn project_routes_require_a_trusted_root_and_name_a_missing_store() {
+    let home = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    let server = Server::start(home.path());
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let missing = (503, "store_unconfigured");
+    let patch = r#"{"name":"Renamed","status":"paused"}"#;
+
+    let (status, _, reply) = server.call("GET", "/v1/projects", "", "");
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    let other = home.path().join("other");
+    let (status, _, reply) =
+        server.call("GET", "/v1/projects", &for_root(&other), "");
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+
+    let (status, _, reply) =
+        server.call("GET", "/v1/projects", &for_root(&root), "");
+    assert_eq!((status, error_code(&reply)), missing);
+    let (status, _, reply) =
+        server.call("GET", "/v1/projects/other", &for_root(&root), "");
+    assert_eq!((status, error_code(&reply)), missing);
+    let (status, _, reply) =
+        server.call("POST", "/v1/projects/other/set", &for_root(&root), patch);
+    assert_eq!((status, error_code(&reply)), missing);
+
+    let (status, _, reply) =
+        server.call("POST", "/v1/projects/Bad/set", &for_root(&root), patch);
+    assert_eq!((status, error_code(&reply)), (422, "invalid_request"));
+    let (status, _, reply) =
+        server.call("POST", "/v1/projects/other/set", &for_root(&root), "{}");
+    assert_eq!((status, error_code(&reply)), (422, "invalid_request"));
+    let (status, _, reply) = server.call(
+        "POST",
+        "/v1/projects/other/set",
+        &for_root(&root),
+        "{not json",
+    );
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+}
+
 /// The mail routes as far as a server without a store goes: the agent
 /// header, the project, the query, and the body are checked first, then
 /// each route names the missing store. With a store, the routes run the
@@ -392,8 +435,20 @@ fn task_routes_require_a_trusted_root_and_name_a_missing_store() {
             r#"{"version":1,"patch":{"title":"Renamed"}}"#,
         ),
         (
+            "/v1/tasks/a234/approve",
+            r#"{"version":1,"note":"approved"}"#,
+        ),
+        (
+            "/v1/tasks/a234/scope",
+            r#"{"version":1,"add":["src"],"reason":"a new boundary"}"#,
+        ),
+        (
             "/v1/tasks/a234/move",
             r#"{"version":1,"status":"in-progress","stage":"implement"}"#,
+        ),
+        (
+            "/v1/tasks/a234/move",
+            r#"{"version":1,"status":"done","accept":"every criterion passes"}"#,
         ),
         (
             "/v1/tasks/a234/comment",
@@ -787,7 +842,7 @@ fn call_log(home: &Path, count: usize) -> Vec<Value> {
 fn requests_are_events_that_share_the_caller_s_request_and_session() {
     let home = tempfile::TempDir::new().unwrap();
     let server = Server::start(home.path());
-    let headers = "specdev-session: s1\r\nspecdev-request: rm4k7f3a2q9\r\n";
+    let headers = "specdev-session: s1\r\nspecdev-request: rabcdef2345\r\n";
     assert_eq!(server.get("/v1/status", headers).0, 200);
     let (status, _, _) = server.call("POST", "/v1/decide", "", "{not json");
     assert_eq!(status, 400);
@@ -804,7 +859,7 @@ fn requests_are_events_that_share_the_caller_s_request_and_session() {
         json!({"method": "GET", "path": "/v1/status", "status": 200})
     );
     assert_eq!(status_line["session"], "s1");
-    assert_eq!(status_line["request"], "rm4k7f3a2q9");
+    assert_eq!(status_line["request"], "rabcdef2345");
     assert_eq!(status_line["outcome"], "ok");
     assert_eq!(status_line["summary"], "GET /v1/status");
     assert!(status_line["ms"].is_u64());
@@ -839,7 +894,7 @@ fn mail_operations_are_events_that_hold_no_body() {
     let root = trusted_project(home.path());
     let server = Server::start(home.path());
     let headers = format!(
-        "specdev-root: {}\r\nspecdev-agent: orch\r\nspecdev-request: rm4k7f3a2q9\r\nspecdev-session: w3\r\n",
+        "specdev-root: {}\r\nspecdev-agent: orch\r\nspecdev-request: rabcdef2345\r\nspecdev-session: w3\r\n",
         root.display()
     );
     // Without a store every operation fails once its request was checked.
@@ -865,7 +920,7 @@ fn mail_operations_are_events_that_hold_no_body() {
     for event in &log {
         // Every event of a request shares what the request is.
         assert_eq!(event["source"], "server");
-        assert_eq!(event["request"], "rm4k7f3a2q9");
+        assert_eq!(event["request"], "rabcdef2345");
         assert_eq!(event["session"], "w3");
         assert_eq!(event["actor"], "orch");
         assert_eq!(event["project"]["name"], "proj");

@@ -1,7 +1,6 @@
 //! `specdev.toml`: the per-project task contract, pipeline limits, acceptance
 //! defaults, and quality thresholds. Missing file or keys fall back to defaults.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -15,15 +14,9 @@ pub const CONFIG_FILE: &str = "specdev.toml";
 pub const DEFAULT_TOML: &str = r#"# specdev project config.
 
 [task]
-# Sections every task file must have; `task new` creates them.
+# Sections every stored task body must have; `task new` creates them.
 required_sections = ["Plan", "Acceptance"]
 optional_sections = ["Summary", "Manual checks", "Context", "Findings", "Review", "Spec updates"]
-# Project-specific optional frontmatter fields.
-extra_fields = []
-# Tasks are created only when the user asks for one; small fixes are direct
-# edits. While true, working-tree out-of-scope findings are warnings.
-# false restores task-per-small-change and makes out-of-scope an error.
-explicit_only = true
 
 [pipeline]
 # Failed verifies (verify → fix) before a task is blocked; revisions don't count.
@@ -40,32 +33,12 @@ always_allowed = []
 [quality]
 # Threshold violations are warnings; true makes them errors.
 errors = false
-# Flag Markdown tables and ASCII box diagrams in specs/ and task files.
+# Flag Markdown tables and ASCII box diagrams in specs, tracks, and CHANGELOG.md.
 forbid_tables = false
 
-# Per file kind. Keys: max_lines, max_words, max_plan_steps, max_scope.
+# Per file kind. Keys: max_lines, max_words.
 # Omitted keys keep these defaults; 0 turns a limit off.
 # max_words catches soft-wrapped files whose line count stays low.
-[quality.task]
-max_lines = 150
-max_words = 1000
-max_plan_steps = 8
-max_scope = 6
-
-# Optional size grades a task can declare (`specdev task set <id> grade <name>`).
-# Keys set here win; the rest inherit from [quality.task] above; 0 turns a limit off.
-[quality.grade.tiny]
-max_lines = 80
-max_words = 500
-max_plan_steps = 5
-max_scope = 3
-
-[quality.grade.huge]
-max_lines = 300
-max_words = 2500
-max_plan_steps = 12
-max_scope = 12
-
 [quality.track]
 max_lines = 300
 max_words = 3000
@@ -119,6 +92,9 @@ pub struct Config {
     pub stats: Stats,
     pub log: Log,
     pub tui: Tui,
+    /// Removed keys found (and ignored) in the file, e.g. `quality.grade`.
+    #[serde(skip)]
+    pub legacy: Vec<String>,
 }
 
 /// `[tui]`: the `specdev tui` viewer. Colors are names (`yellow`) or
@@ -278,11 +254,6 @@ impl Default for StatsRust {
 pub struct TaskDef {
     pub required_sections: Vec<String>,
     pub optional_sections: Vec<String>,
-    pub extra_fields: Vec<String>,
-    /// Tasks exist only when the user asks for one (#19). While true, a
-    /// working-tree `out-of-scope` finding is a warning, so a small direct
-    /// fix doesn't pressure the agent into creating a task.
-    pub explicit_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -311,15 +282,11 @@ pub struct Quality {
     pub errors: bool,
     /// Flag Markdown tables and ASCII box diagrams.
     pub forbid_tables: bool,
-    pub task: Limits,
     /// Open track files in `specs/tracks/`.
     pub track: Limits,
     pub ctx: Limits,
     pub overview: Limits,
     pub changelog: Limits,
-    /// Size grades (`[quality.grade.<name>]`); unset tasks use `task`.
-    /// A file's table replaces the default of that name; unused names are inert.
-    pub grade: BTreeMap<String, Limits>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -327,8 +294,6 @@ pub struct Quality {
 pub struct Limits {
     pub max_lines: Option<usize>,
     pub max_words: Option<usize>,
-    pub max_plan_steps: Option<usize>,
-    pub max_scope: Option<usize>,
 }
 
 impl Limits {
@@ -336,7 +301,6 @@ impl Limits {
         Self {
             max_lines: Some(max_lines),
             max_words: Some(max_words),
-            ..Self::default()
         }
     }
 
@@ -345,8 +309,6 @@ impl Limits {
         Self {
             max_lines: self.max_lines.or(defaults.max_lines),
             max_words: self.max_words.or(defaults.max_words),
-            max_plan_steps: self.max_plan_steps.or(defaults.max_plan_steps),
-            max_scope: self.max_scope.or(defaults.max_scope),
         }
     }
 }
@@ -358,31 +320,22 @@ impl Limits {
 struct RawQuality {
     errors: bool,
     forbid_tables: bool,
-    task: Limits,
     track: Limits,
     ctx: Limits,
     overview: Limits,
     changelog: Limits,
-    grade: BTreeMap<String, Limits>,
 }
 
 impl From<RawQuality> for Quality {
     fn from(raw: RawQuality) -> Self {
         let d = Quality::default();
-        // Grade tables merge over the defaults by name: a project that
-        // defines none keeps `tiny`/`huge`, and defining one replaces that
-        // name entirely (its keys still inherit from `[quality.task]`).
-        let mut grade = d.grade;
-        grade.extend(raw.grade);
         Self {
             errors: raw.errors,
             forbid_tables: raw.forbid_tables,
-            task: raw.task.or(d.task),
             track: raw.track.or(d.track),
             ctx: raw.ctx.or(d.ctx),
             overview: raw.overview.or(d.overview),
             changelog: raw.changelog.or(d.changelog),
-            grade,
         }
     }
 }
@@ -401,8 +354,6 @@ impl Default for TaskDef {
                 "Review",
                 "Spec updates",
             ]),
-            extra_fields: Vec::new(),
-            explicit_only: true,
         }
     }
 }
@@ -415,41 +366,14 @@ impl Default for Pipeline {
 
 impl Default for Quality {
     fn default() -> Self {
-        let grade = |lines, words, steps, scope: usize| Limits {
-            max_lines: Some(lines),
-            max_words: Some(words),
-            max_plan_steps: Some(steps),
-            max_scope: Some(scope),
-        };
         Self {
             errors: false,
             forbid_tables: false,
-            task: grade(150, 1000, 8, 6),
             track: Limits::size(300, 3000),
             ctx: Limits::size(120, 600),
             overview: Limits::size(200, 1500),
             changelog: Limits::size(400, 3000),
-            grade: BTreeMap::from([
-                ("tiny".to_string(), grade(80, 500, 5, 3)),
-                ("huge".to_string(), grade(300, 2500, 12, 12)),
-            ]),
         }
-    }
-}
-
-impl Quality {
-    /// Effective limits for a task file: the declared grade's keys win,
-    /// the rest inherit from `[quality.task]` (the default grade).
-    pub fn task_limits(&self, grade: Option<&str>) -> Limits {
-        match grade.and_then(|g| self.grade.get(g)) {
-            Some(grade) => grade.clone().or(self.task.clone()),
-            None => self.task.clone(),
-        }
-    }
-
-    /// Configured grade names, sorted for messages.
-    pub fn grade_names(&self) -> Vec<&str> {
-        self.grade.keys().map(String::as_str).collect()
     }
 }
 
@@ -466,14 +390,64 @@ impl Config {
     }
 
     pub fn parse(content: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(content)
+        let mut table: toml::Table = toml::from_str(content)?;
+        let legacy = strip_legacy(&mut table);
+        let mut config: Self = table.try_into()?;
+        config.legacy = legacy;
+        Ok(config)
     }
+}
+
+/// Keys that Markdown task files used, gone since tasks live in the store.
+/// Older `specdev.toml` files still carry them: they are ignored, and
+/// `check` warns so the operator can delete them.
+const LEGACY_KEYS: &[(&str, &str)] = &[
+    ("task", "extra_fields"),
+    ("task", "explicit_only"),
+    ("quality", "task"),
+    ("quality", "grade"),
+];
+
+/// Remove the legacy keys from a parsed `specdev.toml`; returns their
+/// dotted names in file order of `LEGACY_KEYS`.
+fn strip_legacy(table: &mut toml::Table) -> Vec<String> {
+    let mut found = Vec::new();
+    for (section, key) in LEGACY_KEYS {
+        if let Some(toml::Value::Table(inner)) = table.get_mut(*section)
+            && inner.remove(*key).is_some()
+        {
+            found.push(format!("{section}.{key}"));
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn legacy_task_file_keys_are_ignored_and_reported() {
+        let config = Config::parse(
+            "[task]\nextra_fields = []\nexplicit_only = true\n\
+             [pipeline]\nmax_attempts = 5\n\
+             [quality.task]\nmax_lines = 150\n\
+             [quality.grade.tiny]\nmax_words = 300\n",
+        )
+        .unwrap();
+        assert_eq!(config.pipeline.max_attempts, 5);
+        assert_eq!(
+            config.legacy,
+            [
+                "task.extra_fields",
+                "task.explicit_only",
+                "quality.task",
+                "quality.grade"
+            ]
+        );
+        assert!(Config::parse("[quality]\nbogus = 1\n").is_err());
+    }
 
     #[test]
     fn default_toml_matches_default_config() {
@@ -496,37 +470,14 @@ mod tests {
     }
 
     #[test]
-    fn explicit_only_defaults_true_and_can_be_turned_off() {
-        assert!(Config::default().task.explicit_only);
-        let c = Config::parse("[task]\nexplicit_only = false\n").unwrap();
-        assert!(!c.task.explicit_only);
-        assert_eq!(c.pipeline, Pipeline::default());
-    }
-
-    #[test]
-    fn grades_default_merge_and_inherit() {
-        let q = Quality::default();
-        assert_eq!(q.grade_names(), ["huge", "tiny"]);
-        // Unset task: the default grade.
-        assert_eq!(q.task_limits(None), q.task);
-        // Declared grade: its keys win, the rest inherit from [quality.task].
-        let tiny = q.task_limits(Some("tiny"));
-        assert_eq!(tiny.max_lines, Some(80));
-        assert_eq!(tiny.max_words, Some(500));
-        assert_eq!(tiny.max_plan_steps, Some(5));
-        assert_eq!(tiny.max_scope, Some(3));
-        // A file that defines a grade replaces that name; the built-ins stay.
+    fn stored_task_contract_options_parse() {
         let c = Config::parse(
-            "[quality.grade.big]\nmax_lines = 30\n\n[quality.grade.tiny]\nmax_lines = 0\n",
+            "[task]\nrequired_sections = [\"Goal\"]\noptional_sections = [\"Review\"]\n\n[acceptance]\ndefault = [\"cargo test\"]\n",
         )
         .unwrap();
-        let q = &c.quality;
-        assert_eq!(q.grade_names(), ["big", "huge", "tiny"]);
-        let big = q.task_limits(Some("big"));
-        assert_eq!(big.max_lines, Some(30));
-        assert_eq!(big.max_words, Some(1000), "inherited from [quality.task]");
-        // A whole limit turned off inside a grade.
-        assert_eq!(q.task_limits(Some("tiny")).max_lines, Some(0));
+        assert_eq!(c.task.required_sections, ["Goal"]);
+        assert_eq!(c.task.optional_sections, ["Review"]);
+        assert_eq!(c.acceptance.default, ["cargo test"]);
     }
 
     #[test]
@@ -537,14 +488,10 @@ mod tests {
 
     #[test]
     fn quality_tables_keep_defaults_for_omitted_keys() {
-        let c = Config::parse(
-            "[quality.task]\nmax_scope = 1\n\n[quality.ctx]\nmax_lines = 0\n",
-        )
-        .unwrap();
-        assert_eq!(c.quality.task.max_scope, Some(1));
-        assert_eq!(c.quality.task.max_plan_steps, Some(8), "default kept");
-        assert_eq!(c.quality.ctx.max_lines, Some(0), "0 turns it off");
-        assert_eq!(c.quality.changelog, Quality::default().changelog);
+        let c = Config::parse("[quality.changelog]\nmax_lines = 0\n").unwrap();
+        assert_eq!(c.quality.changelog.max_lines, Some(0), "0 turns it off");
+        assert_eq!(c.quality.changelog.max_words, Some(3000), "default kept");
+        assert_eq!(c.quality.ctx, Quality::default().ctx);
         assert!(Config::parse("[quality]\nstrict = true\n").is_err());
     }
 

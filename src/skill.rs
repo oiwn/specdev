@@ -1218,12 +1218,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(&content, bundled, "{name} installed verbatim");
         }
-        let config =
-            std::fs::read_to_string(target.join("references/config.md")).unwrap();
-        assert!(config.contains("[quality.grade."), "got {config:?}");
-        let cli =
-            std::fs::read_to_string(target.join("references/cli.md")).unwrap();
-        assert!(cli.contains("specdev task advance"), "got {cli:?}");
     }
 
     #[test]

@@ -634,7 +634,7 @@ mod tests {
             "actor": "orch",
             "session": "orch",
             "project": {"id": "0123456789abcdef", "name": "project"},
-            "request": "rm4k7f3a2q9",
+            "request": "rabcdef2345",
             "outcome": "ok",
             "ms": 12,
             "summary": "task list",

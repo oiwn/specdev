@@ -10,18 +10,18 @@ description: >
 
 # Skill: orchestrator — driving a specdev crew through herdr
 
-You are the orchestrator. You talk to the operator, plan, split work, hand it to workers, review, and run the full checks yourself. Workers do the hands-on work in their own herdr panes (see the `crew` skill for their rules). **specdev builds the workspace** (`specdev ws up|down|status`, from `.ws.ron`: see the `workspace` skill) **and keeps task state and the mailbox** (`specdev msg`); **you drive the agents with the `herdr` CLI directly.**
+You are the orchestrator: talk to the operator, plan, split work, review, and run full checks. Workers work in their own herdr panes (see `crew`). **specdev builds the workspace** (`specdev ws up|down|status`, from `.ws.ron`: see `workspace`) **and keeps task state and mail** (`specdev msg`); **drive agents with `herdr` directly.**
 
 ## Spare the operator and the tokens
 
-- **No ceremony for small work.** A small, clear change is a direct edit plus its checks: no task file, no plan, no subagent, no worker handoff. Use tasks and workers only when the operator asks for them, or when the work is really several steps.
+- **No ceremony for small work.** A clear small change is a direct edit plus checks: no task, plan, subagent, or worker handoff. Use tasks and workers only when the operator asks or the work has several steps.
 - **Don't ask what you can decide.** Act on clear instructions; ask only for real decisions (scope, anything destructive, anything public).
 - **Keep messages short:** say what changed and what's next. Don't restate the plan, and don't present options you won't pursue.
 - **Read little:** mailbox reports and diffs, not transcripts or screens.
 
 ## The crew
 
-- **orchestrator (you):** the only writer of `CHANGELOG.md`, `README.md`, `specs/ctx.md`, `specs/overview.md`, tracks, task state commands, and commits (when the operator asks). Your mailbox name is `orch`.
+- **orchestrator (you):** owns `CHANGELOG.md`, `README.md`, `specs/ctx.md`, `specs/overview.md`, tracks, task state, and user-requested commits. Your mailbox name is `orch`. Start with `specdev msg inbox --as orch` to see crew and cross-project mail.
 - **Generic workers.** Panes are named `worker-1`, `worker-2`, …; you decide how many run, and each prompt gives its worker the role for that package (the `crew` skill has the roles). The pane name is also the worker's mailbox name.
 - `herdr agent list` shows every agent's `name`, `agent` (kind), `agent_status`, `pane_id`, and `agent_session` (`null` until its first prompt).
 - **States:**
@@ -44,7 +44,7 @@ A unit (or a task) is an umbrella, not one handoff. Before dispatch, list its pa
 
 ## Dispatch a package
 
-1. **Write the whole brief yourself** (a scratch file is handy). A fresh worker knows nothing, so a bare pointer ("read message m7k2a1", "do task k7f3") gives it too little. The brief says:
+1. **Write the whole brief yourself** (a scratch file helps). A fresh worker knows nothing; "read message m7k2a1" or "do task k7f3" is too little. Include:
    - its name and role for this package (`You are worker-1, role: implementer`), and "don't load the specdev skill";
    - the goal, and why it matters;
    - what is already done and where (paths, functions, types), and the pattern to copy;
@@ -52,9 +52,9 @@ A unit (or a task) is an umbrella, not one handoff. Before dispatch, list its pa
    - the numbered steps and the end state, including the tests to write;
    - the narrow checks;
    - the don'ts (no commit, no specs, no task state commands, no builds in a copy of the tree);
-   - how to report: `specdev msg send --as <name> --to orch --subject "<package> stuck" --kind question` when stuck, and `--subject "<package> done" --kind report` (at most 6 lines) when finished.
+   - how to report: `specdev msg send --as <name> --to orch --subject "<package> stuck" --kind question` when stuck, and `--subject "<package> done" --kind report` (at most 6 lines) when finished. Address another project's orchestrator with `--to orch@<slug>`; bare names stay local.
 
-   A stored task's brief (`specdev issue brief <id>`) can carry the goal and plan; the prompt still adds the files, checks and reporting.
+   A stored task's brief (`specdev task brief <id>`) can carry the goal and plan; the prompt still adds the files, checks and reporting.
 2. **Fresh context:** `herdr agent prompt <worker> "/new"`, then `herdr agent wait <worker> --until idle --until done --timeout 15000`.
 3. **Send the brief as the prompt:** `herdr agent prompt <worker> "$(cat <brief file>)"`.
 4. **Check the pane:** herdr may drop the pane's name with the first prompt after `/new`. Run `herdr agent list`; if the name is gone, `herdr agent rename <pane_id> <worker>`. For opencode, check that the footer says `Build ·`, not `Plan ·` (`herdr agent read <worker> --source visible`).

@@ -6,12 +6,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use specdev_api::event::Project;
 use specdev_api::paths;
 use specdev_api::task::{ListQuery, Task, TaskList};
 
-use super::{decode, list_path};
+pub(crate) use super::pipeline::{
+    StoreClient, advance_stored, comment_stored, fetch_stored, remark_stored,
+    tick_stored,
+};
 use crate::lock::write_atomic;
 use crate::service::Client;
 
@@ -113,6 +115,25 @@ impl Cache {
         Ok(())
     }
 
+    /// Merge one successful server mutation into the offline snapshot.
+    pub(crate) fn put(&mut self, task: Task) -> Result<(), String> {
+        let fetched_at = now_ms();
+        let (tasks, since) = self.merge(vec![task]);
+        if let Err(error) = self.write(&tasks, since, fetched_at) {
+            self.stale = true;
+            return Err(error.to_string());
+        }
+        self.tasks = tasks;
+        self.since = since;
+        self.fetched_at = fetched_at;
+        self.stale = false;
+        Ok(())
+    }
+
+    pub(crate) fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
     /// Keep the greatest version of each id, including records absent from an
     /// incremental response. The server's list has no deletion signal.
     fn merge(&self, incoming: Vec<Task>) -> (Vec<Task>, i64) {
@@ -125,10 +146,11 @@ impl Cache {
         let mut since = (!self.tasks.is_empty()).then_some(self.since);
         for task in incoming {
             since = Some(since.map_or(task.updated, |seen| seen.max(task.updated)));
-            if by_id
-                .get(&task.id)
-                .is_none_or(|current| task.version > current.version)
-            {
+            if by_id.get(&task.id).is_none_or(|current| {
+                task.version > current.version
+                    || (task.version == current.version
+                        && task.updated >= current.updated)
+            }) {
                 by_id.insert(task.id.clone(), task);
             }
         }
@@ -194,10 +216,7 @@ pub(crate) trait TaskClient {
 
 impl TaskClient for Client {
     fn tasks(&self, query: &ListQuery) -> Result<TaskList, String> {
-        let reply: Value = self
-            .get(&list_path(query))
-            .map_err(|error| error.to_string())?;
-        decode(&reply).map_err(|error| error.to_string())
+        StoreClient::tasks(self, query)
     }
 }
 
@@ -233,7 +252,7 @@ mod tests {
 
     fn project() -> Project {
         Project {
-            id: "0123456789abcdef".into(),
+            id: "specdev".into(),
             name: "specdev".into(),
         }
     }
@@ -248,16 +267,23 @@ mod tests {
             stage: None,
             priority: Priority::P2,
             risk: Risk::Safe,
+            grade: None,
             labels: Vec::new(),
             assignee: None,
             parent: None,
             source: None,
             scope: Vec::new(),
+            body: String::new(),
             goal: String::new(),
             plan: String::new(),
             acceptance: String::new(),
             review: String::new(),
             summary: String::new(),
+            attempts: 0,
+            blocked_reason: None,
+            approval: None,
+            approved_scope: Vec::new(),
+            baseline: Vec::new(),
             created: updated,
             updated,
             version,
@@ -347,6 +373,24 @@ mod tests {
             .unwrap();
         assert_eq!(cache.tasks, [current]);
         assert_eq!(cache.since, 30);
+    }
+
+    #[test]
+    fn a_comment_with_the_same_version_replaces_the_updated_timestamp() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("cache");
+        let mut cache = Cache::load_from(project(), &dir);
+        cache
+            .refresh(&FakeClient::new(list(vec![task("aaaa", 20, 1)])))
+            .unwrap();
+        let mut commented = task("aaaa", 30, 1);
+        commented.title = "Comment refreshed the row".into();
+
+        cache.put(commented.clone()).unwrap();
+
+        assert_eq!(cache.tasks, [commented]);
+        assert_eq!(cache.since, 30);
+        assert!(!cache.stale);
     }
 
     #[test]

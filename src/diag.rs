@@ -80,16 +80,8 @@ mod tests {
 
     #[test]
     fn display_with_and_without_line() {
-        let d = Diagnostic::error(
-            "specs/tasks/0001-x.md",
-            Some(3),
-            "frontmatter",
-            "bad",
-        );
-        assert_eq!(
-            d.to_string(),
-            "specs/tasks/0001-x.md:3: error[frontmatter]: bad"
-        );
+        let d = Diagnostic::error("specs/example.md", Some(3), "format", "bad");
+        assert_eq!(d.to_string(), "specs/example.md:3: error[format]: bad");
         let w = Diagnostic::error("a.md", None, "log", "odd").into_warning();
         assert_eq!(w.to_string(), "a.md: warning[log]: odd");
     }

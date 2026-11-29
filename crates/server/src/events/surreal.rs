@@ -77,19 +77,6 @@ impl SurrealEvents {
         }
     }
 
-    async fn db(&self) -> Result<Surreal<Any>, EventError> {
-        match &self.source {
-            Source::Lazy(database) => {
-                database.client().await.map_err(|error| match error {
-                    ClientError::Unconfigured => EventError::Unconfigured,
-                    ClientError::Message(message) => EventError::Store(message),
-                })
-            }
-            #[cfg(test)]
-            Source::Connected { client, .. } => Ok(client.clone()),
-        }
-    }
-
     async fn write<T, F, Fut>(&self, operation: F) -> Result<T, Refusal>
     where
         F: FnMut(Surreal<Any>) -> Fut + Send,
@@ -102,6 +89,22 @@ impl SurrealEvents {
             #[cfg(test)]
             Source::Connected { client, writes } => {
                 Database::write_on(writes, client, operation).await
+            }
+        }
+    }
+
+    async fn read<T, F, Fut>(&self, operation: F) -> Result<T, Refusal>
+    where
+        F: FnMut(Surreal<Any>) -> Fut + Send,
+        Fut: Future<Output = Result<T, Refusal>> + Send,
+        T: Send,
+        EventError: Send,
+    {
+        match &self.source {
+            Source::Lazy(database) => database.read(operation).await,
+            #[cfg(test)]
+            Source::Connected { client, .. } => {
+                Database::read_on(client, operation).await
             }
         }
     }
@@ -150,24 +153,29 @@ impl SurrealEvents {
 impl EventRepo for SurrealEvents {
     fn offsets(&self) -> BoxFuture<'_, Result<BTreeMap<String, i64>, EventError>> {
         Box::pin(async move {
-            let db = self.db().await?;
-            let rows = match rows(&db, OFFSETS, json!({})).await {
-                Ok(rows) => rows,
-                Err(error) => return Err(self.refused(error.into()).await),
-            };
-            let mut offsets = BTreeMap::new();
-            for row in rows {
-                let (Some(file), Some(offset)) = (
-                    row.get("file").and_then(Value::as_str),
-                    row.get("offset").and_then(Value::as_i64),
-                ) else {
-                    return Err(EventError::Store(format!(
-                        "an unreadable offset row came from the store: {row}"
-                    )));
-                };
-                offsets.insert(file.to_string(), offset);
+            let result = self
+                .read(|db| async move {
+                    let rows = rows(&db, OFFSETS, json!({})).await?;
+                    let mut offsets = BTreeMap::new();
+                    for row in rows {
+                        let (Some(file), Some(offset)) = (
+                            row.get("file").and_then(Value::as_str),
+                            row.get("offset").and_then(Value::as_i64),
+                        ) else {
+                            return Err(EventError::Store(format!(
+                                "an unreadable offset row came from the store: {row}"
+                            ))
+                            .into());
+                        };
+                        offsets.insert(file.to_string(), offset);
+                    }
+                    Ok(offsets)
+                })
+                .await;
+            match result {
+                Ok(offsets) => Ok(offsets),
+                Err(error) => Err(self.refused(error).await),
             }
-            Ok(offsets)
         })
     }
 

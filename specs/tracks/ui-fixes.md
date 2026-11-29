@@ -8,6 +8,10 @@ Make specdev's CLI output and TUI easy to read at a glance: grouped, aligned, co
 
 - Units 1 (`skill check` output) and 2 (`skill install` output) are implemented and tested (2026-11-22, release 0.5.2). New UI fixes go here as new units.
 - 2026-11-24: the operator looked at the `skill check` output and closed unit 1. The `run:` hint changes to `specdev skill update` with release-0-5-2 unit 7.
+- 2026-11-29, first real use of stored tasks in the TUI (halalyx, task jcdd, cloud store). Fixed directly, awaiting the operator's look:
+  - `c` on a picked list item put the `^^^` after the whole list; it now lands under the item, indented, as in a Markdown file (`Doc::insert_remark` runs on the fetched body; a changed target is refused on a conflict retry). The three remarks already in jcdd stay where the old code put them.
+  - Every project's TUI shared one snapshot cache, `~/.specdev/cache/project.json`: `specdev tui` passes an empty root, which resolved to the fallback id `project`, so specdev's TUI showed halalyx's jcdd (and polled it, 404). `calllog::project` now resolves the empty root to the current directory. The server already filtered by project; only the local cache leaked.
+- Open issues from the same run are the units below.
 
 ## Decisions
 
@@ -16,6 +20,23 @@ Make specdev's CLI output and TUI easy to read at a glance: grouped, aligned, co
 - **Quiet by default:** print detail only for what isn't fine.
 
 ## Units
+
+### Stored-task writes feel instant
+
+**Goal:** an edit in the TUI shows at once; the remote store's latency (300–1200 ms per call on the cloud) shows only as progress, never as a frozen view.
+
+- **Now:** each write is a fetch plus a set plus a refetch (about 1.5–3 s on the cloud), the view updates only after it, and `saving…` blocks the next edit. Every 5 s the refresh costs three more calls (list, task, events), each 300–1300 ms.
+- **Target:** apply the edit to the view at once and draw the changed text in gray (muted) while it is pending; the status bar shows the pending write (`saving 1…`) and its result. When the store confirms, the text turns normal; on a refusal it reverts and the bar shows why.
+- **Queue, don't block:** further edits queue behind the pending one instead of being refused with `saving…`.
+- **Cheaper refresh:** ask only for tasks changed since the last snapshot (the cache already tracks `since`), and fetch the open task's events only when its version moved.
+- Moving the store to the Pi on the LAN (see the task-store switch task) cuts the latency itself; this unit is about not making the operator wait on it.
+
+### Edit and delete remarks on stored tasks
+
+**Goal:** `e` and `d` work on a stored task as they do in a Markdown file.
+
+- **Now:** `e` says "stored-task remarks are added with c" and `d` does nothing useful, so a misplaced or mistyped `^^^` can't be fixed from the TUI (operator 2026-11-29: "unable to edit").
+- **Target:** `e` rewords the target's last `^^^` and `d` deletes it (with the confirm from `[tui] confirm_delete`), through the same versioned body write as `c`, reusing `Doc::replace_remark` and the delete path.
 
 ### skill check output
 

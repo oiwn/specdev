@@ -13,7 +13,6 @@ use crate::Error;
 use crate::diag::Diagnostic;
 use crate::md;
 use crate::output::{self, Format, Report};
-use crate::task::TASKS_DIR;
 
 pub fn run(
     root: &Path,
@@ -60,8 +59,8 @@ pub fn run(
 }
 
 /// Explicit paths may only narrow the default set: every target must be one
-/// of `default_files`. Anything else (`README.md`, `specs/tasks/done/…`,
-/// `_index.md`) is refused before a single read or write.
+/// of `default_files`. Anything else (`README.md`, files in subdirectories)
+/// is refused before a single read or write.
 fn resolve_targets(
     root: &Path,
     files: &[PathBuf],
@@ -89,14 +88,14 @@ fn resolve_targets(
         Ok(targets)
     } else {
         Err(Error::Usage(format!(
-            "fmt covers only specs/*.md, open task files, and open tracks; not {}",
+            "fmt covers only specs/*.md and open tracks; not {}",
             rejected.join(", ")
         )))
     }
 }
 
-/// `specs/*.md`, the open task files `specs/tasks/*.md`, and the open
-/// tracks `specs/tracks/*.md` (no generated `_` files, nothing in `done/`).
+/// `specs/*.md` and the open tracks `specs/tracks/*.md` (no generated `_`
+/// files, nothing in subdirectories).
 pub fn default_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let specs = root.join("specs");
     if !specs.is_dir() {
@@ -105,10 +104,6 @@ pub fn default_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
         ));
     }
     let mut files = markdown_files(&specs)?;
-    let tasks = root.join(TASKS_DIR);
-    if tasks.is_dir() {
-        files.extend(markdown_files(&tasks)?);
-    }
     files.extend(crate::track::files(root)?);
     Ok(files)
 }
@@ -269,16 +264,14 @@ impl Report for FmtCheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::Task;
 
     #[test]
     fn explicit_paths_must_be_in_the_default_set() {
         let tmp = tempfile::tempdir().unwrap();
         let specs = tmp.path().join("specs");
-        fs::create_dir_all(specs.join("tasks/done")).unwrap();
+        fs::create_dir_all(specs.join("archive")).unwrap();
         fs::write(specs.join("ctx.md"), "# Current Task Context\n").unwrap();
-        fs::write(specs.join("tasks/done/0001-x.md"), "# done\n").unwrap();
-        fs::write(specs.join("tasks/_index.md"), "generated\n").unwrap();
+        fs::write(specs.join("archive/old.md"), "# old\n").unwrap();
         fs::write(tmp.path().join("README.md"), "# read\n").unwrap();
 
         let allowed = default_files(tmp.path()).unwrap();
@@ -288,11 +281,7 @@ mod tests {
             .unwrap();
         assert_eq!(ok, vec![specs.join("ctx.md")]);
 
-        for bad in [
-            "README.md",
-            "specs/tasks/done/0001-x.md",
-            "specs/tasks/_index.md",
-        ] {
+        for bad in ["README.md", "specs/archive/old.md"] {
             let err =
                 resolve_targets(tmp.path(), &[bad.into()], &allowed).unwrap_err();
             assert!(err.to_string().contains(bad), "{bad}: {err}");
@@ -382,34 +371,6 @@ wrapped
 A [link](https://example.com) and *emphasis* stay as written.
 ";
         assert_eq!(fmt(content), content);
-    }
-
-    #[test]
-    fn task_files_still_parse_after_fmt() {
-        let content = "\
----
-id: 0001-x
-status: draft
-scope: [src/a.rs]
-created: 2026-10-04
----
-# Task: x
-## Plan
-* [ ] a step that is
-  wrapped
-
-## Log
-
-- 2026-10-04 created: x
-";
-        let out = fmt(content);
-        let task = Task::parse(Path::new("specs/tasks/0001-x.md"), &out).unwrap();
-        assert_eq!(task.log.len(), 1);
-        assert!(
-            out.contains("# Task: x\n\n## Plan\n\n- [ ] a step that is wrapped\n"),
-            "got {out:?}"
-        );
-        assert!(out.starts_with("---\nid: 0001-x\nstatus: draft\n"));
     }
 
     #[test]

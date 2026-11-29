@@ -45,7 +45,6 @@ pub fn measure_with(content: &str, outline: &md::Outline) -> Metrics {
 /// have no size limits; only the table/diagram rule reaches them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Task,
     Track,
     Ctx,
     Overview,
@@ -56,7 +55,6 @@ pub enum Kind {
 impl Kind {
     fn name(self) -> &'static str {
         match self {
-            Self::Task => "task files",
             Self::Track => "track files",
             Self::Ctx => "ctx.md",
             Self::Overview => "overview.md",
@@ -67,14 +65,11 @@ impl Kind {
 
     fn advice(self) -> &'static str {
         match self {
-            Self::Task => {
-                "split into smaller tasks ordered by `depends`, move detail out, or raise the grade (`specdev task set <id> grade <name>`)"
-            }
             Self::Track => {
                 "delete landed units, rewrite State and Decisions instead of appending, move durable facts to overview.md"
             }
             Self::Ctx => {
-                "route content to its home file (overview, roadmap, task files)"
+                "route content to its home file (overview, roadmap, stored tasks)"
             }
             Self::Overview => "move detail into focused specs",
             Self::Changelog => "compress older entries; history stays in git",
@@ -83,15 +78,11 @@ impl Kind {
     }
 }
 
-/// Threshold and table/diagram diagnostics for one file. `scope_len` is
-/// the task's scope size and `grade` its declared size grade (tasks only):
-/// the grade's keys win, the rest inherit from `[quality.task]`.
+/// Threshold and table/diagram diagnostics for one file.
 pub fn diagnostics(
     path: &Path,
     content: &str,
     kind: Kind,
-    scope_len: Option<usize>,
-    grade: Option<&str>,
     config: &Config,
 ) -> Vec<Diagnostic> {
     let quality = &config.quality;
@@ -105,7 +96,6 @@ pub fn diagnostics(
     let mut diags = Vec::new();
 
     let limits = match kind {
-        Kind::Task => Some(quality.task_limits(grade)),
         Kind::Track => Some(quality.track.clone()),
         Kind::Ctx => Some(quality.ctx.clone()),
         Kind::Overview => Some(quality.overview.clone()),
@@ -136,20 +126,6 @@ pub fn diagnostics(
             };
         over("quality-lines", "lines", metrics.lines, limits.max_lines);
         over("quality-words", "words", metrics.words, limits.max_words);
-        over(
-            "quality-plan-steps",
-            "plan steps",
-            metrics.plan_steps,
-            limits.max_plan_steps,
-        );
-        if let Some(scope_len) = scope_len {
-            over(
-                "quality-scope",
-                "scope entries",
-                scope_len,
-                limits.max_scope,
-            );
-        }
     }
 
     if quality.forbid_tables {
@@ -179,7 +155,7 @@ pub fn diagnostics(
     diags
 }
 
-/// The gate for non-task files: `specs/*.md` (ctx and overview have limits,
+/// The gate for project Markdown: `specs/*.md` (ctx and overview have limits,
 /// the rest only the table rule), open tracks, and the root `CHANGELOG.md`.
 pub fn spec_diagnostics(
     root: &Path,
@@ -211,7 +187,7 @@ pub fn spec_diagnostics(
     let mut diags = Vec::new();
     for (path, kind) in files {
         let content = fs::read_to_string(&path)?;
-        diags.extend(diagnostics(&path, &content, kind, None, None, config));
+        diags.extend(diagnostics(&path, &content, kind, config));
     }
     Ok(diags)
 }
@@ -225,9 +201,9 @@ mod tests {
     }
 
     #[test]
-    fn measures_a_task_like_file() {
+    fn measures_markdown_structure() {
         let content = "\
-# Task: x
+# Notes
 
 ## Plan
 
@@ -249,7 +225,7 @@ code
             m,
             Metrics {
                 lines: 16,
-                words: 22,
+                words: 21,
                 sections: 2,
                 max_depth: 3,
                 plan_steps: 2,
@@ -261,97 +237,34 @@ code
         );
     }
 
-    fn task_with_steps(n: usize) -> String {
-        let mut s = "# Task: x\n\n## Plan\n\n".to_string();
-        for i in 0..n {
-            s.push_str(&format!("- [ ] step {i}\n"));
-        }
-        s
-    }
-
     #[test]
     fn limits_fire_above_max_only() {
         let config = Config::default();
-        let path = Path::new("t.md");
-        let at = diagnostics(
-            path,
-            &task_with_steps(8),
-            Kind::Task,
-            Some(6),
-            None,
-            &config,
-        );
-        assert!(at.is_empty(), "{at:?}");
-        let over = diagnostics(
-            path,
-            &task_with_steps(9),
-            Kind::Task,
-            Some(7),
-            None,
-            &config,
-        );
-        assert_eq!(
-            codes(&over),
-            [
-                ("quality-plan-steps", Severity::Warning),
-                ("quality-scope", Severity::Warning)
-            ]
-        );
-        assert!(
-            over[0]
-                .message
-                .contains("9 plan steps (max 8 for task files)")
-        );
-
+        let path = Path::new("CHANGELOG.md");
         let long = "line\n".repeat(401);
-        let log = diagnostics(path, &long, Kind::Changelog, None, None, &config);
+        let log = diagnostics(path, &long, Kind::Changelog, &config);
         assert_eq!(codes(&log), [("quality-lines", Severity::Warning)]);
         assert!(log[0].message.contains("compress older entries"));
-        assert!(
-            diagnostics(path, &long, Kind::Spec, None, None, &config).is_empty()
-        );
+        assert!(diagnostics(path, &long, Kind::Spec, &config).is_empty());
 
         let mut off = Config::default();
         off.quality.changelog.max_lines = Some(0);
-        assert!(
-            diagnostics(path, &long, Kind::Changelog, None, None, &off).is_empty()
-        );
+        assert!(diagnostics(path, &long, Kind::Changelog, &off).is_empty());
     }
 
     #[test]
     fn word_limit_catches_soft_wrapped_files() {
         let config = Config::default();
-        let path = Path::new("t.md");
-        let wordy = format!("# Task: x\n\n{}\n", "word ".repeat(1000));
-        let diags = diagnostics(path, &wordy, Kind::Task, None, None, &config);
+        let path = Path::new("CHANGELOG.md");
+        let wordy = format!("# Changelog\n\n{}\n", "word ".repeat(3000));
+        let diags = diagnostics(path, &wordy, Kind::Changelog, &config);
         assert_eq!(codes(&diags), [("quality-words", Severity::Warning)]);
         assert!(
             diags[0]
                 .message
-                .contains("1003 words (max 1000 for task files)")
+                .contains("3002 words (max 3000 for CHANGELOG.md)")
         );
-        assert!(
-            diags[0].message.contains("raise the grade"),
-            "advice names the remedies: {}",
-            diags[0].message
-        );
-    }
-
-    #[test]
-    fn a_grade_raises_the_task_limits() {
-        let config = Config::default();
-        let path = Path::new("t.md");
-        // 9 plan steps: over the default grade, inside `huge`.
-        let content = task_with_steps(9);
-        let diags = diagnostics(path, &content, Kind::Task, None, None, &config);
-        assert_eq!(codes(&diags), [("quality-plan-steps", Severity::Warning)]);
-        let graded =
-            diagnostics(path, &content, Kind::Task, None, Some("huge"), &config);
-        assert!(graded.is_empty(), "{graded:?}");
-        // `tiny` is tighter still.
-        let tiny =
-            diagnostics(path, &content, Kind::Task, None, Some("tiny"), &config);
-        assert_eq!(codes(&tiny), [("quality-plan-steps", Severity::Warning)]);
+        assert!(diags[0].message.contains("compress older entries"));
     }
 
     #[test]
@@ -359,12 +272,10 @@ code
         let mut config = Config::default();
         let content = "# Ideas\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\n+--+\n|  |\n+--+\n```\n";
         let path = Path::new("specs/ideas.md");
-        assert!(
-            diagnostics(path, content, Kind::Spec, None, None, &config).is_empty()
-        );
+        assert!(diagnostics(path, content, Kind::Spec, &config).is_empty());
 
         config.quality.forbid_tables = true;
-        let diags = diagnostics(path, content, Kind::Spec, None, None, &config);
+        let diags = diagnostics(path, content, Kind::Spec, &config);
         assert_eq!(
             codes(&diags),
             [
@@ -375,7 +286,7 @@ code
         assert_eq!((diags[0].line, diags[1].line), (Some(3), Some(7)));
 
         config.quality.errors = true;
-        let diags = diagnostics(path, content, Kind::Spec, None, None, &config);
+        let diags = diagnostics(path, content, Kind::Spec, &config);
         assert!(diags.iter().all(|d| d.severity == Severity::Error));
     }
 }

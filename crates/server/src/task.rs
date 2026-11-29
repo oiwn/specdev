@@ -15,15 +15,21 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use specdev_api::pipeline::{self, Position};
 use specdev_api::task::{
-    CommentRequest, Link, LinkRequest, ListQuery, MAX_COMMENT, MAX_TEXT, MAX_TITLE,
-    MoveRequest, NewTask, SetRequest, Stage, Status, Task, TaskEvent, TaskPatch,
-    valid_task_id,
+    ApproveRequest, CommentRequest, Link, LinkRequest, ListQuery, MAX_BODY,
+    MAX_COMMENT, MAX_TITLE, MoveRequest, NewTask, ScopeRequest, SetRequest, Stage,
+    Status, Task, TaskEvent, TaskPatch, valid_task_id,
 };
 use specdev_api::v1;
 
 // Re-exported for the HTTP repository wiring.
 pub use surreal::SurrealTasks;
+
+/// Longest free-text implementation grade, in characters.
+const MAX_GRADE: usize = 32;
+/// Longest project-relative path in an implementation scope, in characters.
+const MAX_SCOPE_PATH: usize = 512;
 
 /// A boxed future: the repository is used as `dyn TaskRepo`, so its
 /// operations return boxed futures instead of `async fn`.
@@ -100,6 +106,25 @@ pub trait TaskRepo: Send + Sync {
         request: SetRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>>;
 
+    /// Record or replace a draft's approval note, if `version` is current.
+    fn approve<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        request: ApproveRequest,
+    ) -> BoxFuture<'a, Result<Task, TaskError>>;
+
+    /// Add and remove implementation paths with a reason, if `version` is
+    /// current. The approved scope is left unchanged.
+    fn change_scope<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        request: ScopeRequest,
+    ) -> BoxFuture<'a, Result<Task, TaskError>>;
+
     /// Change status and stage, if `version` is current. A stage is valid
     /// only while the task is in progress.
     fn transition<'a>(
@@ -147,16 +172,23 @@ pub(crate) const TASK_FIELDS: &[&str] = &[
     "stage",
     "priority",
     "risk",
+    "grade",
     "labels",
     "assignee",
     "parent",
     "source",
     "scope",
+    "body",
     "goal",
     "plan",
     "acceptance",
     "review",
     "summary",
+    "attempts",
+    "blocked_reason",
+    "approval",
+    "approved_scope",
+    "baseline",
     "created",
     "updated",
     "version",
@@ -234,9 +266,7 @@ pub(crate) fn check_new_task(actor: &str, new: &NewTask) -> Result<(), TaskError
     if let Some(parent) = &new.parent {
         check_parent_id(parent)?;
     }
-    check_text(&new.goal, "the goal", MAX_TEXT)?;
-    check_text(&new.plan, "the plan", MAX_TEXT)?;
-    check_text(&new.acceptance, "the acceptance criteria", MAX_TEXT)
+    check_text(&new.body, "the task body", MAX_BODY)
 }
 
 /// Names of the fields a patch changes, in API field order.
@@ -254,6 +284,9 @@ pub(crate) fn patch_fields(patch: &TaskPatch) -> Vec<String> {
     if patch.risk.is_some() {
         fields.push("risk".into());
     }
+    if patch.grade.is_some() {
+        fields.push("grade".into());
+    }
     if patch.labels.is_some() {
         fields.push("labels".into());
     }
@@ -269,20 +302,8 @@ pub(crate) fn patch_fields(patch: &TaskPatch) -> Vec<String> {
     if patch.scope.is_some() {
         fields.push("scope".into());
     }
-    if patch.goal.is_some() {
-        fields.push("goal".into());
-    }
-    if patch.plan.is_some() {
-        fields.push("plan".into());
-    }
-    if patch.acceptance.is_some() {
-        fields.push("acceptance".into());
-    }
-    if patch.review.is_some() {
-        fields.push("review".into());
-    }
-    if patch.summary.is_some() {
-        fields.push("summary".into());
+    if patch.body.is_some() {
+        fields.push("body".into());
     }
     fields
 }
@@ -309,25 +330,59 @@ pub(crate) fn check_set(
     if let Some(parent) = &patch.parent {
         check_parent_id(parent)?;
     }
-    if let Some(goal) = &patch.goal {
-        check_text(goal, "the goal", MAX_TEXT)?;
+    if let Some(grade) = &patch.grade {
+        check_text(grade, "the grade", MAX_GRADE)?;
     }
-    if let Some(plan) = &patch.plan {
-        check_text(plan, "the plan", MAX_TEXT)?;
-    }
-    if let Some(acceptance) = &patch.acceptance {
-        check_text(acceptance, "the acceptance criteria", MAX_TEXT)?;
-    }
-    if let Some(review) = &patch.review {
-        check_text(review, "the review", MAX_TEXT)?;
-    }
-    if let Some(summary) = &patch.summary {
-        check_text(summary, "the summary", MAX_TEXT)?;
+    if let Some(body) = &patch.body {
+        check_text(body, "the task body", MAX_BODY)?;
     }
     Ok(())
 }
 
-/// Validate a status move. Moving out of in-progress clears the stage.
+/// Validate a draft approval before connecting to the store.
+pub(crate) fn check_approve(
+    actor: &str,
+    request: &ApproveRequest,
+) -> Result<(), TaskError> {
+    check_name(actor, "the caller")?;
+    if request.note.trim().is_empty() {
+        return Err(TaskError::Invalid("the approval note is empty".into()));
+    }
+    check_text(&request.note, "the approval note", MAX_COMMENT)
+}
+
+fn check_scope_path(path: &str) -> Result<(), TaskError> {
+    check_text(path, "a scope path", MAX_SCOPE_PATH)?;
+    specdev_api::paths::relative(path)
+        .map(|_| ())
+        .map_err(|error| {
+            TaskError::Invalid(format!("invalid scope path {path:?}: {error}"))
+        })
+}
+
+/// Validate a scope change before connecting to the store. Membership checks
+/// need the current task and happen in the transaction.
+pub(crate) fn check_scope_request(
+    actor: &str,
+    request: &ScopeRequest,
+) -> Result<(), TaskError> {
+    check_name(actor, "the caller")?;
+    if request.add.is_empty() && request.remove.is_empty() {
+        return Err(TaskError::Invalid(
+            "a scope change needs at least one path to add or remove".into(),
+        ));
+    }
+    if request.reason.trim().is_empty() {
+        return Err(TaskError::Invalid("the scope reason is empty".into()));
+    }
+    check_text(&request.reason, "the scope reason", MAX_COMMENT)?;
+    for path in request.add.iter().chain(&request.remove) {
+        check_scope_path(path)?;
+    }
+    Ok(())
+}
+
+/// Validate the parts of a move that do not need the stored task.
 pub(crate) fn check_move(
     actor: &str,
     request: &MoveRequest,
@@ -336,6 +391,114 @@ pub(crate) fn check_move(
     if request.stage.is_some() && request.status != Status::InProgress {
         return Err(TaskError::Invalid(
             "a stage is valid only while the task is in progress".into(),
+        ));
+    }
+    if matches!(request.status, Status::Blocked | Status::Dropped) {
+        let reason = request.reason.as_deref().unwrap_or_default();
+        if reason.trim().is_empty() {
+            return Err(TaskError::Invalid(format!(
+                "moving a task to {} needs a non-empty reason",
+                request.status
+            )));
+        }
+        check_text(reason, "the move reason", MAX_COMMENT)?;
+    }
+    if request.status == Status::Done {
+        let accept = request.accept.as_deref().unwrap_or_default();
+        if accept.trim().is_empty() {
+            return Err(TaskError::Invalid(
+                "moving a task to done needs a non-empty acceptance quote".into(),
+            ));
+        }
+        check_text(accept, "the acceptance quote", MAX_COMMENT)?;
+    }
+    Ok(())
+}
+
+fn is_open(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Draft | Status::Ready | Status::InProgress | Status::Approval
+    )
+}
+
+pub(crate) fn check_approval_status(current: &Task) -> Result<(), TaskError> {
+    if current.status == Status::Draft {
+        Ok(())
+    } else {
+        Err(TaskError::Invalid(format!(
+            "only a draft can be approved; the task is {}",
+            current.status
+        )))
+    }
+}
+
+pub(crate) fn check_scope_status(current: &Task) -> Result<(), TaskError> {
+    if is_open(current.status) {
+        Ok(())
+    } else {
+        Err(TaskError::Invalid(format!(
+            "only an open task's scope can change; the task is {}",
+            current.status
+        )))
+    }
+}
+
+/// Every legal target, including the block and drop decisions outside the
+/// ordinary advance pipeline.
+fn legal_targets(from: Position) -> Vec<Position> {
+    let mut targets = pipeline::targets(from);
+    if is_open(from.status) {
+        targets.push(Position {
+            status: Status::Blocked,
+            stage: None,
+        });
+    }
+    if is_open(from.status) || from.status == Status::Blocked {
+        targets.push(Position {
+            status: Status::Dropped,
+            stage: None,
+        });
+    }
+    targets
+}
+
+/// Validate a move against the task's current position and approval state.
+pub(crate) fn check_transition(
+    current: &Task,
+    request: &MoveRequest,
+) -> Result<(), TaskError> {
+    let from = Position {
+        status: current.status,
+        stage: current.stage,
+    };
+    let to = Position {
+        status: request.status,
+        stage: request.stage,
+    };
+    let decision = (request.status == Status::Blocked && is_open(from.status))
+        || (request.status == Status::Dropped
+            && (is_open(from.status) || from.status == Status::Blocked));
+    if !pipeline::is_legal(from, to) && !decision {
+        let targets = legal_targets(from)
+            .iter()
+            .map(|target| position(target.status, target.stage))
+            .collect::<Vec<_>>();
+        let listed = if targets.is_empty() {
+            "none".to_string()
+        } else {
+            targets.join(", ")
+        };
+        return Err(TaskError::Invalid(format!(
+            "illegal task move from {from} to {to}; legal targets: {listed}"
+        )));
+    }
+    if from.status == Status::Draft
+        && to.status == Status::Ready
+        && current.approval.is_none()
+    {
+        return Err(TaskError::Invalid(
+            "a draft needs recorded approval before it can move to ready".into(),
         ));
     }
     Ok(())
@@ -419,16 +582,23 @@ pub(crate) fn task_record(
         stage: None,
         priority: new.priority,
         risk: new.risk,
+        grade: None,
         labels: new.labels.clone(),
         assignee: None,
         parent: new.parent.clone(),
         source: new.source.clone(),
         scope: new.scope.clone(),
-        goal: new.goal.clone(),
-        plan: new.plan.clone(),
-        acceptance: new.acceptance.clone(),
+        body: new.body.clone(),
+        goal: String::new(),
+        plan: String::new(),
+        acceptance: String::new(),
         review: String::new(),
         summary: String::new(),
+        attempts: 0,
+        blocked_reason: None,
+        approval: None,
+        approved_scope: Vec::new(),
+        baseline: Vec::new(),
         created: now,
         updated: now,
         version: 1,
@@ -485,6 +655,7 @@ mod tests {
             parent: Some("a234".into()),
             source: Some("specs/tracks/task-store.md".into()),
             scope: vec!["crates/server".into()],
+            body: "# Store tasks\n".into(),
             goal: "One repository.".into(),
             plan: "Copy the mailbox patterns.".into(),
             acceptance: "The scenarios pass.".into(),
@@ -508,7 +679,7 @@ mod tests {
             "orch",
             &NewTask {
                 title: "é".repeat(MAX_TITLE),
-                goal: "é".repeat(MAX_TEXT),
+                body: "é".repeat(MAX_BODY),
                 ..new()
             },
         )
@@ -524,15 +695,7 @@ mod tests {
                 ..new()
             },
             NewTask {
-                goal: "é".repeat(MAX_TEXT + 1),
-                ..new()
-            },
-            NewTask {
-                plan: "x".repeat(MAX_TEXT + 1),
-                ..new()
-            },
-            NewTask {
-                acceptance: "x".repeat(MAX_TEXT + 1),
+                body: "é".repeat(MAX_BODY + 1),
                 ..new()
             },
             NewTask {
@@ -564,6 +727,10 @@ mod tests {
         assert_eq!(task.status, Status::Draft);
         assert_eq!(task.stage, None);
         assert_eq!((task.created, task.updated, task.version), (42, 42, 1));
+        assert_eq!(task.body, "# Store tasks\n");
+        assert!(task.goal.is_empty());
+        assert!(task.plan.is_empty());
+        assert!(task.acceptance.is_empty());
         assert!(task.review.is_empty());
         assert!(task.summary.is_empty());
         assert_eq!(task.kind, Kind::Feature);
@@ -576,11 +743,13 @@ mod tests {
             kind: None,
             priority: None,
             risk: None,
+            grade: None,
             labels: None,
             assignee: None,
             parent: None,
             source: None,
             scope: None,
+            body: None,
             goal: None,
             plan: None,
             acceptance: None,
@@ -600,14 +769,15 @@ mod tests {
         ));
         let patch = TaskPatch {
             title: Some("Renamed".into()),
+            grade: Some("é".repeat(MAX_GRADE)),
             labels: Some(vec!["api".into()]),
             assignee: Some("worker-1".into()),
-            goal: Some("é".repeat(MAX_TEXT)),
+            body: Some("é".repeat(MAX_BODY)),
             ..empty.clone()
         };
         assert_eq!(
             patch_fields(&patch),
-            ["title", "labels", "assignee", "goal"]
+            ["title", "grade", "labels", "assignee", "body"]
         );
         check_set("orch", &SetRequest { version: 1, patch }).unwrap();
         for patch in [
@@ -632,11 +802,11 @@ mod tests {
                 ..empty.clone()
             },
             TaskPatch {
-                review: Some("x".repeat(MAX_TEXT + 1)),
+                grade: Some("x".repeat(MAX_GRADE + 1)),
                 ..empty.clone()
             },
             TaskPatch {
-                summary: Some("x".repeat(MAX_TEXT + 1)),
+                body: Some("x".repeat(MAX_BODY + 1)),
                 ..empty.clone()
             },
         ] {
@@ -652,6 +822,10 @@ mod tests {
                 version: 1,
                 status: Status::InProgress,
                 stage: Some(Stage::Implement),
+                reason: None,
+                max_attempts: None,
+                baseline: None,
+                accept: None,
             },
         )
         .unwrap();
@@ -662,6 +836,10 @@ mod tests {
                     version: 1,
                     status: Status::Ready,
                     stage: Some(Stage::Implement),
+                    reason: None,
+                    max_attempts: None,
+                    baseline: None,
+                    accept: None,
                 },
             ),
             Err(TaskError::Invalid(_))
@@ -725,7 +903,7 @@ mod tests {
         assert_eq!(selected["id"], "a234");
         assert_eq!(selected["title"], "Store tasks");
         assert_eq!(project_task(full.clone(), Some(&[])), Map::new());
-        assert_eq!(project_task(full, None).len(), 18);
+        assert_eq!(project_task(full, None).len(), 22);
         assert!(matches!(
             check_fields(&["short".into()]),
             Err(TaskError::Invalid(_))

@@ -18,6 +18,24 @@ use crate::md;
 
 pub const TRACKS_DIR: &str = "specs/tracks";
 
+/// Slugs are lowercase ASCII words joined by single dashes.
+pub(crate) fn validate_slug(slug: &str) -> Result<(), String> {
+    let valid = !slug.is_empty()
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && !slug.contains("--");
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid slug `{slug}`: use lowercase letters, digits, and single dashes"
+        ))
+    }
+}
+
 pub const UNITS: &str = "Units";
 pub const CHECKPOINTS: &str = "Checkpoints";
 const GOAL: &str = "Goal";
@@ -297,6 +315,14 @@ Goal: do the first thing.
 
     fn track(content: &str) -> Track {
         Track::parse("specs/tracks/sample.md".into(), content.to_string())
+    }
+
+    #[test]
+    fn slug_rules() {
+        assert!(validate_slug("release-0-5-2").is_ok());
+        for bad in ["", "-a", "a-", "a--b", "A", "a_b", "a b"] {
+            assert!(validate_slug(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 
     #[test]

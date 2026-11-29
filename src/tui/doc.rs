@@ -1,7 +1,6 @@
 //! One open file in the viewer: parsed blocks, which of them may carry a
-//! `^^^` remark, and the write-back that inserts one. Task files are
-//! rewritten only through `Task::parse` → body edit → `Task::render`, so
-//! frontmatter and `## Log` stay specdev-owned.
+//! `^^^` remark, and the write-back that inserts one. Stored tasks use a
+//! synthetic document as their identity; their dedicated view owns the body.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,42 +8,25 @@ use std::path::{Path, PathBuf};
 use specdev_api::task::Task as StoredTask;
 
 use crate::md::{self, DocKind, Marker};
-use crate::task::Task;
 
-use super::browser::issue_path;
+use super::browser::task_path;
 
 /// What a file is, from its location — decides the write-back path and the
 /// read-only rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
-    /// `specs/*.md` and anything outside tasks/tracks: plain write.
+    /// `specs/*.md` and anything outside tracks: plain write.
     Spec,
-    /// `specs/tasks/*.md`: written through `Task::render`; `## Log` read-only.
-    Task,
     /// `specs/tracks/*.md`: plain write; `## Checkpoints` read-only.
     Track,
-    /// `specs/tasks/done/*.md`: archived, fully read-only.
-    DoneTask,
-    /// A stored task rendered from the cache, never written to disk.
-    Issue,
+    /// A stored task with a synthetic path, edited through the store worker.
+    Task,
 }
 
 impl FileKind {
     fn of(path: &Path) -> Self {
-        let is_tasks = path.parent().is_some_and(|d| d.ends_with("specs/tasks"));
-        let is_done = path
-            .parent()
-            .is_some_and(|d| d.ends_with("specs/tasks/done"));
         let is_track = path.parent().is_some_and(|d| d.ends_with("specs/tracks"));
-        if is_done {
-            Self::DoneTask
-        } else if is_tasks {
-            Self::Task
-        } else if is_track {
-            Self::Track
-        } else {
-            Self::Spec
-        }
+        if is_track { Self::Track } else { Self::Spec }
     }
 }
 
@@ -67,8 +49,7 @@ pub struct Doc {
 }
 
 /// Where a comment may not go, with the reason shown in the notice bar.
-const READ_ONLY_FILE: &str = "archived task (done/) is read-only";
-const READ_ONLY_ISSUE: &str = "stored task is read-only";
+const READ_ONLY_TASK: &str = "stored tasks are edited through the task store";
 const READ_ONLY_FRONTMATTER: &str = "frontmatter is specdev-owned";
 const READ_ONLY_MARKER: &str = "remarks attach to content, not to markers";
 const READ_ONLY_CODE: &str = "remarks inside code blocks are ignored by scan";
@@ -84,20 +65,19 @@ impl Doc {
         Ok(Self::from_content_kind(path, content, FileKind::of(path)))
     }
 
-    /// A stored task is rendered from its fields, not read from its synthetic
-    /// `issue:<id>` path, and every block is read-only.
-    pub(crate) fn from_issue(task: &StoredTask) -> Self {
+    /// A synthetic identity for a stored task. The dedicated stored-task view
+    /// renders its body; this marker is never written as a Markdown file.
+    pub(crate) fn from_task(task: &StoredTask) -> Self {
         Self::from_content_kind(
-            &issue_path(&task.id),
-            &issue_markdown(task),
-            FileKind::Issue,
+            &task_path(&task.id),
+            &task_markdown(task),
+            FileKind::Task,
         )
     }
 
     fn from_content_kind(path: &Path, content: &str, kind: FileKind) -> Self {
         let outline = md::outline(content);
         let read_only_from = match kind {
-            FileKind::Task => section_heading_line(&outline, "Log"),
             FileKind::Track => section_heading_line(&outline, "Checkpoints"),
             _ => None,
         };
@@ -121,12 +101,6 @@ impl Doc {
             blocks,
             stamp,
         }
-    }
-
-    /// Content as written back: for task files, joined as-is (writes go
-    /// through `insert_remark`, which routes through `Task::render`).
-    fn joined(&self) -> String {
-        join(&self.lines)
     }
 
     /// The text a block is quoted by in the composer: its first non-blank
@@ -367,30 +341,13 @@ impl Doc {
         })
     }
 
-    /// Apply `edit` (lines, 1-based line) at file line `line`. Task files
-    /// are edited in their body and rewritten through `Task::render`, so
-    /// frontmatter and `## Log` stay specdev-owned.
+    /// Apply `edit` (lines, 1-based line) at file line `line`.
     fn edit_at(
         &self,
         line: usize,
         edit: impl FnOnce(&[String], usize) -> String,
     ) -> Result<String, String> {
-        if self.kind != FileKind::Task {
-            return Ok(edit(&self.lines, line));
-        }
-        let content = self.joined();
-        let mut task = Task::parse(&self.path, &content).map_err(|d| d.message)?;
-        // File line → body line: the body starts right after the closing
-        // `---`, i.e. at `fm_lines + 1` where both delimiters are counted.
-        let fm_lines =
-            frontmatter_lines(&content).ok_or("unterminated frontmatter")?;
-        let body: Vec<String> = task.body.lines().map(str::to_string).collect();
-        let body_line = line
-            .checked_sub(fm_lines)
-            .filter(|l| *l >= 1 && *l <= body.len())
-            .ok_or("target outside the task body")?;
-        task.body = edit(&body, body_line);
-        Ok(task.render())
+        Ok(edit(&self.lines, line))
     }
 
     /// Identity of a block for reload anchoring: its source span.
@@ -423,11 +380,8 @@ fn block_rules(
     kind: FileKind,
     read_only_from: Option<usize>,
 ) -> (bool, &'static str) {
-    if kind == FileKind::Issue {
-        return (false, READ_ONLY_ISSUE);
-    }
-    if kind == FileKind::DoneTask {
-        return (false, READ_ONLY_FILE);
+    if kind == FileKind::Task {
+        return (false, READ_ONLY_TASK);
     }
     if matches!(block.kind, DocKind::FrontMatter) {
         return (false, READ_ONLY_FRONTMATTER);
@@ -465,7 +419,7 @@ pub fn remark_text(line: &str) -> &str {
 
 /// The read-only Markdown view of a stored task. Empty text fields do not
 /// invent sections; missing list/assignee metadata stays visible as `-`.
-fn issue_markdown(task: &StoredTask) -> String {
+fn task_markdown(task: &StoredTask) -> String {
     let labels = if task.labels.is_empty() {
         "-".to_string()
     } else {
@@ -506,13 +460,6 @@ fn join(lines: &[String]) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
-}
-
-fn frontmatter_lines(content: &str) -> Option<usize> {
-    let rest = content.strip_prefix("---\n")?;
-    rest.lines()
-        .position(|l| l.trim_end() == "---")
-        .map(|closing| closing + 2)
 }
 
 fn stamp_of(meta: &Option<fs::Metadata>) -> (u128, u64) {
@@ -559,75 +506,23 @@ fn insert_lines<'a>(
 mod tests {
     use super::*;
 
-    fn task_file(content: &str) -> Doc {
-        Doc::from_content(Path::new("specs/tasks/0001-x.md"), content).unwrap()
-    }
-
-    const TASK: &str = "\
----
-id: 0001-x
-status: in-progress
-stage: implement
-scope: [src/a.rs]
-created: 2026-11-17
----
-# Task: x
-
-## Plan
-
-- [ ] one
-
-Some paragraph.
-
-## Log
-
-- 2026-11-17 created: x
-";
-
     #[test]
-    fn task_commentable_rules() {
-        let doc = task_file(TASK);
-        let summary: Vec<(bool, &str)> = doc
+    fn frontmatter_and_track_rules() {
+        let track = Doc::from_content(
+            Path::new("specs/tracks/t.md"),
+            "---\nkey: value\n---\n# Track: t\n\n## Goal\n\ngoal text\n\n## Checkpoints\n\n- 2026-11-17 x\n",
+        )
+        .unwrap();
+        let summary: Vec<(bool, &str)> = track
             .blocks
             .iter()
             .map(|b| (b.commentable, b.reason))
             .collect();
         assert_eq!(summary[0], (false, READ_ONLY_FRONTMATTER));
-        assert_eq!(summary[1], (true, "")); // # Task heading
-        assert_eq!(summary[2], (true, "")); // ## Plan heading
-        assert_eq!(summary[3], (true, "")); // list
-        assert_eq!(summary[4], (true, "")); // paragraph
-        let log = summary.last().unwrap();
-        assert_eq!(*log, (false, READ_ONLY_REGION));
-    }
-
-    #[test]
-    fn done_and_track_rules() {
-        let done = Doc::from_content(
-            Path::new("specs/tasks/done/0002-y.md"),
-            "# t\n\ntext\n",
-        )
-        .unwrap();
-        assert!(!done.blocks[1].commentable);
-        assert_eq!(done.blocks[1].reason, READ_ONLY_FILE);
-
-        let track = Doc::from_content(
-            Path::new("specs/tracks/t.md"),
-            "# Track: t\n\n## Goal\n\ngoal text\n\n## Checkpoints\n\n- 2026-11-17 x\n",
-        )
-        .unwrap();
-        let goal = track
-            .blocks
-            .iter()
-            .find(|b| (b.md.lines.clone()) == (3..=3))
-            .unwrap();
-        assert!(goal.commentable);
-        let checkpoint_line = track
-            .blocks
-            .iter()
-            .find(|b| *b.md.lines.start() == 9)
-            .unwrap();
-        assert!(!checkpoint_line.commentable);
+        assert_eq!(summary[1], (true, ""));
+        assert_eq!(summary[2], (true, ""));
+        assert_eq!(summary[3], (true, ""));
+        assert_eq!(summary.last(), Some(&(false, READ_ONLY_REGION)));
     }
 
     #[test]
@@ -649,42 +544,30 @@ Some paragraph.
     }
 
     #[test]
-    fn task_insert_round_trips_through_render() {
-        let doc = task_file(TASK);
-        let paragraph = doc
-            .blocks
-            .iter()
-            .position(|b| (b.md.lines.clone()) == (14..=14))
-            .unwrap();
-        let out = doc.insert_remark(paragraph, None, "why here").unwrap();
-        assert!(out.contains("\n\n^^^ why here\n\n## Log\n"), "got:\n{out}");
-
-        // Round trip: the edited file still parses; frontmatter and log are
-        // byte-identical; the remark is in the body.
-        let before = Task::parse(Path::new("x.md"), TASK).unwrap();
-        let after = Task::parse(Path::new("x.md"), &out).unwrap();
-        assert_eq!(after.front, before.front);
-        assert_eq!(after.log, before.log);
-        assert!(after.body.contains("^^^ why here"));
-        // Rendering again changes nothing.
-        assert_eq!(after.render(), out);
-    }
-
-    #[test]
     fn read_only_targets_refuse() {
-        let doc = task_file(TASK);
-        let log = doc.blocks.len() - 1;
-        assert_eq!(
-            doc.insert_remark(log, None, "x"),
-            Err(READ_ONLY_REGION.to_string())
-        );
+        let doc = Doc::from_content(
+            Path::new("specs/example.md"),
+            "---\nkey: value\n---\n# Example\n\npara\n",
+        )
+        .unwrap();
         assert_eq!(
             doc.insert_remark(0, None, "x"),
             Err(READ_ONLY_FRONTMATTER.to_string())
         );
+        assert_eq!(
+            doc.insert_remark(2, None, "   "),
+            Err("empty comment".to_string())
+        );
 
-        let empty = doc.insert_remark(1, None, "   ");
-        assert_eq!(empty, Err("empty comment".to_string()));
+        let track = Doc::from_content(
+            Path::new("specs/tracks/t.md"),
+            "# Track: t\n\n## Checkpoints\n\n- old\n",
+        )
+        .unwrap();
+        assert_eq!(
+            track.insert_remark(track.blocks.len() - 1, None, "x"),
+            Err(READ_ONLY_REGION.to_string())
+        );
     }
 
     #[test]
@@ -707,19 +590,6 @@ Some paragraph.
         assert!(out.contains("- [ ] two\n  ^^^ q\n\ntail\n"), "got:\n{out}");
         // scan sees the inserted remark as open.
         assert_eq!(crate::scan::count_markers(&out), (2, 0));
-
-        // Task files: through Task::render, frontmatter and Log untouched.
-        let task = task_file(TASK);
-        let plan = task
-            .blocks
-            .iter()
-            .position(|b| matches!(b.md.kind, DocKind::List { .. }))
-            .unwrap();
-        let out = task.insert_remark(plan, Some(0), "split?").unwrap();
-        assert!(out.contains("- [ ] one\n  ^^^ split?\n\nSome paragraph."));
-        let after = Task::parse(Path::new("x.md"), &out).unwrap();
-        let before = Task::parse(Path::new("x.md"), TASK).unwrap();
-        assert_eq!(after.log, before.log);
     }
 
     #[test]
@@ -824,11 +694,6 @@ Some paragraph.
             (top.attached_to(0), top.attached_to(1), top.attached_to(2)),
             (None, None, Some(2))
         );
-        // Under a block that may not carry remarks, a marker attaches to it
-        // all the same: that block's rule decides.
-        let task = task_file(&TASK.replace("# Task: x\n", "^^^ q\n\n# Task: x\n"));
-        assert_eq!(task.attached_to(1), Some(0));
-        assert!(!task.blocks[0].commentable);
     }
 
     #[test]
@@ -860,29 +725,10 @@ Some paragraph.
         assert_eq!(spec(&out).open_remark(0, None), Some(7));
         assert_eq!(crate::scan::count_markers(&out), (1, 1));
 
-        // Task files: through Task::render, frontmatter and Log untouched.
-        let dialogue = "Some paragraph.\n\n^^^ q\n\n&&& a\n";
-        let content = TASK.replace("Some paragraph.\n", dialogue);
-        let doc = task_file(&content);
-        let paragraph = doc
-            .blocks
-            .iter()
-            .position(|b| b.md.lines == (14..=14))
-            .unwrap();
-        let out = doc.insert_remark(paragraph, None, "follow-up").unwrap();
-        assert_eq!(
-            out,
-            TASK.replace(
-                "Some paragraph.\n",
-                &format!("{dialogue}\n^^^ follow-up\n")
-            )
-        );
-        let before = Task::parse(Path::new("x.md"), &content).unwrap();
-        let after = Task::parse(Path::new("x.md"), &out).unwrap();
-        assert_eq!((after.front, after.log), (before.front, before.log));
         // The marker blocks themselves still take no remark.
+        let doc = spec("para\n\n^^^ q\n\n&&& a\n");
         assert_eq!(
-            doc.insert_remark(paragraph + 2, None, "x"),
+            doc.insert_remark(2, None, "x"),
             Err(READ_ONLY_MARKER.to_string())
         );
     }
@@ -914,39 +760,6 @@ Some paragraph.
             Doc::from_content(Path::new("specs/ctx.md"), "para\n\n^^^ end\n")
                 .unwrap();
         assert_eq!(tail.remove_remark(3, "^^^ end").unwrap(), "para\n");
-    }
-
-    #[test]
-    fn task_remark_delete_keeps_frontmatter_and_log() {
-        let content =
-            TASK.replace("Some paragraph.\n", "Some paragraph.\n\n^^^ why\n");
-        let doc = task_file(&content);
-        let line = doc.lines.iter().position(|l| l == "^^^ why").unwrap() + 1;
-        let out = doc.remove_remark(line, "^^^ why").unwrap();
-        assert_eq!(out, TASK);
-    }
-
-    #[test]
-    fn task_remark_edit_keeps_frontmatter_and_log() {
-        let content =
-            TASK.replace("Some paragraph.\n", "Some paragraph.\n\n^^^ why\n");
-        let doc = task_file(&content);
-        let block = doc
-            .blocks
-            .iter()
-            .position(|b| {
-                b.md.kind
-                    == (DocKind::Paragraph {
-                        marker: Some(Marker::Remark),
-                    })
-            })
-            .unwrap();
-        let line = doc.remark_line(block, None).unwrap();
-        let out = doc.replace_remark(line, "^^^ why", "why not").unwrap();
-        assert_eq!(out, content.replace("^^^ why\n", "^^^ why not\n"));
-        let before = Task::parse(Path::new("x.md"), &content).unwrap();
-        let after = Task::parse(Path::new("x.md"), &out).unwrap();
-        assert_eq!((after.front, after.log), (before.front, before.log));
     }
 
     #[test]

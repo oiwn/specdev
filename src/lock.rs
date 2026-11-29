@@ -1,9 +1,9 @@
 //! Safety for several `specdev` processes in one checkout.
 //!
-//! Commands that rewrite task files hold an exclusive `flock` on the
-//! `specs/tasks/` directory for their whole read-modify-write, so two agents
-//! can't take the same task number or lose each other's log entries. The
-//! directory itself is locked, so no lock file appears in the project.
+//! Commands that rewrite project Markdown hold an exclusive `flock` on the
+//! `specs/` directory for their whole read-modify-write, so two agents can't
+//! lose each other's edits. The directory itself is locked, so no lock file
+//! appears in the project. Stored-task concurrency belongs to the server.
 //! Files are written atomically (temp file + rename), so readers never see
 //! half a file.
 
@@ -12,7 +12,6 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::Error;
-use crate::task::TASKS_DIR;
 
 /// Held until dropped; the kernel also releases it if the process dies.
 pub struct ProjectLock {
@@ -20,10 +19,10 @@ pub struct ProjectLock {
 }
 
 impl ProjectLock {
-    /// Wait for the exclusive lock on `specs/tasks/`. Returns `None` when
-    /// the directory is missing, so the command reports its usual error.
+    /// Wait for the exclusive lock on `specs/`. Returns `None` when the
+    /// directory is missing, so the command reports its usual error.
     pub fn acquire(root: &Path) -> Result<Option<Self>, Error> {
-        let dir = root.join(TASKS_DIR);
+        let dir = root.join("specs");
         if !dir.is_dir() {
             return Ok(None);
         }
@@ -93,17 +92,17 @@ mod tests {
     #[test]
     fn lock_excludes_a_second_holder() {
         let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join(TASKS_DIR)).unwrap();
+        fs::create_dir_all(tmp.path().join("specs")).unwrap();
         let held = ProjectLock::acquire(tmp.path()).unwrap().unwrap();
         // flock is per open file description: a second open must wait.
-        let other = File::open(tmp.path().join(TASKS_DIR)).unwrap();
+        let other = File::open(tmp.path().join("specs")).unwrap();
         assert!(other.try_lock().is_err());
         drop(held);
         assert!(other.try_lock().is_ok());
     }
 
     #[test]
-    fn missing_tasks_dir_takes_no_lock() {
+    fn missing_specs_dir_takes_no_lock() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(ProjectLock::acquire(tmp.path()).unwrap().is_none());
     }

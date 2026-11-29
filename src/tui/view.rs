@@ -23,7 +23,7 @@ use crate::md::{DocKind, InlineSpan, Marker};
 
 use super::app::{Msg, pane_block, quit_now};
 use super::browser::Group;
-use super::doc::{Doc, FileKind};
+use super::doc::Doc;
 use super::theme::Theme;
 
 pub struct DocView {
@@ -336,15 +336,7 @@ impl Component for DocView {
             );
             return;
         };
-        let title = format!(
-            " {}{} ",
-            doc.path.display(),
-            if doc.kind == FileKind::DoneTask {
-                " — read-only"
-            } else {
-                ""
-            }
-        );
+        let title = format!(" {} ", doc.path.display());
         let block = pane_block(title, active, theme);
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -430,7 +422,6 @@ impl AppComponent<Msg, NoUserEvent> for DocView {
                 item: self.item,
             }),
             Key::Char('r') => Some(Msg::JumpTo(Group::Tracks)),
-            Key::Char('t') => Some(Msg::JumpTo(Group::Tasks)),
             Key::Char('s') => Some(Msg::JumpTo(Group::Specs)),
             Key::Char('>') | Key::Right | Key::Char('l') => self.enter_items(),
             Key::Char('<') => {
@@ -692,7 +683,6 @@ mod tests {
                 }),
             ),
             (Key::Char('r'), Some(Msg::JumpTo(Group::Tracks))),
-            (Key::Char('t'), Some(Msg::JumpTo(Group::Tasks))),
             (Key::Char('s'), Some(Msg::JumpTo(Group::Specs))),
             (Key::Char('['), Some(Msg::JumpGroup(-1))),
             (Key::Char(']'), Some(Msg::JumpGroup(1))),
@@ -923,16 +913,10 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_view_says_so_and_a_done_task_is_marked_read_only() {
+    fn an_empty_view_says_so() {
         let mut view = DocView::new(Theme::resolve(&Palette::default()).unwrap());
         let (_, rows) = drawn(&mut view, 60, 20);
         assert!(rows.join("\n").contains("select a file in the files pane"));
-        view.open(
-            Doc::from_content(Path::new("specs/tasks/done/0042-x.md"), "x\n")
-                .unwrap(),
-        );
-        let (_, rows) = drawn(&mut view, 60, 20);
-        assert!(rows.join("\n").contains(" — read-only"), "{rows:#?}");
     }
 
     #[test]

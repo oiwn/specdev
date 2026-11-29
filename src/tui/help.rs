@@ -35,12 +35,18 @@ impl HelpPopup {
             Line::raw("  PgUp/PgDn  page the files or the view"),
             Line::raw("  → or l     files → view → list items (> also steps in)"),
             Line::raw("  ← or h     list items → view → files (< also steps out)"),
-            Line::raw("  [ / ]      previous / next group of files"),
+            Line::raw(
+                "  [ / ]      previous / next group (tracks / tasks / specs)",
+            ),
             Line::raw("  Enter/g    focus view (files) · comment (view)"),
             Line::raw("  c          comment (reopens an open remark)"),
             Line::raw("  e          edit the ^^^ remark of the block or item"),
-            Line::raw("  d          files: fold done · view: delete a remark"),
-            Line::raw("  r / t / s  jump to tracks / tasks / specs"),
+            Line::raw("  d          view: delete a remark"),
+            Line::raw("  space      stored task: tick / untick a checkbox"),
+            Line::raw("  c          stored task: add ^^^ to the block"),
+            Line::raw("  a          stored task: add a timeline comment"),
+            Line::raw("  m          stored task: advance (choose a legal target)"),
+            Line::raw("  r / s      jump to tracks / specs"),
             Line::raw(
                 "  Esc        keep draft · leave list · back to files · quit",
             ),
@@ -58,7 +64,7 @@ impl HelpPopup {
 
 impl Component for HelpPopup {
     fn view(&mut self, f: &mut Frame, area: Rect) {
-        let popup = centered(area, area.width * 60 / 100, 24);
+        let popup = centered(area, area.width * 60 / 100, 28);
         let block = Block::bordered()
             .border_type(BorderType::Thick)
             .title(" help ");
@@ -173,12 +179,16 @@ mod tests {
             "PgUp/PgDn  page the files or the view",
             "→ or l     files → view → list items (> also steps in)",
             "← or h     list items → view → files (< also steps out)",
-            "[ / ]      previous / next group of files",
+            "[ / ]      previous / next group (tracks / tasks / specs)",
             "Enter/g    focus view (files) · comment (view)",
             "c          comment (reopens an open remark)",
             "e          edit the ^^^ remark of the block or item",
-            "d          files: fold done · view: delete a remark",
-            "r / t / s  jump to tracks / tasks / specs",
+            "d          view: delete a remark",
+            "space      stored task: tick / untick a checkbox",
+            "c          stored task: add ^^^ to the block",
+            "a          stored task: add a timeline comment",
+            "m          stored task: advance (choose a legal target)",
+            "r / s      jump to tracks / specs",
             "Esc        keep draft · leave list · back to files · quit",
             "q          quit: asks y / n (Ctrl-C quits at once)",
             "moving the files cursor previews the file at once;",

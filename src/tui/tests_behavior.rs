@@ -4,22 +4,34 @@
 
 use std::cell::Cell;
 use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use specdev_api::task::{Kind, Priority, Risk, Stage, Status, Task, TaskList};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use specdev_api::task::{
+    CommentRequest, Kind, MoveRequest, Priority, Risk, SetRequest, Stage, Status,
+    Task, TaskEvent, TaskEvents, TaskList, TaskView,
+};
 
 use super::app::{Model, to_event};
 use super::browser::Browser;
-use crate::issue::cache::{Cache, TaskClient};
+use crate::task::cache::{Cache, StoreClient, TaskClient};
 
 /// The notice bar's hints, one per focus: what the operator reads to know
 /// where the cursor is.
-const FILES_HINT: &str = "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/t/s · d done · q quit · ? help";
+const FILES_HINT: &str =
+    "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
 const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · c comment · e edit · d delete remark · q quit";
 const ITEM_HINT: &str = "↑↓ item · c comment item · e edit · d delete remark · ← or Esc leave list · q quit";
+const TASK_BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · c ^^^ · a comment · m advance · q quit";
+const TASK_ITEM_HINT: &str = "↑↓ item · space tick · c ^^^ · a comment · m advance · ← or Esc leave list · q quit";
 
 /// The terminal the tests draw on: wide enough for every hint behind a
 /// notice, tall enough for a page of blocks and the whole composer.
@@ -34,13 +46,7 @@ const ROWS: usize = HEIGHT as usize - 3;
 /// second item carries a remark, a code block, and a closing paragraph.
 const MIX: &str = "# Current Task Context: x\n\npara one\n\n- [ ] one\n- [ ] two\n  ^^^ why two\n\n```rust\nlet a = 1;\n```\n\ntail\n";
 
-/// A draft task file in the layout `specdev` writes it.
-const TASK: &str = "---\nid: 0001-x\nstatus: draft\nscope: []\ncreated: 2026-11-20\n---\n# Task: x\n\n## Plan\n\n- [ ] one\n\nSome paragraph.\n\n## Log\n\n- 2026-11-20 created: x\n";
-
-/// An archived task.
-const ARCHIVED: &str = "---\nid: 0000-old\nstatus: done\nscope: []\ncreated: 2026-11-19\n---\n# Task: old\n\n## Log\n\n- 2026-11-19 created: old\n";
-
-/// The task-list call, in memory: issue behavior tests never open a socket.
+/// The task-list call, in memory: task behavior tests never open a socket.
 struct FakeClient {
     reply: Result<TaskList, String>,
     calls: Cell<usize>,
@@ -65,8 +71,187 @@ impl TaskClient for FakeClient {
     }
 }
 
-/// A scratch project in a temp dir: `specs/` with `tasks/` (and its `done/`
-/// archive) and `tracks/`, holding the files a test hands in.
+/// A slow refusal makes the in-flight state observable without a live server.
+struct DownClient;
+
+impl TaskClient for DownClient {
+    fn tasks(
+        &self,
+        _query: &specdev_api::task::ListQuery,
+    ) -> Result<TaskList, String> {
+        Err("server unavailable".into())
+    }
+}
+
+impl StoreClient for DownClient {
+    fn get<T: DeserializeOwned>(&self, _path: &str) -> Result<T, String> {
+        thread::sleep(Duration::from_millis(50));
+        Err("server unavailable".into())
+    }
+
+    fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        _path: &str,
+        _body: &B,
+    ) -> Result<T, String> {
+        thread::sleep(Duration::from_millis(50));
+        Err("server unavailable".into())
+    }
+}
+
+#[derive(Clone)]
+struct MemoryStore {
+    state: Arc<Mutex<MemoryState>>,
+}
+
+struct MemoryState {
+    task: Task,
+    events: Vec<TaskEvent>,
+    posts: Vec<(String, Value)>,
+    fail: bool,
+    delay: Duration,
+}
+
+impl MemoryStore {
+    fn new(task: Task) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MemoryState {
+                task,
+                events: Vec::new(),
+                posts: Vec::new(),
+                fail: false,
+                delay: Duration::ZERO,
+            })),
+        }
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        self.state.lock().unwrap().delay = delay;
+    }
+
+    fn set_fail(&self, fail: bool) {
+        self.state.lock().unwrap().fail = fail;
+    }
+
+    fn body(&self) -> String {
+        self.state.lock().unwrap().task.body.clone()
+    }
+
+    fn posts(&self) -> Vec<(String, Value)> {
+        self.state.lock().unwrap().posts.clone()
+    }
+}
+
+impl TaskClient for MemoryStore {
+    fn tasks(
+        &self,
+        query: &specdev_api::task::ListQuery,
+    ) -> Result<TaskList, String> {
+        StoreClient::tasks(self, query)
+    }
+}
+
+impl StoreClient for MemoryStore {
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let delay = self.state.lock().unwrap().delay;
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+        let state = self.state.lock().unwrap();
+        if state.fail {
+            return Err("server unavailable".into());
+        }
+        let reply = if path.split('?').next() == Some(specdev_api::v1::TASKS) {
+            json!({ "tasks": [state.task.clone()] })
+        } else if path == specdev_api::v1::TASK.replace("{id}", &state.task.id) {
+            json!(TaskView {
+                task: state.task.clone(),
+                links: Vec::new(),
+            })
+        } else if path
+            == specdev_api::v1::TASK_EVENTS.replace("{id}", &state.task.id)
+        {
+            json!(TaskEvents {
+                events: state.events.clone(),
+            })
+        } else {
+            return Err(format!("unexpected GET {path}"));
+        };
+        serde_json::from_value(reply).map_err(|error| error.to_string())
+    }
+
+    fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let body = serde_json::to_value(body).map_err(|error| error.to_string())?;
+        let delay = self.state.lock().unwrap().delay;
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+        let mut state = self.state.lock().unwrap();
+        state.posts.push((path.to_string(), body.clone()));
+        if state.fail {
+            return Err("server unavailable".into());
+        }
+        let reply = if path
+            == specdev_api::v1::TASK_SET.replace("{id}", &state.task.id)
+        {
+            let request: SetRequest = serde_json::from_value(body).unwrap();
+            if request.version != state.task.version {
+                return Err(
+                    "specdev-server: task version conflict (conflict)".into()
+                );
+            }
+            state.task.version += 1;
+            state.task.updated += 1;
+            if let Some(body) = request.patch.body {
+                state.task.body = body;
+            }
+            json!({ "task": state.task.clone() })
+        } else if path == specdev_api::v1::TASK_MOVE.replace("{id}", &state.task.id)
+        {
+            let request: MoveRequest = serde_json::from_value(body).unwrap();
+            if request.version != state.task.version {
+                return Err(
+                    "specdev-server: task version conflict (conflict)".into()
+                );
+            }
+            let from = state.task.stage.map_or_else(
+                || state.task.status.to_string(),
+                |stage| format!("{}/{}", state.task.status, stage),
+            );
+            state.task.version += 1;
+            state.task.updated += 1;
+            state.task.status = request.status;
+            state.task.stage = request.stage;
+            json!({ "task": state.task.clone(), "from": from })
+        } else if path
+            == specdev_api::v1::TASK_COMMENT.replace("{id}", &state.task.id)
+        {
+            let request: CommentRequest = serde_json::from_value(body).unwrap();
+            state.task.updated += 1;
+            let event = TaskEvent {
+                id: format!("event-{}", state.events.len() + 1),
+                task: state.task.id.clone(),
+                at: state.task.updated,
+                actor: "operator".into(),
+                kind: request.kind,
+                body: request.body,
+                data: Value::Null,
+            };
+            state.events.push(event.clone());
+            json!(event)
+        } else {
+            return Err(format!("unexpected POST {path}"));
+        };
+        serde_json::from_value(reply).map_err(|error| error.to_string())
+    }
+}
+
+/// A scratch project in a temp dir: `specs/` with `tracks/`, holding the
+/// files a test hands in.
 struct Project {
     dir: tempfile::TempDir,
 }
@@ -74,9 +259,7 @@ struct Project {
 impl Project {
     fn new(files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["specs/tasks/done", "specs/tracks"] {
-            fs::create_dir_all(dir.path().join(sub)).unwrap();
-        }
+        fs::create_dir_all(dir.path().join("specs/tracks")).unwrap();
         let project = Self { dir };
         for (path, content) in files {
             project.write(path, content);
@@ -96,23 +279,31 @@ impl Project {
 fn stored_task() -> Task {
     Task {
         id: "k7f3".into(),
-        project: "0123456789abcdef".into(),
+        project: "specdev".into(),
         title: "Show stored tasks".into(),
         kind: Kind::Feature,
         status: Status::InProgress,
         stage: Some(Stage::Implement),
         priority: Priority::P1,
         risk: Risk::NeedsApproval,
+        grade: None,
         labels: vec!["api".into(), "task-store".into()],
         assignee: Some("worker-2".into()),
         parent: None,
         source: None,
         scope: vec!["src/tui".into()],
+        body: "## Plan\n\n- [ ] one\n- [ ] two\n\n## Acceptance\n\n- [ ] works\n"
+            .into(),
         goal: "List cached work.".into(),
         plan: "Render the task fields.".into(),
-        acceptance: "The issue opens read-only.".into(),
+        acceptance: "The task opens read-only.".into(),
         review: "Pending operator review.".into(),
         summary: "Shipped in the TUI.".into(),
+        attempts: 0,
+        blocked_reason: None,
+        approval: None,
+        approved_scope: Vec::new(),
+        baseline: Vec::new(),
         created: 1,
         updated: 2,
         version: 3,
@@ -131,6 +322,16 @@ fn cached_browser(project: &Project) -> Browser {
         })))
         .unwrap();
     Browser::with_cache(project.dir.path(), Cache::load_from(api_project, &dir))
+}
+
+fn online_browser(project: &Project, task: Task) -> Browser {
+    let mut cache = Cache::load_from(
+        crate::calllog::project(project.dir.path()),
+        &project.dir.path().join("cache"),
+    );
+    cache.tasks = vec![task];
+    cache.stale = false;
+    Browser::with_cache(project.dir.path(), cache)
 }
 
 /// The only place that touches the model: starts it on a temp project, feeds
@@ -171,13 +372,39 @@ impl Harness {
         }
     }
 
+    fn start_with_store<C>(project: Project, browser: Browser, store: C) -> Self
+    where
+        C: StoreClient + Send + 'static,
+    {
+        let model = Model::with_store(project.dir.path(), browser, store)
+            .expect("a specs project");
+        let terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        Self {
+            project,
+            model,
+            terminal,
+        }
+    }
+
+    fn settle_store(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.model.store_busy() {
+            self.model.tick();
+            assert!(Instant::now() < deadline, "stored-task worker timed out");
+            if self.model.store_busy() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.model.tick();
+    }
+
     fn cached(project: Project) -> Self {
         let browser = cached_browser(&project);
         Self::start_with_browser(project, browser)
     }
 
-    fn refresh_issues(&mut self, client: &impl TaskClient) -> bool {
-        self.model.refresh_issues_with(client)
+    fn refresh_tasks(&mut self, client: &impl TaskClient) -> bool {
+        self.model.refresh_tasks_with(client)
     }
 
     /// The app on a project holding one file, `specs/ctx.md`.
@@ -342,17 +569,14 @@ fn row_text(buffer: &Buffer, y: u16, columns: std::ops::Range<u16>) -> String {
         .to_string()
 }
 
-/// One file per browser group: a track, an open task, a spec, and an
-/// archived task.
+/// One Markdown file per browser group: a track and a spec.
 fn grouped() -> Project {
     Project::new(&[
         (
             "specs/tracks/alpha.md",
             "# Track: alpha\n\n## Goal\n\nShip it.\n\n## Checkpoints\n\n- 2026-11-20 — opened\n",
         ),
-        ("specs/tasks/0001-x.md", TASK),
         ("specs/ctx.md", MIX),
-        ("specs/tasks/done/0000-old.md", ARCHIVED),
     ])
 }
 
@@ -367,7 +591,7 @@ fn opens_on_the_first_file_with_it_previewed_and_the_files_focused() {
         ("specs/ctx.md", "# Current Task Context: x\n\na paragraph\n"),
         ("specs/overview.md", "Overview text\n"),
     ]));
-    // No tracks or tasks: the first spec, in file order.
+    // No tracks: the first spec, in file order.
     assert_eq!(h.pointed(), "ctx");
     let screen = h.screen();
     assert!(screen.contains("── specs"), "{screen}");
@@ -414,64 +638,36 @@ fn moving_the_files_cursor_previews_the_file_at_once() {
 }
 
 #[test]
-fn files_are_grouped_and_the_done_archive_stays_folded_until_d() {
+fn files_are_grouped_as_tracks_then_specs() {
     let mut h = Harness::start(grouped());
-    // Tracks first, then the tasks with their status, the specs, and the
-    // archive's header.
     let screen = h.screen();
-    for text in [
-        "── tracks",
-        "── tasks",
-        "0001-x (draft)",
-        "── specs",
-        "── done (1) ▸ d",
-    ] {
+    for text in ["── tracks", "alpha", "── specs", "ctx"] {
         assert!(screen.contains(text), "`{text}` missing: {screen}");
     }
-    assert!(!screen.contains("0000-old"), "folded: {screen}");
     assert_eq!(h.pointed(), "alpha");
-    // `d` in the files pane unfolds the archive; the cursor keeps its file.
-    h.ch('d');
-    let screen = h.screen();
-    assert!(screen.contains("── done (1) ▾"), "{screen}");
-    assert!(screen.contains("0000-old"), "{screen}");
-    assert_eq!(h.pointed(), "alpha");
-    // An archived task opens read-only.
-    for _ in 0..3 {
-        h.key(KeyCode::Down);
-    }
-    assert_eq!(h.pointed(), "0000-old (done)");
-    assert!(h.screen().contains(" — read-only "));
-    // Folding again drops its row: the cursor falls back to the file above.
-    h.ch('d');
+    h.key(KeyCode::Down);
     assert_eq!(h.pointed(), "ctx");
-    assert!(!h.screen().contains("0000-old"));
 }
 
 #[test]
-fn cached_issues_sit_between_tasks_and_specs_without_changing_markdown_groups() {
+fn cached_tasks_sit_between_tracks_and_specs() {
     let mut h = Harness::cached(grouped());
     let screen = h.screen();
     for text in [
         "── tracks",
-        "── tasks",
-        "── issues (stale)",
+        "── tasks (stale)",
         "k7f3 Show stored tasks (in-progress/implement)",
         "── specs",
-        "── done (1) ▸ d",
     ] {
         assert!(screen.contains(text), "`{text}` missing: {screen}");
     }
-    let ordered = ["── tracks", "── tasks", "── issues (stale)", "── specs"]
+    let ordered = ["── tracks", "── tasks (stale)", "── specs"]
         .map(|text| screen.find(text).unwrap());
     assert!(
         ordered.windows(2).all(|pair| pair[0] < pair[1]),
         "{ordered:?}"
     );
 
-    // The Markdown jump keys and archive fold keep their old targets.
-    h.ch('t');
-    assert_eq!(h.pointed(), "0001-x (draft)");
     h.ch(']');
     assert_eq!(
         h.pointed(),
@@ -481,27 +677,24 @@ fn cached_issues_sit_between_tasks_and_specs_without_changing_markdown_groups() 
     assert_eq!(h.pointed(), "ctx");
     h.ch('r');
     assert_eq!(h.pointed(), "alpha");
-    h.ch('d');
-    assert!(h.screen().contains("── done (1) ▾"));
-    assert!(h.screen().contains("0000-old"));
 }
 
 #[test]
-fn a_failed_issue_refresh_keeps_the_rows_and_only_marks_the_group_stale() {
+fn a_failed_task_refresh_keeps_the_rows_and_only_marks_the_group_stale() {
     let mut h = Harness::cached(grouped());
     let good = FakeClient::new(Ok(TaskList {
         tasks: vec![stored_task()],
     }));
-    assert!(h.refresh_issues(&good));
+    assert!(h.refresh_tasks(&good));
     let screen = h.screen();
-    assert!(screen.contains("── issues "), "{screen}");
-    assert!(!screen.contains("issues (stale)"), "{screen}");
+    assert!(screen.contains("── tasks "), "{screen}");
+    assert!(!screen.contains("tasks (stale)"), "{screen}");
 
     let down = FakeClient::new(Err("server unavailable".into()));
-    assert!(h.refresh_issues(&down));
+    assert!(h.refresh_tasks(&down));
     assert_eq!(down.calls.get(), 1);
     let screen = h.screen();
-    assert!(screen.contains("── issues (stale)"), "{screen}");
+    assert!(screen.contains("── tasks (stale)"), "{screen}");
     assert!(
         screen.contains("k7f3 Show stored tasks (in-progress/implement)"),
         "{screen}"
@@ -517,58 +710,310 @@ fn a_failed_issue_refresh_keeps_the_rows_and_only_marks_the_group_stale() {
 }
 
 #[test]
-fn opening_a_cached_issue_renders_its_fields_and_refuses_remarks() {
-    let mut h = Harness::cached(grouped());
-    h.ch('t');
+fn a_stored_write_reports_pending_then_its_refusal_without_blocking_keys() {
+    let project = grouped();
+    let browser = cached_browser(&project);
+    let model = Model::with_store(project.dir.path(), browser, DownClient).unwrap();
+    let terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+    let mut h = Harness {
+        project,
+        model,
+        terminal,
+    };
+
+    assert!(h.model.advance_task("k7f3", None));
+    assert!(h.model.store_pending());
+    h.ch('?');
+    assert!(h.shows_box("help"), "keys still run while the worker waits");
+    h.key(KeyCode::Esc);
+    for _ in 0..100 {
+        h.model.tick();
+        if !h.model.store_pending() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(!h.model.store_pending());
+    assert_eq!(h.model.store_error(), "server unavailable");
+    let screen = h.screen();
+    assert!(screen.contains("── tasks (stale)"), "{screen}");
+    assert!(screen.contains("k7f3 Show stored tasks"), "{screen}");
+    assert!(h.bar().contains("server unavailable"), "{}", h.bar());
+}
+
+#[test]
+fn opening_a_stored_task_shows_its_view_and_refreshes_from_the_worker() {
+    let project = grouped();
+    let mut cached = stored_task();
+    cached.title = "Cached task".into();
+    cached.body = "## Plan\n\n- [ ] cached item\n".into();
+    let browser = online_browser(&project, cached);
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store);
+
     h.ch(']');
-    assert_eq!(
-        h.pointed(),
-        "k7f3 Show stored tasks (in-progress/implement)"
+    assert!(
+        h.screen().contains("Cached task"),
+        "cached body opens at once"
     );
+    h.settle_store();
+
     let screen = h.screen();
     for text in [
-        "issue:k7f3",
-        "k7f3 Show stored tasks",
-        "kind: feature",
-        "status: in-progress/implement",
-        "priority: p1",
-        "risk: needs-approval",
-        "labels: api, task-store",
+        "k7f3 · Show stored tasks",
+        "k7f3 · in-progress/implement · feature · p1 · v3",
         "assignee: worker-2",
-        "version: 3",
-        "Goal",
-        "List cached work.",
-        "Plan",
-        "Render the task fields.",
-        "Acceptance",
-        "The issue opens read-only.",
-        "Review",
-        "Pending operator review.",
-        "Summary",
-        "Shipped in the TUI.",
+        "labels: api, task-store",
+        "plan: 0/2 · acceptance: 0/1",
+        "[ ] one",
+        "[ ] two",
+        "[ ] works",
+        "Timeline · no events",
     ] {
         assert!(screen.contains(text), "`{text}` missing: {screen}");
     }
-
-    h.key(KeyCode::Right);
-    h.ch('c');
-    assert!(!h.composing());
-    assert_eq!(h.bar(), bar("stored task is read-only", BLOCK_HINT));
-    h.ch('e');
-    assert!(!h.composing());
-    assert_eq!(h.bar(), bar("no ^^^ remark here to edit", BLOCK_HINT));
     assert!(
-        !h.model.tick(),
-        "a synthetic issue key is never re-opened as a file"
+        !screen.contains("kind: feature"),
+        "the old field dump is gone"
     );
+    assert!(
+        !screen.contains("cached item"),
+        "the worker result replaced it"
+    );
+    assert_eq!(h.bar(), TASK_BLOCK_HINT);
+    assert_eq!(h.model.stored_view().unwrap().task.version, 3);
     assert_eq!(h.read("specs/ctx.md"), MIX);
 }
 
 #[test]
-fn r_t_s_and_brackets_jump_between_groups_of_files() {
+fn space_ticks_and_unticks_the_stored_checkbox_with_its_version() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    store.set_delay(Duration::from_millis(80));
+    h.key(KeyCode::Char(' '));
+    assert!(h.model.store_pending());
+    assert!(h.bar().contains("saving…"), "{}", h.bar());
+    h.settle_store();
+    assert!(h.screen().contains("[x] one"));
+    assert_eq!(
+        store.body(),
+        stored_task().body.replace("- [ ] one", "- [x] one")
+    );
+
+    h.key(KeyCode::Char(' '));
+    h.settle_store();
+    assert!(h.screen().contains("[ ] one"));
+    let posts = store.posts();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        posts[0].0,
+        specdev_api::v1::TASK_SET.replace("{id}", "k7f3")
+    );
+    assert_eq!(posts[0].1["version"], 3);
+    assert_eq!(posts[1].1["version"], 4);
+    assert_eq!(h.model.stored_view().unwrap().task.version, 5);
+}
+
+#[test]
+fn a_refused_stored_advance_shows_the_gate_message() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+
+    h.ch('m');
+    assert!(h.shows_box("advance k7f3"));
+    assert!(h.has_line("in-progress/implement → in-progress/verify"));
+    h.ch('y');
+    h.settle_store();
+
+    assert!(store.posts().is_empty(), "a gate refusal sends no move");
+    assert!(
+        h.bar().contains("2 of 2 `## Plan` items unticked"),
+        "{}",
+        h.bar()
+    );
+    h.ch('?');
+    assert!(h.shows_box("help"));
+    assert!(
+        !h.bar().contains("unticked"),
+        "the next key clears the refusal"
+    );
+}
+
+#[test]
+fn stored_advance_can_choose_a_legal_branch() {
+    let project = grouped();
+    let mut task = stored_task();
+    task.status = Status::InProgress;
+    task.stage = Some(Stage::Verify);
+    let browser = online_browser(&project, task.clone());
+    let store = MemoryStore::new(task);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+
+    h.ch('m');
+    let screen = h.screen();
+    assert!(screen.contains("in-progress/review"), "{screen}");
+    assert!(screen.contains("in-progress/fix"), "{screen}");
+    assert!(h.has_line("in-progress/verify → in-progress/review"));
+    h.key(KeyCode::Down);
+    assert!(h.has_line("in-progress/verify → in-progress/fix"));
+    h.key(KeyCode::Enter);
+    h.settle_store();
+
+    assert!(h.screen().contains("in-progress/fix"));
+    let posts = store.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].0,
+        specdev_api::v1::TASK_MOVE.replace("{id}", "k7f3")
+    );
+    assert_eq!(posts[0].1["version"], 3);
+    assert_eq!(posts[0].1["stage"], "fix");
+}
+
+#[test]
+fn a_stored_remark_lands_as_a_caret_line() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+
+    h.ch('c');
+    assert!(h.composing());
+    h.type_text("why one?");
+    h.key(KeyCode::Enter);
+    h.settle_store();
+
+    // Under the picked item, indented to its text, like a Markdown file.
+    assert_eq!(
+        store.body(),
+        stored_task()
+            .body
+            .replace("- [ ] one\n", "- [ ] one\n  ^^^ why one?\n")
+    );
+    assert!(h.screen().contains("^^^ why one?"));
+    let posts = store.posts();
+    assert_eq!(posts[0].1["version"], 3);
+}
+
+#[test]
+fn a_stored_comment_uses_the_comment_composer_and_timeline() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+
+    h.ch('a');
+    assert!(h.shows_box("task comment"));
+    assert!(h.screen().contains("Enter adds comment"));
+    h.type_text("looks good");
+    h.key(KeyCode::Enter);
+    h.settle_store();
+
+    let posts = store.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].0,
+        specdev_api::v1::TASK_COMMENT.replace("{id}", "k7f3")
+    );
+    assert_eq!(posts[0].1["kind"], "comment");
+    assert_eq!(posts[0].1["body"], "looks good");
+    assert!(h.screen().contains("operator comment: looks good"));
+}
+
+#[test]
+fn a_transport_failure_marks_the_stored_task_offline() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+
+    store.set_fail(true);
+    h.key(KeyCode::Char(' '));
+    h.settle_store();
+    let footer = h.bar();
+    assert!(footer.contains("stale"), "{footer}");
+    assert!(footer.contains("server unavailable"), "{footer}");
+
+    h.key(KeyCode::Char(' '));
+    let footer = h.bar();
+    assert!(footer.contains("offline: read only"), "{footer}");
+    assert!(!h.model.store_pending());
+    assert!(store.posts().is_empty());
+    assert_eq!(store.body(), stored_task().body);
+}
+
+#[test]
+fn offline_stored_tasks_show_stale_and_block_every_edit() {
+    let project = grouped();
+    let browser = cached_browser(&project);
+    let store = MemoryStore::new(stored_task());
+    store.set_fail(true);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    assert!(h.bar().contains("stale"), "{}", h.bar());
+    assert!(h.bar().contains("server unavailable"), "{}", h.bar());
+
+    h.key(KeyCode::Right);
+    assert!(
+        !h.bar().contains("server unavailable"),
+        "the next key clears it"
+    );
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    for code in [
+        KeyCode::Char(' '),
+        KeyCode::Char('c'),
+        KeyCode::Char('a'),
+        KeyCode::Char('m'),
+    ] {
+        h.key(code);
+        let footer = h.bar();
+        assert!(footer.contains("stale"), "{footer}");
+        assert!(footer.contains("offline: read only"), "{footer}");
+        assert!(!h.composing());
+        assert!(!h.shows_box("advance k7f3"));
+        assert!(!h.model.store_pending());
+    }
+    assert!(store.posts().is_empty());
+    assert_eq!(store.body(), stored_task().body);
+    assert_eq!(h.model.stored_view().unwrap().task.body, stored_task().body);
+    assert!(h.bar().contains(TASK_ITEM_HINT));
+}
+
+#[test]
+fn r_s_and_brackets_jump_between_groups_of_files() {
     let mut h = Harness::start(grouped());
-    h.ch('t');
-    assert_eq!(h.pointed(), "0001-x (draft)");
     h.ch('s');
     assert_eq!(h.pointed(), "ctx");
     h.ch('r');
@@ -576,8 +1021,8 @@ fn r_t_s_and_brackets_jump_between_groups_of_files() {
     // From the view too: the jump lands back in the files pane.
     h.key(KeyCode::Tab);
     assert_eq!(h.bar(), BLOCK_HINT);
-    h.ch('t');
-    assert_eq!(h.pointed(), "0001-x (draft)");
+    h.ch('s');
+    assert_eq!(h.pointed(), "ctx");
     assert_eq!(h.bar(), FILES_HINT);
     // `[` and `]` go to the previous and the next group, and stop at the ends.
     h.ch('[');
@@ -585,17 +1030,15 @@ fn r_t_s_and_brackets_jump_between_groups_of_files() {
     h.ch('[');
     assert_eq!(h.pointed(), "alpha");
     h.ch(']');
-    assert_eq!(h.pointed(), "0001-x (draft)");
-    h.key(KeyCode::Tab);
-    h.ch(']');
     assert_eq!(h.pointed(), "ctx");
+    h.key(KeyCode::Tab);
+    h.ch('[');
+    assert_eq!(h.pointed(), "alpha");
     assert_eq!(h.bar(), FILES_HINT);
     h.ch(']');
-    assert_eq!(
-        h.pointed(),
-        "ctx",
-        "the folded archive is no group to land in"
-    );
+    assert_eq!(h.pointed(), "ctx");
+    h.ch(']');
+    assert_eq!(h.pointed(), "ctx", "no group after specs");
 }
 
 #[test]
@@ -964,25 +1407,6 @@ fn e_in_item_mode_edits_the_items_remark() {
 }
 
 #[test]
-fn a_remark_on_a_task_leaves_frontmatter_and_log_alone() {
-    let mut h = Harness::start(Project::new(&[("specs/tasks/0001-x.md", TASK)]));
-    assert_eq!(h.pointed(), "0001-x (draft)");
-    assert!(h.screen().contains("/specs/tasks/0001-x.md"));
-    h.key(KeyCode::Right);
-    for _ in 0..4 {
-        h.key(KeyCode::Down);
-    }
-    assert_eq!(h.framed(), "Some paragraph.");
-    h.ch('c');
-    h.type_text("why");
-    h.key(KeyCode::Enter);
-    assert_eq!(
-        h.read("specs/tasks/0001-x.md"),
-        TASK.replace("Some paragraph.\n", "Some paragraph.\n\n^^^ why\n")
-    );
-}
-
-#[test]
 fn d_asks_before_deleting_and_only_y_deletes() {
     let original = "- one\n  ^^^ first\n  ^^^ second\n- two\n";
     let mut h = Harness::on(original);
@@ -1218,12 +1642,16 @@ fn help_opens_on_question_and_any_key_closes_it() {
         "  PgUp/PgDn  page the files or the view",
         "  → or l     files → view → list items (> also steps in)",
         "  ← or h     list items → view → files (< also steps out)",
-        "  [ / ]      previous / next group of files",
+        "  [ / ]      previous / next group (tracks / tasks / specs)",
         "  Enter/g    focus view (files) · comment (view)",
         "  c          comment (reopens an open remark)",
         "  e          edit the ^^^ remark of the block or item",
-        "  d          files: fold done · view: delete a remark",
-        "  r / t / s  jump to tracks / tasks / specs",
+        "  d          view: delete a remark",
+        "  space      stored task: tick / untick a checkbox",
+        "  c          stored task: add ^^^ to the block",
+        "  a          stored task: add a timeline comment",
+        "  m          stored task: advance (choose a legal target)",
+        "  r / s      jump to tracks / specs",
         "  Esc        keep draft · leave list · back to files · quit",
         "  q          quit: asks y / n (Ctrl-C quits at once)",
         "  moving the files cursor previews the file at once;",
@@ -1289,24 +1717,13 @@ fn q_and_esc_ask_before_quitting() {
 
 #[test]
 fn read_only_targets_refuse_with_a_notice_and_stay_unwritten() {
-    let mut h = Harness::start(Project::new(&[("specs/tasks/0001-x.md", TASK)]));
-    // The frontmatter is specdev's.
+    let content = "---\nkey: value\n---\n# Example\n\npara\n";
+    let mut h = Harness::start(Project::new(&[("specs/example.md", content)]));
+    // Frontmatter is specdev-owned.
     h.ch('c');
     assert!(!h.composing());
     assert_eq!(h.bar(), bar("frontmatter is specdev-owned", BLOCK_HINT));
-    // So is everything from `## Log` down.
-    for _ in 0..5 {
-        h.key(KeyCode::Down);
-    }
-    assert_eq!(h.framed(), "Log");
-    h.ch('c');
-    assert!(!h.composing());
-    assert_eq!(h.bar(), bar("specdev-written section", BLOCK_HINT));
-    h.key(KeyCode::Down);
-    assert_eq!(h.framed(), "- 2026-11-20 created: x");
-    h.ch('c');
-    assert_eq!(h.bar(), bar("specdev-written section", BLOCK_HINT));
-    assert_eq!(h.read("specs/tasks/0001-x.md"), TASK);
+    assert_eq!(h.read("specs/example.md"), content);
 
     // Code blocks are skipped by scan, so remarks in them would be lost.
     let mut h = Harness::on(MIX);
@@ -1359,21 +1776,6 @@ fn read_only_targets_refuse_with_a_notice_and_stay_unwritten() {
         bar("remarks inside code blocks are ignored by scan", BLOCK_HINT)
     );
     assert_eq!(h.read("specs/ctx.md"), under_code);
-
-    // An archived task is read-only through and through.
-    let mut h = Harness::start(grouped());
-    h.ch('d');
-    for _ in 0..3 {
-        h.key(KeyCode::Down);
-    }
-    assert_eq!(h.pointed(), "0000-old (done)");
-    h.ch('c');
-    assert!(!h.composing());
-    assert_eq!(
-        h.bar(),
-        bar("archived task (done/) is read-only", BLOCK_HINT)
-    );
-    assert_eq!(h.read("specs/tasks/done/0000-old.md"), ARCHIVED);
 
     // A track's checkpoints are specdev's.
     let mut h = Harness::start(grouped());

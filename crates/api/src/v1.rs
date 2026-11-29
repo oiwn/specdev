@@ -6,6 +6,11 @@
 //! - `GET /v1/project` → [`Project`](crate::trust::Project) (needs the root header)
 //! - `POST /v1/project/reset` → [`Project`](crate::trust::Project): drops the
 //!   project's cache (needs the root header)
+//! - `GET /v1/projects` → [`ProjectList`](crate::project::ProjectList)
+//! - `GET /v1/projects/{slug}` →
+//!   [`Project`](crate::project::Project)
+//! - `POST /v1/projects/{slug}/set` [`ProjectPatch`](crate::project::ProjectPatch)
+//!   → [`Project`](crate::project::Project)
 //! - `POST /v1/decide` [`DecideRequest`] → [`DecideResponse`]
 //! - `POST /v1/code/stats` [`CodeStatsRequest`] → [`CodeStats`] (needs the
 //!   root header)
@@ -28,6 +33,12 @@ pub const STATUS: &str = "/v1/status";
 pub const HEALTH: &str = "/v1/health";
 pub const PROJECT: &str = "/v1/project";
 pub const PROJECT_RESET: &str = "/v1/project/reset";
+/// `GET`: every stored project ([`ProjectList`](crate::project::ProjectList)).
+pub const PROJECTS: &str = "/v1/projects";
+/// `GET`: one stored project by slug.
+pub const PROJECT_RECORD: &str = "/v1/projects/{slug}";
+/// `POST`: patch one stored project's editable metadata.
+pub const PROJECT_SET: &str = "/v1/projects/{slug}/set";
 pub const DECIDE: &str = "/v1/decide";
 pub const CODE_STATS: &str = "/v1/code/stats";
 pub const SHUTDOWN: &str = "/v1/shutdown";
@@ -56,6 +67,12 @@ pub const TASK: &str = "/v1/tasks/{id}";
 /// `POST`: patch editable fields if the supplied version is current
 /// ([`SetRequest`](crate::task::SetRequest)).
 pub const TASK_SET: &str = "/v1/tasks/{id}/set";
+/// `POST`: record the draft approval note if the supplied version is current
+/// ([`ApproveRequest`](crate::task::ApproveRequest)).
+pub const TASK_APPROVE: &str = "/v1/tasks/{id}/approve";
+/// `POST`: change implementation scope with a reason if the supplied version
+/// is current ([`ScopeRequest`](crate::task::ScopeRequest)).
+pub const TASK_SCOPE: &str = "/v1/tasks/{id}/scope";
 /// `POST`: change status and optionally stage if the supplied version is
 /// current ([`MoveRequest`](crate::task::MoveRequest)).
 pub const TASK_MOVE: &str = "/v1/tasks/{id}/move";
@@ -272,13 +289,13 @@ pub struct DecideResponse {
     pub answers: Map<String, Value>,
 }
 
-/// A thread: the mailbox. Its participants are agent names; `task` is a
-/// free reference to a task id or a track unit.
+/// A thread: the mailbox. Its participants are qualified agent addresses;
+/// `task` is a short task id in the thread's project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     /// Six characters: `t` plus five base32.
     pub id: String,
-    /// The trusted project's id.
+    /// The trusted project's slug.
     pub project: String,
     pub subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,7 +325,8 @@ impl ThreadStatus {
     }
 }
 
-/// One message in a thread. `to` is a name, or empty for all participants.
+/// One message in a thread. `from` and a non-empty `to` are qualified agent
+/// addresses; an empty `to` means all participants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     /// Six characters: `m` plus five base32.
@@ -356,7 +374,8 @@ impl MessageKind {
 /// new thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SendRequest {
-    /// The recipient; added to the thread's participants.
+    /// The recipient: `name` for this project or `name@slug`; added to the
+    /// thread's participants.
     pub to: String,
     pub body: String,
     #[serde(default)]
@@ -366,7 +385,7 @@ pub struct SendRequest {
     /// New thread only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subject: String,
-    /// New thread only.
+    /// New thread only: a short task id in the recipient's project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,6 +451,17 @@ pub fn valid_agent(name: &str) -> bool {
         && name.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
         })
+}
+
+/// Whether `address` is a bare agent name or `name@slug`. A bare name is
+/// local to the caller's project; a qualified name uses [`crate::project::valid_slug`].
+pub fn valid_address(address: &str) -> bool {
+    if valid_agent(address) {
+        return true;
+    }
+    address.split_once('@').is_some_and(|(name, slug)| {
+        valid_agent(name) && crate::project::valid_slug(slug)
+    })
 }
 
 /// Whether `id` has the shape of a mail id: the kind's prefix plus five
@@ -602,6 +632,27 @@ mod tests {
         }
         assert!(!valid_agent(&"a".repeat(33)));
         assert!(valid_agent(&"a".repeat(32)));
+    }
+
+    #[test]
+    fn addresses_are_bare_names_or_names_with_valid_project_slugs() {
+        for address in ["orch", "worker-1", "worker-1@specdev", "a@0", "x@a--b"] {
+            assert!(valid_address(address), "{address}");
+        }
+        for address in [
+            "",
+            "Coder",
+            "worker@Specdev",
+            "worker@-specdev",
+            "worker@specdev-",
+            "worker@spec_dev",
+            "worker@",
+            "@specdev",
+            "worker@specdev@other",
+            &format!("{}@specdev", "a".repeat(33)),
+        ] {
+            assert!(!valid_address(address), "{address}");
+        }
     }
 
     #[test]
