@@ -501,8 +501,8 @@ fn push_inlines<'a>(
             }
             value => {
                 match value {
-                    NodeValue::Strong => inner.strong = true,
-                    NodeValue::Emph => inner.emph = true,
+                    NodeValue::Strong(_) => inner.strong = true,
+                    NodeValue::Emph(_) => inner.emph = true,
                     NodeValue::Link(_) | NodeValue::Image(_) => inner.link = true,
                     _ => {}
                 }
