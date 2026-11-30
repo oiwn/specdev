@@ -155,22 +155,20 @@ pub fn diagnostics(
     diags
 }
 
-/// The gate for project Markdown: `specs/*.md` (ctx and overview have limits,
-/// the rest only the table rule), open tracks, and the root `CHANGELOG.md`.
+/// The gate for project Markdown: files under `specs/` (top-level ctx and
+/// overview have limits, the rest only the table rule), open tracks, and the
+/// root `CHANGELOG.md`.
 pub fn spec_diagnostics(
     root: &Path,
     config: &Config,
 ) -> Result<Vec<Diagnostic>, Error> {
     let specs = root.join("specs");
     let mut files: Vec<(std::path::PathBuf, Kind)> = Vec::new();
-    for entry in fs::read_dir(&specs)? {
-        let path = entry?.path();
-        if !path.is_file() || path.extension().is_none_or(|e| e != "md") {
-            continue;
-        }
+    for path in crate::fmt::markdown_files(&specs)? {
+        let top_level = path.parent() == Some(specs.as_path());
         let kind = match path.file_name().and_then(|n| n.to_str()) {
-            Some("ctx.md") => Kind::Ctx,
-            Some("overview.md") => Kind::Overview,
+            Some("ctx.md") if top_level => Kind::Ctx,
+            Some("overview.md") if top_level => Kind::Overview,
             _ => Kind::Spec,
         };
         files.push((path, kind));

@@ -55,13 +55,16 @@ pub fn run(root: &Path, format: Format) -> Result<(), Error> {
         });
     }
 
-    let mut extra: Vec<String> = Vec::new();
-    for entry in fs::read_dir(&specs_dir)? {
-        let fname = entry?.file_name().to_string_lossy().to_string();
-        if fname.ends_with(".md") && !CORE_FILES.contains(&fname.as_str()) {
-            extra.push(fname);
-        }
-    }
+    let mut extra: Vec<String> = crate::fmt::markdown_files(&specs_dir)?
+        .iter()
+        .map(|path| {
+            path.strip_prefix(&specs_dir)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
+        .filter(|name| !CORE_FILES.contains(&name.as_str()))
+        .collect();
     extra.sort();
     for name in extra {
         let content = fs::read_to_string(specs_dir.join(&name))?;

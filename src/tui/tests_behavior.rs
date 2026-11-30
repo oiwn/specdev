@@ -673,6 +673,39 @@ fn files_are_grouped_as_tracks_then_specs() {
 }
 
 #[test]
+fn nested_specs_show_relative_labels_and_reload_when_a_file_is_added() {
+    let project = Project::new(&[("specs/ctx.md", "# Context\n")]);
+    fs::create_dir_all(project.dir.path().join("specs/research")).unwrap();
+    fs::create_dir_all(project.dir.path().join("specs/other")).unwrap();
+    project.write("specs/research/latency.md", "# Latency\n");
+    project.write("specs/other/latency.md", "# Other latency\n");
+    let mut h = Harness::start(project);
+
+    let screen = h.screen();
+    assert!(screen.contains("research/latency"), "{screen}");
+    assert!(screen.contains("other/latency"), "{screen}");
+    assert_eq!(h.pointed(), "ctx");
+    h.key(KeyCode::Down);
+    assert_eq!(h.pointed(), "other/latency");
+    h.key(KeyCode::Down);
+    assert_eq!(h.pointed(), "research/latency");
+    assert!(h.screen().contains("/specs/research/latency.md"));
+    assert!(!h.model.browser.stale());
+
+    h.project
+        .write("specs/research/throughput.md", "# Throughput\n");
+    assert!(h.model.browser.stale(), "the nested directory changed");
+    h.model.refresh_browser();
+    assert!(h.screen().contains("research/throughput"));
+    assert_eq!(
+        h.pointed(),
+        "research/latency",
+        "the open file keeps its place"
+    );
+    assert!(!h.model.browser.stale());
+}
+
+#[test]
 fn cached_tasks_sit_between_tracks_and_specs() {
     let mut h = Harness::cached(grouped());
     let screen = h.screen();

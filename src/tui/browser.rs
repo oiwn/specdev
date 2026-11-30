@@ -13,7 +13,8 @@ use crate::track;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
-    /// File name without `.md`, or the stored task's slug.
+    /// File name without `.md`, or the specs-relative path without `.md` for a
+    /// nested spec, or the stored task's slug.
     pub label: String,
     /// Stored task id, shown separately so it can line up the slugs.
     pub task_id: Option<String>,
@@ -141,11 +142,14 @@ impl Browser {
     pub(crate) fn reload_files(&mut self, root: &Path) {
         let mut entries = Vec::new();
         let specs = root.join("specs");
-        let stamp_dirs = vec![specs.clone(), root.join(track::TRACKS_DIR)];
-        if let Ok(files) = crate::fmt::markdown_files(&specs) {
-            for path in files {
-                entries.push(entry(&path, Group::Specs));
+        let mut stamp_dirs = vec![root.join(track::TRACKS_DIR)];
+        if let Ok(listing) = crate::fmt::markdown_listing(&specs) {
+            stamp_dirs.extend(listing.directories);
+            for path in listing.files {
+                entries.push(spec_entry(&path, &specs));
             }
+        } else {
+            stamp_dirs.push(specs);
         }
         if let Ok(files) = track::files(root) {
             for path in files {
@@ -263,6 +267,15 @@ pub(crate) const TASK_KEY_PREFIX: &str = "task:";
 
 pub(crate) fn task_path(id: &str) -> PathBuf {
     PathBuf::from(format!("{TASK_KEY_PREFIX}{id}"))
+}
+
+fn spec_entry(path: &Path, specs: &Path) -> Entry {
+    let relative = path.strip_prefix(specs).unwrap_or(path);
+    let label = relative.with_extension("").display().to_string();
+    Entry {
+        label,
+        ..entry(path, Group::Specs)
+    }
 }
 
 fn entry(path: &Path, group: Group) -> Entry {

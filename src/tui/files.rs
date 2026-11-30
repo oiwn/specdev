@@ -910,6 +910,13 @@ mod tests {
     }
 
     #[test]
+    fn nested_spec_labels_fit_the_pane_and_preview_their_full_path() {
+        let pane = focused_pane(specs(&["research/latency"]));
+        assert_eq!(pane.width(200), 5 + "research/latency".len() as u16);
+        assert_eq!(pane.preview(), preview("research/latency"));
+    }
+
+    #[test]
     fn width_fits_the_longest_row_up_to_a_quarter() {
         // The text of the row, plus pointer (2) + borders (2) + a column of air.
         let long = "a-very-long-file-name-here";

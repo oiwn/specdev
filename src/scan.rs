@@ -36,7 +36,7 @@ pub fn run(root: &Path, format: Format) -> Result<(), Error> {
         resolved: 0,
         warnings: Vec::new(),
     };
-    // Top-level spec files and open tracks.
+    // Spec Markdown under specs/ and open tracks.
     for path in fmt::default_files(root)? {
         let remarks = parse_remarks(&fs::read_to_string(&path)?);
         for r in &remarks {

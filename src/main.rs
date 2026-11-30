@@ -93,7 +93,7 @@ enum Commands {
     Status,
     /// Normalize spec Markdown: unwrap paragraphs, `-` bullets, blank lines around headings
     Fmt {
-        /// Files to format; must be inside the default set (specs/*.md and open tracks)
+        /// Files to format; must be inside the default set (Markdown under specs/ and open tracks)
         files: Vec<PathBuf>,
         /// Report files that would change without writing; exit 1 if any
         #[arg(long)]

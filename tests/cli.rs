@@ -284,6 +284,45 @@ fn list_stats_shows_breakdown_columns() {
 }
 
 #[test]
+fn nested_specs_appear_in_list_status_scan_and_quality_checks() {
+    let tmp = init_tmp();
+    let dir = tmp.path();
+    let nested = dir.join("specs/research/latency.md");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::write(
+        &nested,
+        "# Latency\n\n| case | ms |\n|---|---|\n| p50 | 10 |\n",
+    )
+    .unwrap();
+
+    for args in [
+        vec!["list"],
+        vec!["list", "--stats"],
+        vec!["status"],
+        vec!["scan"],
+    ] {
+        let (out, err, code) = run(dir, &args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(
+            out.contains("research/latency.md"),
+            "{args:?} omitted the nested spec: {out}"
+        );
+    }
+
+    fs::write(
+        dir.join("specdev.toml"),
+        "[quality]\nforbid_tables = true\n",
+    )
+    .unwrap();
+    let (out, _, code) = run(dir, &["check"]);
+    assert_eq!(code, 0, "quality violations are warnings: {out}");
+    assert!(
+        out.contains("specs/research/latency.md:3: warning[md-table]"),
+        "got {out}"
+    );
+}
+
+#[test]
 fn help_and_version_exit_zero() {
     let tmp = TempDir::new().unwrap();
     let (out, _err, code) = run(tmp.path(), &["--help"]);
@@ -1204,6 +1243,44 @@ fn quality_gate_for_spec_files() {
 }
 
 #[test]
+fn fmt_check_covers_nested_specs() {
+    let tmp = init_tmp();
+    let dir = tmp.path();
+    let nested = dir.join("specs/research/latency.md");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    let unformatted = "# Latency\nA paragraph that\nwraps.\n";
+    fs::write(&nested, unformatted).unwrap();
+
+    let (out, _, code) = run(dir, &["fmt", "--check"]);
+    assert_eq!(code, 1, "got {out}");
+    assert!(
+        out.contains("Would reformat specs/research/latency.md"),
+        "got {out}"
+    );
+    assert_eq!(fs::read_to_string(&nested).unwrap(), unformatted);
+
+    let (out, _, code) = run(dir, &["check"]);
+    assert_eq!(code, 0, "unformatted is a warning: {out}");
+    assert!(
+        out.contains("specs/research/latency.md: warning[unformatted]"),
+        "got {out}"
+    );
+
+    let (out, err, code) = run(dir, &["fmt"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Formatted specs/research/latency.md"),
+        "got {out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&nested).unwrap(),
+        "# Latency\n\nA paragraph that wraps.\n"
+    );
+    let (out, _, code) = run(dir, &["fmt", "--check"]);
+    assert_eq!(code, 0, "got {out}");
+}
+
+#[test]
 fn fmt_normalizes_specs_and_check_flags_unformatted() {
     let tmp = init_tmp();
     let dir = tmp.path();
@@ -1281,7 +1358,7 @@ fn fmt_normalizes_specs_and_check_flags_unformatted() {
     let (_, err, code) = run(dir, &["fmt", "README.md"]);
     assert_eq!(code, 1);
     assert!(err.contains("README.md"), "got {err}");
-    assert!(err.contains("specs/*.md"), "got {err}");
+    assert!(err.contains("Markdown under specs/"), "got {err}");
     assert!(
         fs::read_to_string(dir.join("README.md"))
             .unwrap()

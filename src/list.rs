@@ -165,16 +165,18 @@ fn stats_report(specs_dir: &Path, files: &[String]) -> Result<StatsReport, Error
     Ok(StatsReport { files: stats })
 }
 
-/// List top-level specs/*.md in canonical order first, then the rest alphabetically.
+/// List Markdown under `specs/` in canonical order first, then the rest
+/// alphabetically by specs-relative path.
 fn collect_ordered(specs_dir: &Path) -> Result<Vec<String>, Error> {
-    let mut found: Vec<String> = Vec::new();
-    for entry in fs::read_dir(specs_dir)? {
-        let entry = entry?;
-        let fname = entry.file_name().to_string_lossy().to_string();
-        if fname.ends_with(".md") {
-            found.push(fname);
-        }
-    }
+    let found: Vec<String> = crate::fmt::markdown_files(specs_dir)?
+        .iter()
+        .map(|path| {
+            path.strip_prefix(specs_dir)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
+        .collect();
 
     let mut ordered: Vec<String> = Vec::new();
     for c in CANONICAL_ORDER {
@@ -283,6 +285,8 @@ mod tests {
         fs::write(specs.join("ctx.md"), "# c").unwrap();
         fs::write(specs.join("overview.md"), "# o").unwrap();
         fs::write(specs.join("alpha.md"), "# a").unwrap();
+        fs::create_dir_all(specs.join("research")).unwrap();
+        fs::write(specs.join("research/latency.md"), "# latency").unwrap();
 
         let order = collect_ordered(&specs).unwrap();
         assert_eq!(
@@ -291,6 +295,7 @@ mod tests {
                 "overview.md".to_string(),
                 "ctx.md".to_string(),
                 "alpha.md".to_string(),
+                "research/latency.md".to_string(),
                 "zebra.md".to_string(),
             ]
         );
