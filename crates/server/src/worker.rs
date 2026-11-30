@@ -77,11 +77,22 @@ struct State {
     configured: bool,
     active: bool,
     calls: u64,
+    latency_calls: u64,
     queue_wait_ms: f64,
     last_ms: f64,
+    avg_ms: f64,
     last_cost_usd: f64,
     total_cost_usd: f64,
     error: Option<String>,
+}
+
+impl State {
+    fn record_latency(&mut self, last_ms: f64) {
+        self.last_ms = last_ms;
+        self.latency_calls += 1;
+        self.avg_ms = ((self.latency_calls - 1) as f64 * self.avg_ms + last_ms)
+            / self.latency_calls as f64;
+    }
 }
 
 /// A cheap, cloneable handle to the worker. The worker thread exits once
@@ -112,8 +123,10 @@ impl Inference {
             configured: config.decider.is_some(),
             active: false,
             calls: 0,
+            latency_calls: 0,
             queue_wait_ms: 0.0,
             last_ms: 0.0,
+            avg_ms: 0.0,
             last_cost_usd: 0.0,
             total_cost_usd: 0.0,
             error: None,
@@ -171,6 +184,7 @@ impl Inference {
             active: state.active,
             calls: state.calls,
             last_ms: state.last_ms,
+            avg_ms: state.avg_ms,
             last_cost_usd: state.last_cost_usd,
             total_cost_usd: state.total_cost_usd,
             error: state.error.clone(),
@@ -218,7 +232,7 @@ fn run_worker(
         {
             let mut state = state.lock().unwrap();
             state.active = false;
-            state.last_ms = elapsed.as_secs_f64() * 1000.0;
+            state.record_latency(elapsed.as_secs_f64() * 1000.0);
             match &result {
                 Ok(decision) => {
                     state.calls += 1;
@@ -340,6 +354,24 @@ mod tests {
         assert!(report.error.is_none());
         drop(inference);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn average_latency_is_the_mean_over_completed_calls() {
+        let (inference, _receiver) =
+            Inference::new(&config(Duration::from_secs(30), Some(Arc::new(Fake))));
+        {
+            let mut state = inference.state.lock().unwrap();
+            state.record_latency(100.0);
+            state.calls += 1;
+            state.record_latency(900.0); // A failed call still has a duration.
+            state.record_latency(300.0);
+            state.calls += 1;
+        }
+        let report = inference.decider();
+        assert_eq!(report.calls, 2);
+        assert_eq!(report.last_ms, 300.0);
+        assert!((report.avg_ms - 1_300.0 / 3.0).abs() < f64::EPSILON);
     }
 
     #[tokio::test]

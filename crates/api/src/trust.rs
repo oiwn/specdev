@@ -26,6 +26,19 @@ pub struct Project {
     pub root: PathBuf,
 }
 
+/// Where a directory belongs for project identity. Trust is checked first so
+/// an existing trusted root keeps its identity even when a nested checkout is
+/// present; otherwise the nearest git root is the candidate for `specdev init`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Location {
+    /// The longest trusted root containing the path.
+    Project(TrustedRoot),
+    /// Inside a git repository that is not trusted.
+    Candidate { root: PathBuf },
+    /// Neither the path nor any ancestor contains a `.git` file or directory.
+    Outside,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum IdentityError {
     #[error("missing specdev-root header; call the server through the specdev CLI")]
@@ -34,8 +47,10 @@ pub enum IdentityError {
     NotAbsolute(String),
     #[error("specdev-root must not contain `.` or `..` (got `{0}`)")]
     DotSegment(String),
-    #[error("not trusted: run `specdev init` in {path} (trusted roots: {trusted})")]
-    NotTrusted { path: String, trusted: String },
+    #[error("not trusted: run `specdev init` in {path}")]
+    NotTrusted { path: String },
+    #[error("not in a project: {path} is not inside a git repository")]
+    NotProject { path: String },
     #[error("not a git project: {0} has no .git")]
     NotGit(String),
     #[error("cannot read {0}")]
@@ -88,9 +103,31 @@ pub fn load_trusted(file: &Path) -> Result<Vec<TrustedRoot>, IdentityError> {
     Ok(parsed.root)
 }
 
+/// Classify a directory by trust and its nearest git root. A `.git` file
+/// counts too, so linked worktrees are candidates just like regular checkouts.
+pub fn locate(path: &Path, trusted: &[TrustedRoot]) -> Location {
+    if let Some(root) = trusted
+        .iter()
+        .filter(|root| path.starts_with(&root.path))
+        .max_by_key(|root| root.path.components().count())
+    {
+        return Location::Project(root.clone());
+    }
+    match path
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+    {
+        Some(root) => Location::Candidate {
+            root: root.to_path_buf(),
+        },
+        None => Location::Outside,
+    }
+}
+
 /// Resolve the header against the trusted roots: the project is the longest
-/// trusted root equal to or containing the header path. The path is checked
-/// strictly and never rewritten.
+/// trusted root equal to or containing the header path. An untrusted path must
+/// be inside a git repository, and its init hint names that repository's root.
+/// The path is checked strictly and never rewritten.
 pub fn resolve(
     header: Option<&str>,
     trusted: &[TrustedRoot],
@@ -103,27 +140,20 @@ pub fn resolve(
     if value.split('/').any(|part| part == "." || part == "..") {
         return Err(IdentityError::DotSegment(value.to_string()));
     }
-    let path = Path::new(value);
-    let root = trusted
-        .iter()
-        .filter(|root| path.starts_with(&root.path))
-        .max_by_key(|root| root.path.components().count())
-        .ok_or_else(|| IdentityError::NotTrusted {
+    match locate(Path::new(value), trusted) {
+        Location::Project(root) => {
+            if !root.path.join(".git").exists() {
+                return Err(IdentityError::NotGit(root.path.display().to_string()));
+            }
+            Project::resolve(&root.path, root.slug.as_deref())
+        }
+        Location::Candidate { root } => Err(IdentityError::NotTrusted {
+            path: root.display().to_string(),
+        }),
+        Location::Outside => Err(IdentityError::NotProject {
             path: value.to_string(),
-            trusted: if trusted.is_empty() {
-                "none".to_string()
-            } else {
-                trusted
-                    .iter()
-                    .map(|root| root.path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-        })?;
-    if !root.path.join(".git").exists() {
-        return Err(IdentityError::NotGit(root.path.display().to_string()));
+        }),
     }
-    Project::resolve(&root.path, root.slug.as_deref())
 }
 
 impl Project {
@@ -228,6 +258,55 @@ mod tests {
         let sub = resolve(Some(&at(&f, "/crates/server")), &trusted).unwrap();
         assert_eq!(sub, exact);
         assert_eq!(exact.id, "specdev");
+    }
+
+    #[test]
+    fn locate_finds_a_trusted_project_from_a_nested_path() {
+        let f = fixture();
+        let trusted = trusted(&f.root);
+        let expected = Location::Project(trusted[0].clone());
+        assert_eq!(locate(&f.root, &trusted), expected);
+        assert_eq!(locate(&f.root.join("crates/server"), &trusted), expected);
+    }
+
+    #[test]
+    fn locate_finds_an_untrusted_git_directory() {
+        let f = fixture();
+        assert_eq!(
+            locate(&f.root.join("crates/server"), &[]),
+            Location::Candidate { root: f.root }
+        );
+    }
+
+    #[test]
+    fn locate_finds_an_untrusted_worktree_git_file() {
+        let f = fixture();
+        std::fs::remove_dir(f.root.join(".git")).unwrap();
+        std::fs::write(f.root.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert_eq!(
+            locate(&f.root.join("crates/server"), &[]),
+            Location::Candidate { root: f.root }
+        );
+    }
+
+    #[test]
+    fn locate_uses_the_nearest_git_root() {
+        let f = fixture();
+        let inner = f.root.join("nested");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        assert_eq!(
+            locate(&inner.join("src"), &[]),
+            Location::Candidate { root: inner }
+        );
+    }
+
+    #[test]
+    fn locate_is_outside_when_no_ancestor_is_a_repository() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nested = tmp.path().join("home/Documents");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(locate(&nested, &[]), Location::Outside);
     }
 
     #[test]
@@ -338,9 +417,46 @@ mod tests {
             assert!(matches!(err(Some(dotted)), IdentityError::DotSegment(_)));
         }
         // A sibling that only shares a name prefix is not inside the root.
-        let sibling = format!("{}-other", f.root.display());
-        let message = err(Some(&sibling)).to_string();
-        assert!(message.contains("run `specdev init` in"), "{message}");
+        let sibling = f.root.with_file_name("specdev-other");
+        std::fs::create_dir_all(sibling.join(".git")).unwrap();
+        let message = err(Some(sibling.to_str().unwrap())).to_string();
+        assert_eq!(
+            message,
+            format!("not trusted: run `specdev init` in {}", sibling.display())
+        );
+    }
+
+    #[test]
+    fn an_untrusted_subfolder_suggests_init_at_the_git_root() {
+        let f = fixture();
+        let err = resolve(Some(&at(&f, "/crates/server")), &[]).unwrap_err();
+        assert_eq!(
+            err,
+            IdentityError::NotTrusted {
+                path: f.root.display().to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_directory_outside_git_is_not_a_project() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("home");
+        std::fs::create_dir(&path).unwrap();
+        let err = resolve(Some(path.to_str().unwrap()), &[]).unwrap_err();
+        assert_eq!(
+            err,
+            IdentityError::NotProject {
+                path: path.display().to_string(),
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "not in a project: {} is not inside a git repository",
+                path.display()
+            )
+        );
     }
 
     #[test]
@@ -356,8 +472,15 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let file = tmp.path().join("no/.specdev/trusted.toml");
         assert!(load_trusted(&file).unwrap().is_empty());
-        let message = resolve(Some("/x"), &[]).unwrap_err().to_string();
-        assert!(message.contains("trusted roots: none"), "{message}");
+        let f = fixture();
+        let message = resolve(Some(&at(&f, "/crates/server")), &[])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            message,
+            format!("not trusted: run `specdev init` in {}", f.root.display())
+        );
+        assert!(!message.contains("trusted roots"), "{message}");
     }
 
     #[test]

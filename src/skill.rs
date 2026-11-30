@@ -1,11 +1,12 @@
 use std::cmp::Ordering;
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::Error;
 use crate::diag::Diagnostic;
+use crate::output::Palette;
 
 // The sources under `skills/` have the layout they install to: one folder
 // per skill, `specdev/` with its `references/`.
@@ -602,49 +603,6 @@ fn display_path(base: &Path) -> String {
     match base.strip_prefix(home_dir()) {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => base.display().to_string(),
-    }
-}
-
-/// ANSI palette for `skill check`, `skill install`, and `skill update`: raw
-/// escapes, only when stdout is a terminal and `NO_COLOR` is unset.
-struct Palette {
-    color: bool,
-}
-
-impl Palette {
-    fn detect() -> Self {
-        Palette {
-            color: std::io::stdout().is_terminal()
-                && std::env::var_os("NO_COLOR").is_none(),
-        }
-    }
-
-    fn paint(&self, code: &str, text: &str) -> String {
-        if self.color && !text.is_empty() {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_string()
-        }
-    }
-
-    fn bold(&self, text: &str) -> String {
-        self.paint("1", text)
-    }
-
-    fn green(&self, text: &str) -> String {
-        self.paint("32", text)
-    }
-
-    fn yellow(&self, text: &str) -> String {
-        self.paint("33", text)
-    }
-
-    fn red(&self, text: &str) -> String {
-        self.paint("31", text)
-    }
-
-    fn dim(&self, text: &str) -> String {
-        self.paint("2", text)
     }
 }
 

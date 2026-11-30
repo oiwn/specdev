@@ -140,6 +140,10 @@ pub struct Status {
     /// and from servers that predate store identity reporting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<StoreIdentity>,
+    /// A fresh probe of the configured store. Older servers omit it; clients
+    /// keep reading [`store`](Self::store) for compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_health: Option<StoreHealth>,
 }
 
 /// Server and store health. The route answers 200 even when the store is
@@ -297,6 +301,9 @@ pub struct Decider {
     pub calls: u64,
     /// Duration of the last call in ms.
     pub last_ms: f64,
+    /// Mean duration of completed calls this run, in ms.
+    #[serde(default)]
+    pub avg_ms: f64,
     /// `usage.cost` of the last call, in USD.
     pub last_cost_usd: f64,
     /// Sum of `usage.cost` over this run, in USD.
@@ -606,6 +613,16 @@ mod tests {
         assert!(status.cache.is_none());
         assert!(status.decider.is_none(), "pre-0.3 server");
         assert!(status.store.is_none(), "pre-store-identity server");
+        assert!(status.store_health.is_none(), "pre-store-health server");
+    }
+
+    #[test]
+    fn decider_from_a_server_without_average_latency_still_parses() {
+        let decider: Decider = serde_json::from_str(
+            r#"{"model":"jev","configured":true,"active":false,"calls":2,"last_ms":812.0,"last_cost_usd":0.0,"total_cost_usd":0.0,"error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(decider.avg_ms, 0.0);
     }
 
     fn thread() -> Thread {

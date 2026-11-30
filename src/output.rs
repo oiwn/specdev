@@ -1,6 +1,8 @@
 //! Command output: every command builds a serializable report, rendered as
 //! text for humans, JSON for tools, or TOON for LLM agents.
 
+use std::io::IsTerminal;
+
 use serde::Serialize;
 
 use crate::Error;
@@ -11,6 +13,53 @@ pub enum Format {
     Text,
     Json,
     Toon,
+}
+
+/// ANSI palette for human-readable command output: raw escapes, only when
+/// stdout is a terminal and `NO_COLOR` is unset.
+pub struct Palette {
+    pub color: bool,
+}
+
+impl Palette {
+    pub fn detect() -> Self {
+        Self {
+            color: std::io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none(),
+        }
+    }
+
+    fn paint(&self, code: &str, text: &str) -> String {
+        if self.color && !text.is_empty() {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    pub fn bold(&self, text: &str) -> String {
+        self.paint("1", text)
+    }
+
+    pub fn green(&self, text: &str) -> String {
+        self.paint("32", text)
+    }
+
+    pub fn yellow(&self, text: &str) -> String {
+        self.paint("33", text)
+    }
+
+    pub fn red(&self, text: &str) -> String {
+        self.paint("31", text)
+    }
+
+    pub fn dim(&self, text: &str) -> String {
+        self.paint("2", text)
+    }
+
+    pub fn cyan(&self, text: &str) -> String {
+        self.paint("36", text)
+    }
 }
 
 pub trait Report: Serialize {

@@ -1926,24 +1926,26 @@ fn service_status_sends_the_root_header_and_renders() {
     let (out, err, code) =
         run_with_socket(tmp.path(), &socket, &["service", "status"], "");
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("specdev-server 0.1.0 on"), "{out}");
-    assert!(
-        out.contains("model: ready on metal, loaded in 911 ms"),
-        "{out}"
-    );
-    assert!(
-        out.contains("queue: 0 waiting of 8, deadline 30 s"),
-        "{out}"
-    );
-    assert!(out.contains("project: proj (/x/proj, id proj)"), "{out}");
+    assert!(out.contains("specdev-server 0.1.0 ·"), "{out}");
     assert!(
         out.contains(
-            "store: ws://agentpi.example.ts.net:8000, namespace specdev, database tasks"
+            "decider  metal · ready · 1 load · loaded in 911 ms · last inference 69 ms"
         ),
         "{out}"
     );
     assert!(
-        out.contains("cache: 2 projects, 1 file, 0 functions"),
+        out.contains("queue    0 waiting of 8 · deadline 30 s"),
+        "{out}"
+    );
+    assert!(out.contains("project  proj · /x/proj · id proj"), "{out}");
+    assert!(
+        out.contains(
+            "store    configured · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("cache    2 projects · 1 file · 0 functions"),
         "{out}"
     );
     let (out, _, code) = run_with_socket(
@@ -1975,6 +1977,47 @@ fn service_status_sends_the_root_header_and_renders() {
 }
 
 #[test]
+fn service_status_renders_untrusted_and_non_project_rows() {
+    let tmp = TempDir::new().unwrap();
+    let mut candidate: serde_json::Value =
+        serde_json::from_str(STATUS_BODY).unwrap();
+    candidate["project"] = serde_json::Value::Null;
+    candidate["project_error"] =
+        serde_json::json!("not trusted: run `specdev init` in /private/project");
+    let mut outside = candidate.clone();
+    outside["project_error"] = serde_json::json!(
+        "not in a project: /Users/alexch is not inside a git repository"
+    );
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", candidate.to_string()),
+            ("200 OK", outside.to_string()),
+        ],
+    );
+
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["service", "status"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(
+            "project  none · not trusted, run specdev init in /private/project"
+        ),
+        "{out}"
+    );
+
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["service", "status"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("project  none · not in a project"), "{out}");
+    assert!(!out.contains("specdev init"), "{out}");
+    assert!(!out.contains("/Users/alexch"), "{out}");
+    assert!(!out.contains('\x1b'), "{out}");
+
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
 fn service_health_reports_components_and_exit_status() {
     let connected = serde_json::json!({
         "state": "connected",
@@ -1990,25 +2033,25 @@ fn service_health_reports_components_and_exit_status() {
             connected.clone(),
             true,
             0,
-            "store: connected to ws://agentpi.example.ts.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 12.50 ms)",
+            "store    connected · SurrealDB 4.0.1 · 12 ms · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks",
         ),
         (
             connected.clone(),
             false,
             0,
-            "store: connected to ws://agentpi.example.ts.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 12.50 ms)",
+            "store    connected · SurrealDB 4.0.1 · 12 ms · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks",
         ),
         (
             serde_json::json!({"state": "unconfigured"}),
             false,
             1,
-            "store: unconfigured (set SURREALDB_* in .env)",
+            "store    unconfigured · set SURREALDB_* in .env",
         ),
         (
             serde_json::json!({"state": "error", "message": "database\nrefused"}),
             false,
             1,
-            "store: error (database refused)",
+            "store    error · database refused",
         ),
     ] {
         let tmp = TempDir::new().unwrap();
@@ -2034,14 +2077,14 @@ fn service_health_reports_components_and_exit_status() {
         assert_eq!(actual, code, "{out}{err}");
         assert!(err.is_empty(), "{err}");
         let decider_line = if configured {
-            "decider: typesafe/jev-1.14 (ready)"
+            "decider  typesafe/jev-1.14 · ready"
         } else {
-            "decider: not configured (set OPENROUTER_API_KEY)"
+            "decider  typesafe/jev-1.14 · unconfigured · set OPENROUTER_API_KEY"
         };
         assert_eq!(
             out.lines().collect::<Vec<_>>(),
             vec![
-                "server: up (specdev-server 0.3.0, uptime 7s)",
+                "specdev-server 0.3.0 · up · uptime 7 s",
                 store_line,
                 decider_line,
             ]
@@ -2097,7 +2140,7 @@ fn service_health_reports_components_and_exit_status() {
     assert_eq!(code, 1);
     assert!(err.is_empty(), "{err}");
     assert_eq!(out.lines().count(), 1, "{out}");
-    assert!(out.contains("server: not running"), "{out}");
+    assert!(out.contains("specdev-server · not running"), "{out}");
     assert!(out.contains("specdev service start"), "{out}");
 
     let (out, err, code) =

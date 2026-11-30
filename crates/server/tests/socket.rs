@@ -542,21 +542,40 @@ fn project_comes_from_root_header_and_trust_file() {
     assert_eq!((status, body["name"].as_str()), (200, Some("proj")));
 
     let other = home.path().join("other");
-    let (status, body) = server.get("/project", &header(&other));
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    let (status, body) = server.get("/project", &header(&other.join("src")));
     assert_eq!((status, error_code(&body)), (403, "untrusted"));
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("run `specdev init` in")
+    assert_eq!(
+        body["error"]["message"].as_str().unwrap(),
+        format!("not trusted: run `specdev init` in {}", other.display())
     );
-    let (_, body) = server.get("/status", &header(&other));
+    let (_, body) = server.get("/status", &header(&other.join("src")));
     assert!(body["project"].is_null());
-    assert!(
-        body["project_error"]
-            .as_str()
-            .unwrap()
-            .contains("not trusted")
+    assert_eq!(
+        body["project_error"].as_str().unwrap(),
+        format!("not trusted: run `specdev init` in {}", other.display())
+    );
+
+    let outside = home.path().join("home");
+    std::fs::create_dir(&outside).unwrap();
+    let (status, body) = server.get("/project", &header(&outside));
+    assert_eq!((status, error_code(&body)), (403, "untrusted"));
+    assert_eq!(
+        body["error"]["message"].as_str().unwrap(),
+        format!(
+            "not in a project: {} is not inside a git repository",
+            outside.display()
+        )
+    );
+    let (_, body) = server.get("/status", &header(&outside));
+    assert!(body["project"].is_null());
+    assert_eq!(
+        body["project_error"].as_str().unwrap(),
+        format!(
+            "not in a project: {} is not inside a git repository",
+            outside.display()
+        )
     );
 
     let (status, body) = server.get("/project", "");

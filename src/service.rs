@@ -18,9 +18,10 @@ use serde_json::Value;
 use specdev_api::routes::{
     self, DecideRequest, DecideResponse, Decider, Health, Status, StoreHealth,
 };
+use specdev_api::trust::Project;
 
 use crate::Error;
-use crate::output::{self, Format, Report};
+use crate::output::{self, Format, Palette, Report};
 pub use client::Client;
 pub use transfer::{export, import};
 
@@ -37,9 +38,10 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long `specdev status` waits for the server's answer.
 const PRESENCE_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// Health includes a remote store probe; the server bounds that probe at
-/// 10 s, so give its reply a little room to arrive.
+/// Health and status include a remote store probe; the server bounds that
+/// probe at 10 s, so give its reply a little room to arrive.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `specdev service start`: run `specdev-server serve` in the background,
 /// detached from this terminal, and wait until it answers.
@@ -276,14 +278,9 @@ pub fn presence() -> Presence {
 /// project as the server sees it.
 pub fn status(format: Format) -> Result<(), Error> {
     let client = Client::from_env()?;
-    let status: Status = client.get(routes::STATUS)?;
-    output::emit(
-        &StatusReport {
-            socket: client.socket().display().to_string(),
-            status,
-        },
-        format,
-    )
+    let socket = client.socket().display().to_string();
+    let status: Status = client.with_timeout(STATUS_TIMEOUT).get(routes::STATUS)?;
+    output::emit(&StatusReport { socket, status }, format)
 }
 
 /// `specdev service health`: one line per component, with a non-zero exit
@@ -361,14 +358,33 @@ impl HealthReport {
     }
 }
 
+const ROW_LABEL_WIDTH: usize = 7;
+const DECIDER_WARN_MS: f64 = 1_500.0;
+const DECIDER_CRITICAL_MS: f64 = 5_000.0;
+const STORE_WARN_MS: f64 = 50.0;
+const STORE_CRITICAL_MS: f64 = 250.0;
+
 impl Report for HealthReport {
     fn text(&self) -> String {
+        self.render_text(&Palette::detect())
+    }
+}
+
+impl HealthReport {
+    fn render_text(&self, palette: &Palette) -> String {
         let mut lines = Vec::new();
         if self.server.state == "up" {
             lines.push(format!(
-                "server: up (specdev-server {}, uptime {}s)",
-                self.server.version.as_deref().unwrap_or("?"),
-                self.server.uptime_s.unwrap_or(0)
+                "{} · {} · {}",
+                palette.bold(&format!(
+                    "{SERVER_BIN} {}",
+                    self.server.version.as_deref().unwrap_or("?")
+                )),
+                palette.green("up"),
+                palette.dim(&format!(
+                    "uptime {} s",
+                    self.server.uptime_s.unwrap_or(0)
+                ))
             ));
         } else {
             let error =
@@ -378,46 +394,21 @@ impl Report for HealthReport {
             } else {
                 "not answering"
             };
-            lines.push(format!("server: {state} ({error})"));
+            lines.push(format!(
+                "{} · {} · {}",
+                palette.bold(SERVER_BIN),
+                palette.red(state),
+                palette.red(&error)
+            ));
         }
         if let Some(store) = &self.store {
-            lines.push(match store {
-                StoreHealth::Connected {
-                    endpoint,
-                    namespace,
-                    database,
-                    version,
-                    round_trip_ms,
-                    ..
-                } => format!(
-                    "store: connected to {} (SurrealDB {version}, {round_trip_ms:.2} ms)",
-                    store_location(endpoint, namespace, database)
-                ),
-                StoreHealth::Unconfigured => {
-                    "store: unconfigured (set SURREALDB_* in .env)".into()
-                }
-                StoreHealth::Error { message } => {
-                    format!("store: error ({})", one_line(message))
-                }
-            });
+            lines.push(row(palette, "store", &store_health_text(palette, store)));
         }
         if let Some(decider) = &self.decider {
-            lines.push(if decider.configured {
-                format!("decider: {} (ready)", decider.model)
-            } else {
-                "decider: not configured (set OPENROUTER_API_KEY)".into()
-            });
+            lines.push(row(palette, "decider", &decider_text(palette, decider)));
         }
         lines.join("\n")
     }
-}
-
-fn store_location(endpoint: &str, namespace: &str, database: &str) -> String {
-    format!("{endpoint}, namespace {namespace}, database {database}")
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Serialize)]
@@ -429,6 +420,12 @@ struct StatusReport {
 
 impl Report for StatusReport {
     fn text(&self) -> String {
+        self.render_text(&Palette::detect())
+    }
+}
+
+impl StatusReport {
+    fn render_text(&self, palette: &Palette) -> String {
         let Status {
             version,
             model,
@@ -438,86 +435,247 @@ impl Report for StatusReport {
             project_error,
             cache,
             store,
+            store_health,
         } = &self.status;
-        let mut lines =
-            vec![format!("specdev-server {version} on {}", self.socket)];
-        let model_line = match decider {
-            Some(decider) => {
-                let mut line = if decider.configured {
-                    format!("decider: {} (ready)", decider.model)
-                } else {
-                    format!(
-                        "decider: {} (not configured: no OPENROUTER_API_KEY)",
-                        decider.model
-                    )
-                };
-                if decider.calls > 0 {
-                    line.push_str(&format!(
-                        ", {} calls, last {:.0} ms, {} total",
-                        decider.calls,
-                        decider.last_ms,
-                        usd(decider.total_cost_usd)
-                    ));
-                }
-                if decider.active {
-                    line.push_str(", busy");
-                }
-                line
-            }
+        let mut lines = vec![format!(
+            "{} · {}",
+            palette.bold(&format!("{SERVER_BIN} {version}")),
+            palette.dim(&self.socket)
+        )];
+        let decider = match decider {
+            Some(decider) => decider_text(palette, decider),
             // Pre-0.3 servers report only the local-model shape.
-            None => {
-                let mut line =
-                    format!("model: {} on {}", model.state, model.device);
-                if model.loads > 0 {
-                    line.push_str(&format!(
-                        ", loaded in {:.0} ms, last inference {:.0} ms",
-                        model.load_ms, model.inference_ms
-                    ));
-                }
-                if model.active {
-                    line.push_str(", busy");
-                }
-                line
-            }
+            None => model_text(palette, model),
         };
-        lines.push(model_line);
-        if let Some(store) = store {
-            lines.push(format!(
-                "store: {}",
-                store_location(&store.endpoint, &store.namespace, &store.database)
-            ));
+        lines.push(row(palette, "decider", &decider));
+        if let Some(store) =
+            store_text(palette, store_health.as_ref(), store.as_ref())
+        {
+            lines.push(row(palette, "store", &store));
         }
-        let error = decider
-            .as_ref()
-            .and_then(|decider| decider.error.as_ref())
-            .or(model.error.as_ref());
-        if let Some(error) = error {
-            lines.push(format!("decider error: {error}"));
-        }
-        lines.push(format!(
-            "queue: {} waiting of {}, deadline {} s",
-            queue.waiting, queue.capacity, queue.timeout_s
+        let waiting = format!("{} waiting of {}", queue.waiting, queue.capacity);
+        let waiting = if queue.waiting > 0 {
+            palette.yellow(&waiting)
+        } else {
+            waiting
+        };
+        lines.push(row(
+            palette,
+            "queue",
+            &format!("{waiting} · deadline {} s", queue.timeout_s),
         ));
-        lines.push(match (project, project_error) {
-            (Some(project), _) => format!(
-                "project: {} ({}, id {})",
-                project.name,
-                project.root.display(),
-                project.id
-            ),
-            (None, Some(error)) => format!("project: none ({error})"),
-            (None, None) => "project: none".to_string(),
-        });
+        lines.push(row(
+            palette,
+            "project",
+            &project_text(palette, project.as_ref(), project_error.as_deref()),
+        ));
         if let Some(cache) = cache {
-            lines.push(format!(
-                "cache: {}, {}, {}",
-                count(cache.projects, "project"),
-                count(cache.files, "file"),
-                count(cache.functions, "function")
+            lines.push(row(
+                palette,
+                "cache",
+                &[
+                    count(cache.projects, "project"),
+                    count(cache.files, "file"),
+                    count(cache.functions, "function"),
+                ]
+                .join(" · "),
             ));
         }
         lines.join("\n")
     }
+}
+
+fn row(palette: &Palette, label: &str, body: &str) -> String {
+    let label = format!("{label:<width$}", width = ROW_LABEL_WIDTH);
+    format!("{}  {body}", palette.dim(&label))
+}
+
+fn latency(palette: &Palette, ms: f64, warn_ms: f64, critical_ms: f64) -> String {
+    let text = format!("{ms:.0} ms");
+    if ms < warn_ms {
+        palette.green(&text)
+    } else if ms < critical_ms {
+        palette.yellow(&text)
+    } else {
+        palette.red(&text)
+    }
+}
+
+fn decider_text(palette: &Palette, decider: &Decider) -> String {
+    let state = if !decider.configured {
+        palette.yellow("unconfigured")
+    } else if decider.active {
+        palette.yellow("busy")
+    } else {
+        palette.green("ready")
+    };
+    let mut parts = vec![palette.cyan(&decider.model), state];
+    if !decider.configured {
+        parts.push(palette.dim("set OPENROUTER_API_KEY"));
+    }
+    if decider.calls > 0 {
+        parts.push(palette.dim(&count(decider.calls, "call")));
+        parts.push(format!(
+            "last {}",
+            latency(
+                palette,
+                decider.last_ms,
+                DECIDER_WARN_MS,
+                DECIDER_CRITICAL_MS
+            )
+        ));
+        parts.push(format!(
+            "avg {}",
+            latency(
+                palette,
+                decider.avg_ms,
+                DECIDER_WARN_MS,
+                DECIDER_CRITICAL_MS
+            )
+        ));
+        parts.push(palette.dim(&format!("{} total", usd(decider.total_cost_usd))));
+    }
+    if let Some(error) = &decider.error {
+        parts.push(palette.red("error"));
+        parts.push(palette.red(&one_line(error)));
+    }
+    parts.join(" · ")
+}
+
+fn model_text(palette: &Palette, model: &routes::Model) -> String {
+    let state = match model.state.as_str() {
+        "ready" => palette.green("ready"),
+        "failed" | "error" => palette.red(&model.state),
+        "absent" | "loading" => palette.yellow(&model.state),
+        _ => palette.cyan(&model.state),
+    };
+    let mut parts = vec![palette.cyan(&model.device), state];
+    if model.loads > 0 {
+        parts.push(palette.dim(&count(model.loads as u64, "load")));
+        parts.push(format!(
+            "loaded in {}",
+            latency(palette, model.load_ms, DECIDER_WARN_MS, DECIDER_CRITICAL_MS)
+        ));
+        parts.push(format!(
+            "last inference {}",
+            latency(
+                palette,
+                model.inference_ms,
+                DECIDER_WARN_MS,
+                DECIDER_CRITICAL_MS,
+            )
+        ));
+    }
+    if model.active {
+        parts.push(palette.yellow("busy"));
+    }
+    if let Some(error) = &model.error {
+        parts.push(palette.red("error"));
+        parts.push(palette.red(&one_line(error)));
+    }
+    parts.join(" · ")
+}
+
+fn store_text(
+    palette: &Palette,
+    health: Option<&StoreHealth>,
+    identity: Option<&routes::StoreIdentity>,
+) -> Option<String> {
+    match health {
+        Some(health) => Some(store_health_text(palette, health)),
+        None => identity.map(|identity| {
+            format!(
+                "{} · {}",
+                palette.cyan("configured"),
+                palette.dim(&store_location(
+                    &identity.endpoint,
+                    &identity.namespace,
+                    &identity.database,
+                ))
+            )
+        }),
+    }
+}
+
+fn store_health_text(palette: &Palette, health: &StoreHealth) -> String {
+    match health {
+        StoreHealth::Connected {
+            endpoint,
+            namespace,
+            database,
+            version,
+            round_trip_ms,
+            ..
+        } => [
+            palette.green("connected"),
+            palette.cyan(&format!("SurrealDB {version}")),
+            latency(palette, *round_trip_ms, STORE_WARN_MS, STORE_CRITICAL_MS),
+            palette.dim(&store_location(endpoint, namespace, database)),
+        ]
+        .join(" · "),
+        StoreHealth::Unconfigured => {
+            format!(
+                "{} · {}",
+                palette.yellow("unconfigured"),
+                palette.dim("set SURREALDB_* in .env")
+            )
+        }
+        StoreHealth::Error { message } => format!(
+            "{} · {}",
+            palette.red("error"),
+            palette.red(&one_line(message))
+        ),
+    }
+}
+
+fn project_text(
+    palette: &Palette,
+    project: Option<&Project>,
+    project_error: Option<&str>,
+) -> String {
+    match (project, project_error) {
+        (Some(project), _) => format!(
+            "{} · {} · id {}",
+            palette.cyan(&project.name),
+            palette.dim(&project.root.display().to_string()),
+            palette.dim(&project.id)
+        ),
+        (None, Some(error)) => {
+            // Do not redisplay the root list even when talking to an older
+            // server whose error still included it.
+            let error = error
+                .split_once(" (trusted roots:")
+                .map_or(error, |(message, _)| message);
+            let error = one_line(error);
+            if let Some(path) =
+                error.strip_prefix("not trusted: run `specdev init` in ")
+            {
+                format!(
+                    "{} · {}, {}",
+                    palette.yellow("none"),
+                    palette.yellow("not trusted"),
+                    palette.dim(&format!("run specdev init in {path}"))
+                )
+            } else if error.starts_with("not in a project: ") {
+                format!(
+                    "{} · {}",
+                    palette.yellow("none"),
+                    palette.dim("not in a project")
+                )
+            } else {
+                format!("{} · {}", palette.yellow("none"), palette.red(&error))
+            }
+        }
+        (None, None) => palette.yellow("none"),
+    }
+}
+
+fn store_location(endpoint: &str, namespace: &str, database: &str) -> String {
+    format!("{endpoint} · namespace {namespace} · database {database}")
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn count(n: u64, word: &str) -> String {
@@ -617,6 +775,7 @@ mod tests {
             active: false,
             calls: 0,
             last_ms: 0.0,
+            avg_ms: 0.0,
             last_cost_usd: 0.0,
             total_cost_usd: 0.0,
             error: None,
@@ -641,6 +800,7 @@ mod tests {
 
     #[test]
     fn health_renders_one_line_per_component() {
+        let palette = Palette { color: false };
         let connected = health_report(StoreHealth::Connected {
             endpoint: "ws://agentpi.example.ts.net:8000".into(),
             namespace: "specdev".into(),
@@ -650,15 +810,15 @@ mod tests {
             round_trip_ms: 42.25,
         });
         assert_eq!(
-            connected.text(),
-            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: connected to ws://agentpi.example.ts.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 42.25 ms)\ndecider: typesafe/jev-1.14 (ready)"
+            connected.render_text(&palette),
+            "specdev-server 0.3.0 · up · uptime 12 s\nstore    connected · SurrealDB 4.0.1 · 42 ms · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks\ndecider  typesafe/jev-1.14 · ready"
         );
         assert!(connected.healthy());
 
         let unconfigured = health_report(StoreHealth::Unconfigured);
         assert_eq!(
-            unconfigured.text(),
-            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: unconfigured (set SURREALDB_* in .env)\ndecider: typesafe/jev-1.14 (ready)"
+            unconfigured.render_text(&palette),
+            "specdev-server 0.3.0 · up · uptime 12 s\nstore    unconfigured · set SURREALDB_* in .env\ndecider  typesafe/jev-1.14 · ready"
         );
         assert!(!unconfigured.healthy());
 
@@ -666,8 +826,8 @@ mod tests {
             message: "connection\nrefused".into(),
         });
         assert_eq!(
-            failed.text(),
-            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: error (connection refused)\ndecider: typesafe/jev-1.14 (ready)"
+            failed.render_text(&palette),
+            "specdev-server 0.3.0 · up · uptime 12 s\nstore    error · connection refused\ndecider  typesafe/jev-1.14 · ready"
         );
         assert!(!failed.healthy());
 
@@ -682,11 +842,9 @@ mod tests {
             },
             false,
         );
-        assert!(
-            no_decider
-                .text()
-                .ends_with("decider: not configured (set OPENROUTER_API_KEY)")
-        );
+        assert!(no_decider.render_text(&palette).ends_with(
+            "decider  typesafe/jev-1.14 · unconfigured · set OPENROUTER_API_KEY"
+        ));
         assert!(no_decider.healthy());
     }
 
@@ -696,10 +854,201 @@ mod tests {
             "specdev-server is not running (no server at /tmp/s.sock);\nstart it with `specdev service start`".into(),
         );
         assert_eq!(
-            report.text(),
-            "server: not running (specdev-server is not running (no server at /tmp/s.sock); start it with `specdev service start`)"
+            report.render_text(&Palette { color: false }),
+            "specdev-server · not running · specdev-server is not running (no server at /tmp/s.sock); start it with `specdev service start`"
         );
         assert!(!report.healthy());
+    }
+
+    fn status_report() -> StatusReport {
+        let mut decider = decider(true);
+        decider.calls = 2;
+        decider.last_ms = 812.0;
+        decider.avg_ms = 640.0;
+        decider.total_cost_usd = 0.001;
+        StatusReport {
+            socket: "/tmp/specdev-server.sock".into(),
+            status: Status {
+                version: "0.3.0".into(),
+                model: routes::Model {
+                    state: "ready".into(),
+                    device: "openrouter".into(),
+                    active: false,
+                    loads: 0,
+                    load_ms: 0.0,
+                    queue_wait_ms: 0.0,
+                    inference_ms: decider.last_ms,
+                    error: None,
+                },
+                decider: Some(decider),
+                queue: routes::Queue {
+                    waiting: 0,
+                    capacity: 8,
+                    timeout_s: 30,
+                },
+                project: Some(Project {
+                    id: "proj".into(),
+                    name: "proj".into(),
+                    root: "/x/proj".into(),
+                }),
+                project_error: None,
+                cache: Some(routes::Cache {
+                    projects: 1,
+                    files: 2,
+                    functions: 3,
+                    parses: 0,
+                }),
+                store: Some(routes::StoreIdentity {
+                    endpoint: "ws://agentpi.example.ts.net:8000".into(),
+                    namespace: "specdev".into(),
+                    database: "tasks".into(),
+                    auth_level: routes::StoreAuthLevel::Root,
+                }),
+                store_health: Some(StoreHealth::Connected {
+                    endpoint: "ws://agentpi.example.ts.net:8000".into(),
+                    namespace: "specdev".into(),
+                    database: "tasks".into(),
+                    auth_level: routes::StoreAuthLevel::Root,
+                    version: "4.0.1".into(),
+                    round_trip_ms: 12.4,
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn status_renders_aligned_rows_and_latencies_without_color() {
+        let report = status_report();
+        assert_eq!(
+            report.render_text(&Palette { color: false }),
+            "specdev-server 0.3.0 · /tmp/specdev-server.sock\ndecider  typesafe/jev-1.14 · ready · 2 calls · last 812 ms · avg 640 ms · $0.001 total\nstore    connected · SurrealDB 4.0.1 · 12 ms · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks\nqueue    0 waiting of 8 · deadline 30 s\nproject  proj · /x/proj · id proj\ncache    1 project · 2 files · 3 functions"
+        );
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["decider"]["avg_ms"], 640.0);
+        assert_eq!(json["store_health"]["state"], "connected");
+        assert!(json["store"].is_object());
+    }
+
+    #[test]
+    fn status_never_redisplays_trusted_roots() {
+        let mut report = status_report();
+        report.status.project = None;
+        report.status.project_error = Some(
+            "not trusted: run `specdev init` in /private/project (trusted roots: /secret/a, /secret/b)".into(),
+        );
+        let text = report.render_text(&Palette { color: false });
+        assert!(
+            text.contains(
+                "project  none · not trusted, run specdev init in /private/project"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("trusted roots"), "{text}");
+        assert!(!text.contains("/secret"), "{text}");
+    }
+
+    #[test]
+    fn project_row_renders_a_trusted_project_without_color() {
+        let palette = Palette { color: false };
+        let project = Project {
+            id: "proj".into(),
+            name: "proj".into(),
+            root: "/x/proj".into(),
+        };
+        assert_eq!(
+            row(
+                &palette,
+                "project",
+                &project_text(&palette, Some(&project), None)
+            ),
+            "project  proj · /x/proj · id proj"
+        );
+    }
+
+    #[test]
+    fn project_row_renders_an_untrusted_git_root_without_color() {
+        let palette = Palette { color: false };
+        let error = specdev_api::trust::IdentityError::NotTrusted {
+            path: "/private/project".into(),
+        }
+        .to_string();
+        assert_eq!(
+            row(
+                &palette,
+                "project",
+                &project_text(&palette, None, Some(&error)),
+            ),
+            "project  none · not trusted, run specdev init in /private/project"
+        );
+    }
+
+    #[test]
+    fn project_row_renders_outside_a_project_without_color() {
+        let palette = Palette { color: false };
+        let error = specdev_api::trust::IdentityError::NotProject {
+            path: "/Users/alexch".into(),
+        }
+        .to_string();
+        assert_eq!(
+            row(
+                &palette,
+                "project",
+                &project_text(&palette, None, Some(&error)),
+            ),
+            "project  none · not in a project"
+        );
+    }
+
+    #[test]
+    fn status_omits_decider_latency_before_any_calls() {
+        let mut report = status_report();
+        report.status.decider = Some(decider(false));
+        let text = report.render_text(&Palette { color: false });
+        assert!(
+            text.contains(
+                "decider  typesafe/jev-1.14 · unconfigured · set OPENROUTER_API_KEY"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("last "), "{text}");
+        assert!(!text.contains("avg "), "{text}");
+    }
+
+    #[test]
+    fn latency_colors_follow_component_thresholds() {
+        let palette = Palette { color: true };
+        assert_eq!(
+            latency(&palette, 49.9, STORE_WARN_MS, STORE_CRITICAL_MS),
+            "\x1b[32m50 ms\x1b[0m"
+        );
+        assert_eq!(
+            latency(&palette, 50.0, STORE_WARN_MS, STORE_CRITICAL_MS),
+            "\x1b[33m50 ms\x1b[0m"
+        );
+        assert_eq!(
+            latency(&palette, 249.9, STORE_WARN_MS, STORE_CRITICAL_MS),
+            "\x1b[33m250 ms\x1b[0m"
+        );
+        assert_eq!(
+            latency(&palette, 250.0, STORE_WARN_MS, STORE_CRITICAL_MS),
+            "\x1b[31m250 ms\x1b[0m"
+        );
+        assert_eq!(
+            latency(&palette, 1_499.0, DECIDER_WARN_MS, DECIDER_CRITICAL_MS),
+            "\x1b[32m1499 ms\x1b[0m"
+        );
+        assert_eq!(
+            latency(&palette, 1_500.0, DECIDER_WARN_MS, DECIDER_CRITICAL_MS),
+            "\x1b[33m1500 ms\x1b[0m"
+        );
+        assert_eq!(
+            latency(&palette, 4_999.0, DECIDER_WARN_MS, DECIDER_CRITICAL_MS),
+            "\x1b[33m4999 ms\x1b[0m"
+        );
+        assert_eq!(
+            latency(&palette, 5_000.0, DECIDER_WARN_MS, DECIDER_CRITICAL_MS),
+            "\x1b[31m5000 ms\x1b[0m"
+        );
     }
 
     fn report() -> DecideReport {

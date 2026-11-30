@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use specdev_api::trust::TRUST_FILE as FILE;
+use specdev_api::trust::{Location, TRUST_FILE as FILE, TrustedRoot};
 
 use crate::Error;
 
@@ -114,22 +114,24 @@ pub fn offer(
     Ok(Outcome::Added)
 }
 
-/// The current project's slug, including when called from a trusted subfolder.
-/// An untrusted directory falls back to the same folder-name rule as the server.
+/// The current project's slug, including when called from a subfolder of a
+/// trusted or untrusted git repository. Outside a repository, keep the local
+/// folder-name fallback used for call logging.
 pub fn project_slug(root: &Path) -> Result<String, Error> {
     let file = home().join(FILE);
     let trusted = specdev_api::trust::load_trusted(&file)
         .map_err(|err| Error::Config(err.to_string()))?;
-    let current = trusted
-        .iter()
-        .filter(|entry| root.starts_with(&entry.path))
-        .max_by_key(|entry| entry.path.components().count());
-    match current {
-        Some(entry) => entry
+    project_slug_at(root, &trusted)
+}
+
+fn project_slug_at(root: &Path, trusted: &[TrustedRoot]) -> Result<String, Error> {
+    match specdev_api::trust::locate(root, trusted) {
+        Location::Project(entry) => entry
             .slug
             .clone()
             .map_or_else(|| derived_slug(&entry.path), Ok),
-        None => derived_slug(root),
+        Location::Candidate { root } => derived_slug(&root),
+        Location::Outside => derived_slug(root),
     }
 }
 
@@ -434,6 +436,32 @@ mod tests {
         for folder in ["---", "é", &format!("{}-tail", "a".repeat(31))] {
             assert!(derived_slug(&Path::new("/checkout").join(folder)).is_err());
         }
+    }
+
+    #[test]
+    fn project_slug_uses_the_classified_root() {
+        let root = project();
+        let nested = root.path().join("src/nested");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            project_slug_at(&nested, &[]).unwrap(),
+            derived_slug(root.path()).unwrap()
+        );
+
+        let trusted = [TrustedRoot {
+            path: root.path().to_path_buf(),
+            slug: Some("stable-project".into()),
+        }];
+        assert_eq!(
+            project_slug_at(&nested, &trusted).unwrap(),
+            "stable-project"
+        );
+
+        let outside = TempDir::new().unwrap();
+        assert_eq!(
+            project_slug_at(outside.path(), &trusted).unwrap(),
+            derived_slug(outside.path()).unwrap()
+        );
     }
 
     #[test]

@@ -179,9 +179,9 @@ impl From<IdentityError> for ApiError {
             | IdentityError::DotSegment(_) => {
                 (StatusCode::BAD_REQUEST, code::BAD_REQUEST)
             }
-            IdentityError::NotTrusted { .. } | IdentityError::NotGit(_) => {
-                (StatusCode::FORBIDDEN, code::UNTRUSTED)
-            }
+            IdentityError::NotTrusted { .. }
+            | IdentityError::NotProject { .. }
+            | IdentityError::NotGit(_) => (StatusCode::FORBIDDEN, code::UNTRUSTED),
             IdentityError::TrustFile(_) | IdentityError::InvalidSlug { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, code::INTERNAL)
             }
@@ -715,6 +715,8 @@ async fn status(
             Err(error) => (None, Some(error.to_string())),
         },
     };
+    let store = app.database.identity();
+    let store_health = app.database.health().await;
     Json(routes::Status {
         version: env!("CARGO_PKG_VERSION").into(),
         model: app.inference.model(),
@@ -723,7 +725,8 @@ async fn status(
         project,
         project_error,
         cache: Some(app.store.counts()),
-        store: app.database.identity(),
+        store,
+        store_health: Some(store_health),
     })
 }
 
@@ -1761,6 +1764,16 @@ mod tests {
             let json = serde_json::to_string(&report).unwrap();
             assert!(!json.contains("test-key"), "{json}");
         }
+    }
+
+    #[tokio::test]
+    async fn status_includes_the_store_probe() {
+        let app = app(Arc::new(SurrealMail::new(Database::unconfigured()))).await;
+        let Json(report) = status(State(app), HeaderMap::new()).await;
+        assert!(report.store.is_none());
+        assert_eq!(report.store_health, Some(routes::StoreHealth::Unconfigured));
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["store_health"], json!({"state": "unconfigured"}));
     }
 
     #[test]
