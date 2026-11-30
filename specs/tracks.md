@@ -1,6 +1,6 @@
 # Tracks — continuous tasks
 
-Design, 2026-11-11, simplified after operator review. Built in release 0.5. Example: `specs/tracks/specdev-service.md`.
+Design, 2026-11-11, simplified after operator review. Built in release 0.5. Example: `specs/tracks/release.md`.
 
 ## Why
 

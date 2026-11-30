@@ -211,7 +211,7 @@ The `ctrl+c` restart and typed `/new` and `/compact` below are measured fallback
 ### What the trial changed
 
 - **The orchestrator skill** (`skills/orchestrator/SKILL.md`) holds the two-step wait, the role prompts above, and the context recipes (`/new`, `/compact`, the pid fallback).
-- **`ws up` must wait for an idle shell** (`pane.process_info`) before each `agent.start`; see the race above (track `release-bugs`).
+- **`ws up` must wait for an idle shell** (`pane.process_info`) before each `agent.start`; see the race above (fixed 2026-11-22, `CHANGELOG.md`).
 - **No specdev agent or session machinery:** herdr and the agents' own commands cover it.
 
 ## Build order

@@ -37,7 +37,7 @@ Release 0.5 is published by the operator by hand (`cargo publish` for api, serve
 
 - Done: 0023 slim CLI and workspace, 0024 server bootstrap with persistent inference, 0035 project identity.
 - Service chain (approved 2026-11-10): 0039 protocol research → 0040 server on the socket, MCP removed → 0041 CLI client → 0028 in-memory SurrealDB (removed again 2026-11-11).
-- Everything after that runs on the track `specs/tracks/specdev-service.md`: release 0.5 first, then decisions from real use. Drafts 0015 ranking and 0016 complexity wait for a Jev eval.
+- Everything after that runs on the tracks `specs/tracks/release.md` (what ships) and `specs/tracks/workflow.md` (store and pipeline). Ranking and complexity hints from Jev are an idea (`specs/ideas.md`, "Jev ranks the open tasks").
 
 ## Defaults for later work
 

@@ -2,9 +2,9 @@
 
 Committed future direction, in rough priority order. The task pipeline ("Dark Factory", design in `specs/factory.md`) is implemented through `task done`, `check`, the quality gate, and `fmt` — see CHANGELOG.md 2026-10-03 to 2026-10-05.
 
-## Next — release 0.5
+## Next — release 0.5.2
 
-Agreed 2026-11-11; contract: `specs/binaries.md`. One run on the track `specs/tracks/specdev-service.md`: remove SurrealDB → track machinery (`specs/tracks.md`) → code stats on the server → `service start|stop` and Metal by default → skill and docs → release prep. The operator publishes.
+Tasks in the store on the operator's Pi, the TUI as the operator's surface, a Nix flake, docs and website; a few days of polish first. Tracks: `specs/tracks/release.md` (what ships), `specs/tracks/ui.md` (spec `specs/tui.md`), `specs/tracks/workflow.md` (store, pipeline simplification, agent workflow). Release 0.5 itself was never published; 0.5.2 replaces it.
 
 ## After 0.5
 
@@ -12,11 +12,9 @@ Agreed 2026-11-11; contract: `specs/binaries.md`. One run on the track `specs/tr
 - **Service, only with evidence:** one TinyJev experiment (decides 0015 ranking and 0016 complexity hints, or drops the model), code outline and call graph, spec search, evidence memory (storage decided then), a launchd/systemd unit, a per-crate publish workflow.
 - **Parallel-tasks design** (#21 item 5): a design task in `ctx.md` extending `factory.md` — entity/component registry (`[entity.cli]`, `[entity.server]`), non-overlapping in-progress tasks, `plan`/graph waves for an external orchestrator. Entity shape (first-class scope unit vs path alias) decided inside the design.
 - **Settings home** (operator 2026-11-22): user-level config and keys in `~/.config/specdev/` (for example `config.toml` plus a keys file), replacing the per-directory `.env` that release 0.5.2 uses for the OpenRouter key. Open: file permissions (0600), precedence over env vars, and whether the CLI or the server reads it (today only the server needs keys).
-- **TUI on tui-realm** (task 0048): the viewer moves onto tui-realm components before 0045 adds search, the Dashboard, and the action form.
 - **Research `ratatui-textarea` for TUI text input**: the maintained successor of `tui-textarea` (0.7 stopped at ratatui 0.29); `ratatui-textarea` 0.9.4 builds on ratatui 0.30's core crates. Compare it with `input.rs` once the action form needs real editing (multi-line, undo, word moves); `overview.md` rejected `tui-textarea` for the one-line composer, so adopting it needs new evidence.
 - **`ws up` progress display**: show progress while `specdev ws up` builds the workspace (server start, tabs, commands, agents settling), as a progress bar or a live step list, instead of printing everything at the end. The agent-settle wait is the slow part (a few seconds, up to 60 s per agent). Text format on a terminal only; JSON/TOON stay one final report. Operator request 2026-11-22, after the first real `ws up`.
-- **Nix flake** (task 0011): `flake.nix` + lock at the repo root; `nix run github:oiwn/specdev`.
-- **Homebrew tap** (task 0012): release workflow builds and attaches per-target tarballs + checksums; formulas drafted here for the user's `oiwn/homebrew-tap` repo; `brew install oiwn/tap/specdev`. Consumes the "Release binaries" idea.
+- **Homebrew tap** (`specs/tracks/release.md`, Later): release workflow builds and attaches per-target tarballs + checksums; formulas drafted here for the user's `oiwn/homebrew-tap` repo; `brew install oiwn/tap/specdev`. The Nix flake moved into release 0.5.2.
 
 ## Later
 

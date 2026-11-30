@@ -66,7 +66,7 @@ These need edits in `AGENTS.md` once the store lands:
 
 ### Phase 2: the store
 
-Worked in the track `specs/tracks/task-store.md` (opened 2026-11-25), which holds the task layout, mailbox, audit log and unit plans.
+Worked in the track `specs/tracks/task-store.md` (opened 2026-11-25; merged into `specs/tracks/workflow.md` 2026-11-30), which holds the task layout, mailbox, audit log and unit plans.
 
 - **S1. Store adapter and SurrealDB Cloud backend** in specdev-server: the operation set (decision 3), versioned writes, credentials in the server.
 - **S2. Tasks in the store.** Task commands read and write the store; migration (decision 6); the Markdown review view and `task edit` (decision 2); done tasks archived in the store, `CHANGELOG.md` entries unchanged.
