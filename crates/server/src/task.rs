@@ -20,7 +20,7 @@ use specdev_api::routes;
 use specdev_api::task::{
     ApproveRequest, CommentRequest, Link, LinkRequest, ListQuery, MAX_BODY,
     MAX_COMMENT, MAX_TITLE, MoveRequest, NewTask, ScopeRequest, SetRequest, Stage,
-    Status, Task, TaskEvent, TaskPatch, valid_task_id,
+    Status, Task, TaskEvent, TaskPatch, valid_task_id, valid_task_slug,
 };
 
 // Re-exported for the HTTP repository wiring.
@@ -71,6 +71,7 @@ pub struct TaskView {
 
 /// The closed set of task operations. Every mutation names the version it
 /// read except comments, which append history and only advance `updated`.
+/// Every `id` argument accepts a short id or a slug within `project`.
 pub trait TaskRepo: Send + Sync {
     /// Create a draft task and its `created` event in one transaction.
     fn create<'a>(
@@ -166,6 +167,7 @@ pub trait TaskRepo: Send + Sync {
 pub(crate) const TASK_FIELDS: &[&str] = &[
     "id",
     "project",
+    "slug",
     "title",
     "kind",
     "status",
@@ -241,6 +243,16 @@ fn check_title(title: &str) -> Result<(), TaskError> {
     check_text(title, "the title", MAX_TITLE)
 }
 
+fn check_task_slug(slug: &str) -> Result<(), TaskError> {
+    if valid_task_slug(slug) {
+        Ok(())
+    } else {
+        Err(TaskError::Invalid(format!(
+            "invalid task slug {slug:?}: expected 5–40 lowercase letters, digits, or single hyphens"
+        )))
+    }
+}
+
 fn check_parent_id(parent: &str) -> Result<(), TaskError> {
     if valid_task_id(parent) {
         Ok(())
@@ -262,6 +274,7 @@ fn check_labels(labels: &[String]) -> Result<(), TaskError> {
 pub(crate) fn check_new_task(actor: &str, new: &NewTask) -> Result<(), TaskError> {
     check_name(actor, "the caller")?;
     check_title(&new.title)?;
+    check_task_slug(&new.slug)?;
     check_labels(&new.labels)?;
     if let Some(parent) = &new.parent {
         check_parent_id(parent)?;
@@ -272,6 +285,9 @@ pub(crate) fn check_new_task(actor: &str, new: &NewTask) -> Result<(), TaskError
 /// Names of the fields a patch changes, in API field order.
 pub(crate) fn patch_fields(patch: &TaskPatch) -> Vec<String> {
     let mut fields = Vec::new();
+    if patch.slug.is_some() {
+        fields.push("slug".into());
+    }
     if patch.title.is_some() {
         fields.push("title".into());
     }
@@ -318,6 +334,9 @@ pub(crate) fn check_set(
         return Err(TaskError::Invalid("the patch is empty".into()));
     }
     let patch = &request.patch;
+    if let Some(slug) = &patch.slug {
+        check_task_slug(slug)?;
+    }
     if let Some(title) = &patch.title {
         check_title(title)?;
     }
@@ -523,16 +542,10 @@ pub(crate) fn check_comment(
     check_text(&request.body, "the comment body", MAX_COMMENT)
 }
 
-/// Validate a link request before either task is loaded.
-pub(crate) fn check_link_request(
-    id: &str,
-    request: &LinkRequest,
-) -> Result<(), TaskError> {
-    check_task_id(&request.to)?;
-    if request.to == id {
-        return Err(TaskError::Invalid("a task cannot link to itself".into()));
-    }
-    Ok(())
+/// Validate a link request before either task is loaded. Self-links are
+/// checked after the source resolves to its canonical short id.
+pub(crate) fn check_link_request(request: &LinkRequest) -> Result<(), TaskError> {
+    check_task_id(&request.to)
 }
 
 /// A task's position for transition history and telemetry.
@@ -576,6 +589,7 @@ pub(crate) fn task_record(
     Task {
         id: id.into(),
         project: project.into(),
+        slug: Some(new.slug.clone()),
         title: new.title.clone(),
         kind: new.kind,
         status: Status::Draft,
@@ -648,6 +662,7 @@ mod tests {
     fn new() -> NewTask {
         NewTask {
             title: "Store tasks".into(),
+            slug: "store-tasks".into(),
             kind: Kind::Feature,
             priority: specdev_api::task::Priority::P1,
             risk: specdev_api::task::Risk::Safe,
@@ -737,8 +752,54 @@ mod tests {
     }
 
     #[test]
+    fn task_slug_validation_applies_to_create_and_set() {
+        let long = "a".repeat(41);
+        for slug in ["", "abcd", "Uppercase", "-leading", "trailing-", &long] {
+            assert!(matches!(
+                check_new_task(
+                    "orch",
+                    &NewTask {
+                        slug: slug.into(),
+                        ..new()
+                    }
+                ),
+                Err(TaskError::Invalid(_))
+            ));
+            assert!(matches!(
+                check_set(
+                    "orch",
+                    &SetRequest {
+                        version: 1,
+                        patch: TaskPatch {
+                            slug: Some(slug.into()),
+                            title: None,
+                            kind: None,
+                            priority: None,
+                            risk: None,
+                            grade: None,
+                            labels: None,
+                            assignee: None,
+                            parent: None,
+                            source: None,
+                            scope: None,
+                            body: None,
+                            goal: None,
+                            plan: None,
+                            acceptance: None,
+                            review: None,
+                            summary: None,
+                        }
+                    }
+                ),
+                Err(TaskError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
     fn write_validation_checks_patch_names_text_stage_and_comments() {
         let empty = TaskPatch {
+            slug: None,
             title: None,
             kind: None,
             priority: None,
@@ -877,16 +938,13 @@ mod tests {
         );
         assert_eq!(position(Status::Done, None), "done");
         assert!(matches!(
-            check_link_request(
-                "a234",
-                &LinkRequest {
-                    version: 1,
-                    to: "a234".into(),
-                    kind: specdev_api::task::LinkKind::Relates,
-                    remove: false,
-                },
-            ),
-            Err(TaskError::Invalid(_))
+            check_link_request(&LinkRequest {
+                version: 1,
+                to: "a238".into(),
+                kind: specdev_api::task::LinkKind::Relates,
+                remove: false,
+            }),
+            Err(TaskError::NotFound(_))
         ));
     }
 
@@ -903,7 +961,7 @@ mod tests {
         assert_eq!(selected["id"], "a234");
         assert_eq!(selected["title"], "Store tasks");
         assert_eq!(project_task(full.clone(), Some(&[])), Map::new());
-        assert_eq!(project_task(full, None).len(), 22);
+        assert_eq!(project_task(full, None).len(), 23);
         assert!(matches!(
             check_fields(&["short".into()]),
             Err(TaskError::Invalid(_))

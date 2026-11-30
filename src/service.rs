@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 use specdev_api::routes::{
-    self, DecideRequest, DecideResponse, Health, Status, StoreHealth,
+    self, DecideRequest, DecideResponse, Decider, Health, Status, StoreHealth,
 };
 
 use crate::Error;
@@ -313,6 +313,8 @@ struct HealthReport {
     server: ServerHealth,
     #[serde(skip_serializing_if = "Option::is_none")]
     store: Option<StoreHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decider: Option<Decider>,
 }
 
 #[derive(Serialize)]
@@ -336,6 +338,7 @@ impl HealthReport {
                 error: None,
             },
             store: Some(health.store),
+            decider: Some(health.decider),
         }
     }
 
@@ -348,6 +351,7 @@ impl HealthReport {
                 error: Some(one_line(&error)),
             },
             store: None,
+            decider: None,
         }
     }
 
@@ -379,10 +383,15 @@ impl Report for HealthReport {
         if let Some(store) = &self.store {
             lines.push(match store {
                 StoreHealth::Connected {
+                    endpoint,
+                    namespace,
+                    database,
                     version,
                     round_trip_ms,
+                    ..
                 } => format!(
-                    "store: connected (SurrealDB {version}, {round_trip_ms:.2} ms)"
+                    "store: connected to {} (SurrealDB {version}, {round_trip_ms:.2} ms)",
+                    store_location(endpoint, namespace, database)
                 ),
                 StoreHealth::Unconfigured => {
                     "store: unconfigured (set SURREALDB_* in .env)".into()
@@ -392,8 +401,19 @@ impl Report for HealthReport {
                 }
             });
         }
+        if let Some(decider) = &self.decider {
+            lines.push(if decider.configured {
+                format!("decider: {} (ready)", decider.model)
+            } else {
+                "decider: not configured (set OPENROUTER_API_KEY)".into()
+            });
+        }
         lines.join("\n")
     }
+}
+
+fn store_location(endpoint: &str, namespace: &str, database: &str) -> String {
+    format!("{endpoint}, namespace {namespace}, database {database}")
 }
 
 fn one_line(text: &str) -> String {
@@ -417,6 +437,7 @@ impl Report for StatusReport {
             project,
             project_error,
             cache,
+            store,
         } = &self.status;
         let mut lines =
             vec![format!("specdev-server {version} on {}", self.socket)];
@@ -460,6 +481,12 @@ impl Report for StatusReport {
             }
         };
         lines.push(model_line);
+        if let Some(store) = store {
+            lines.push(format!(
+                "store: {}",
+                store_location(&store.endpoint, &store.namespace, &store.database)
+            ));
+        }
         let error = decider
             .as_ref()
             .and_then(|decider| decider.error.as_ref())
@@ -583,30 +610,55 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn decider(configured: bool) -> Decider {
+        Decider {
+            model: "typesafe/jev-1.14".into(),
+            configured,
+            active: false,
+            calls: 0,
+            last_ms: 0.0,
+            last_cost_usd: 0.0,
+            total_cost_usd: 0.0,
+            error: None,
+        }
+    }
+
     fn health_report(store: StoreHealth) -> HealthReport {
+        health_report_with_decider(store, true)
+    }
+
+    fn health_report_with_decider(
+        store: StoreHealth,
+        configured: bool,
+    ) -> HealthReport {
         HealthReport::up(Health {
             version: "0.3.0".into(),
             uptime_s: 12,
             store,
+            decider: decider(configured),
         })
     }
 
     #[test]
     fn health_renders_one_line_per_component() {
         let connected = health_report(StoreHealth::Connected {
+            endpoint: "ws://agentpi.example.ts.net:8000".into(),
+            namespace: "specdev".into(),
+            database: "tasks".into(),
+            auth_level: specdev_api::routes::StoreAuthLevel::Root,
             version: "4.0.1".into(),
             round_trip_ms: 42.25,
         });
         assert_eq!(
             connected.text(),
-            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: connected (SurrealDB 4.0.1, 42.25 ms)"
+            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: connected to ws://agentpi.example.ts.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 42.25 ms)\ndecider: typesafe/jev-1.14 (ready)"
         );
         assert!(connected.healthy());
 
         let unconfigured = health_report(StoreHealth::Unconfigured);
         assert_eq!(
             unconfigured.text(),
-            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: unconfigured (set SURREALDB_* in .env)"
+            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: unconfigured (set SURREALDB_* in .env)\ndecider: typesafe/jev-1.14 (ready)"
         );
         assert!(!unconfigured.healthy());
 
@@ -615,9 +667,27 @@ mod tests {
         });
         assert_eq!(
             failed.text(),
-            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: error (connection refused)"
+            "server: up (specdev-server 0.3.0, uptime 12s)\nstore: error (connection refused)\ndecider: typesafe/jev-1.14 (ready)"
         );
         assert!(!failed.healthy());
+
+        let no_decider = health_report_with_decider(
+            StoreHealth::Connected {
+                endpoint: "ws://agentpi.example.ts.net:8000".into(),
+                namespace: "specdev".into(),
+                database: "tasks".into(),
+                auth_level: specdev_api::routes::StoreAuthLevel::Root,
+                version: "4.0.1".into(),
+                round_trip_ms: 42.25,
+            },
+            false,
+        );
+        assert!(
+            no_decider
+                .text()
+                .ends_with("decider: not configured (set OPENROUTER_API_KEY)")
+        );
+        assert!(no_decider.healthy());
     }
 
     #[test]

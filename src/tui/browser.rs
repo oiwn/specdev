@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use specdev_api::task::Task;
+use specdev_api::task::{Status, Task};
 
 use crate::task::cache::{Cache, TaskClient};
 use crate::track;
@@ -13,8 +13,10 @@ use crate::track;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
-    /// File name without `.md`, or the stored task's id and title.
+    /// File name without `.md`, or the stored task's slug.
     pub label: String,
+    /// Stored task id, shown separately so it can line up the slugs.
+    pub task_id: Option<String>,
     pub group: Group,
     /// `in-progress/verify` style, for stored tasks.
     pub status: Option<String>,
@@ -51,10 +53,18 @@ pub struct Browser {
     tasks: Option<Arc<Cache>>,
 }
 
-/// One row of the browser pane: a group header or a file.
+/// A non-selectable heading between task rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heading {
+    Group,
+    Done,
+}
+
+/// One row of the browser pane: a heading or a file.
 #[derive(Debug, Clone)]
 pub struct FlatItem {
     pub group: Group,
+    pub heading: Option<Heading>,
     pub entry: Option<Entry>,
 }
 
@@ -69,10 +79,11 @@ impl Browser {
         }
     }
 
-    /// Rows in display order: a group header, then its files.
+    /// Rows in display order: group headings, files, and the done subheading.
     pub fn flat(&self) -> Vec<FlatItem> {
         let mut out = Vec::new();
         let mut last: Option<Group> = None;
+        let mut done = false;
         let tasks_stale = self.tasks.as_ref().is_some_and(|cache| cache.stale);
         for entry in &self.entries {
             if last != Some(entry.group) {
@@ -81,11 +92,28 @@ impl Browser {
                 } else {
                     entry.group
                 };
-                out.push(FlatItem { group, entry: None });
+                out.push(FlatItem {
+                    group,
+                    heading: Some(Heading::Group),
+                    entry: None,
+                });
                 last = Some(entry.group);
+                done = false;
+            }
+            if entry.group == Group::Tasks
+                && finished(entry.status.as_deref())
+                && !done
+            {
+                out.push(FlatItem {
+                    group: Group::Tasks,
+                    heading: Some(Heading::Done),
+                    entry: None,
+                });
+                done = true;
             }
             out.push(FlatItem {
                 group: entry.group,
+                heading: None,
                 entry: Some(entry.clone()),
             });
         }
@@ -173,12 +201,19 @@ impl Browser {
         self.tasks
             .as_ref()
             .map(|cache| {
-                cache
-                    .tasks
-                    .iter()
+                let mut tasks: Vec<_> = cache.tasks.iter().collect();
+                tasks.sort_by(|left, right| {
+                    task_rank(left)
+                        .cmp(&task_rank(right))
+                        .then_with(|| right.updated.cmp(&left.updated))
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                tasks
+                    .into_iter()
                     .map(|task| Entry {
                         path: task_path(&task.id),
-                        label: format!("{} {}", task.id, task.title),
+                        label: task.slug.clone().unwrap_or_default(),
+                        task_id: Some(task.id.clone()),
                         group: Group::Tasks,
                         status: Some(match task.stage {
                             Some(stage) => format!("{}/{}", task.status, stage),
@@ -201,6 +236,29 @@ impl Browser {
     }
 }
 
+/// The compact task name shown in the header.
+pub(crate) fn task_name(task: &Task) -> &str {
+    task.slug.as_deref().unwrap_or(&task.id)
+}
+
+fn task_rank(task: &Task) -> u8 {
+    match task.status {
+        Status::InProgress => 0,
+        Status::Approval => 1,
+        Status::Ready => 2,
+        Status::Blocked => 3,
+        Status::Draft => 4,
+        Status::Done | Status::Dropped => 5,
+    }
+}
+
+fn finished(status: Option<&str>) -> bool {
+    status
+        .and_then(|status| status.split('/').next())
+        .and_then(|status| status.parse().ok())
+        .is_some_and(|status| matches!(status, Status::Done | Status::Dropped))
+}
+
 pub(crate) const TASK_KEY_PREFIX: &str = "task:";
 
 pub(crate) fn task_path(id: &str) -> PathBuf {
@@ -215,6 +273,7 @@ fn entry(path: &Path, group: Group) -> Entry {
     Entry {
         path: path.to_path_buf(),
         label,
+        task_id: None,
         group,
         status: None,
         read_only: false,

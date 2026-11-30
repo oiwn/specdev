@@ -11,8 +11,7 @@ use specdev_api::paths;
 use specdev_api::task::{ListQuery, Task, TaskList};
 
 pub(crate) use super::pipeline::{
-    StoreClient, advance_stored, comment_stored, fetch_stored, remark_stored,
-    tick_stored,
+    StoreClient, comment_stored, fetch_stored, remark_stored, tick_stored,
 };
 use crate::lock::write_atomic;
 use crate::service::Client;
@@ -39,6 +38,9 @@ pub(crate) struct Cache {
     project: String,
     since: i64,
     dir: PathBuf,
+    /// A snapshot loaded from disk is only a hint until one full fetch has
+    /// reconciled it with the store the TUI is connected to now.
+    full_refresh_pending: bool,
 }
 
 impl Cache {
@@ -69,6 +71,7 @@ impl Cache {
             project: empty.project,
             since: snapshot.since,
             dir: empty.dir,
+            full_refresh_pending: true,
         }
     }
 
@@ -80,6 +83,7 @@ impl Cache {
             project,
             since: 0,
             dir: dir.to_path_buf(),
+            full_refresh_pending: true,
         }
     }
 
@@ -89,8 +93,9 @@ impl Cache {
         &mut self,
         client: &(impl TaskClient + ?Sized),
     ) -> Result<(), String> {
+        let full_refresh = self.full_refresh_pending;
         let query = ListQuery {
-            updated_since: (!self.tasks.is_empty()).then_some(self.since),
+            updated_since: (!full_refresh).then_some(self.since),
             ..empty_query()
         };
         let list = match client.tasks(&query) {
@@ -102,12 +107,47 @@ impl Cache {
         };
 
         let fetched_at = now_ms();
-        let (tasks, since) = self.merge(list.tasks);
+        let (tasks, since) = if full_refresh {
+            replace_snapshot(list.tasks)
+        } else {
+            self.merge(list.tasks)
+        };
         if let Err(error) = self.write(&tasks, since, fetched_at) {
             self.stale = true;
             return Err(error.to_string());
         }
 
+        self.tasks = tasks;
+        self.since = since;
+        self.fetched_at = fetched_at;
+        self.stale = false;
+        self.full_refresh_pending = false;
+        Ok(())
+    }
+
+    /// Replace one task with the store's current copy after a conflict. Unlike
+    /// an incremental merge, this deliberately accepts a lower version: the
+    /// connected store is authoritative and the cached copy may be from a
+    /// different store entirely.
+    pub(crate) fn reload(&mut self, task: Task) -> Result<(), String> {
+        let fetched_at = now_ms();
+        let since = if self.tasks.is_empty() {
+            task.updated
+        } else {
+            self.since.max(task.updated)
+        };
+        let mut tasks: Vec<Task> = self
+            .tasks
+            .iter()
+            .filter(|current| current.id != task.id)
+            .cloned()
+            .collect();
+        tasks.push(task);
+        sort_tasks(&mut tasks);
+        if let Err(error) = self.write(&tasks, since, fetched_at) {
+            self.stale = true;
+            return Err(error.to_string());
+        }
         self.tasks = tasks;
         self.since = since;
         self.fetched_at = fetched_at;
@@ -182,6 +222,12 @@ impl Cache {
     fn path(&self) -> PathBuf {
         self.dir.join(format!("{}.json", self.project))
     }
+}
+
+fn replace_snapshot(mut tasks: Vec<Task>) -> (Vec<Task>, i64) {
+    let since = tasks.iter().map(|task| task.updated).max().unwrap_or(0);
+    sort_tasks(&mut tasks);
+    (tasks, since)
 }
 
 fn sort_tasks(tasks: &mut [Task]) {
@@ -261,6 +307,7 @@ mod tests {
         Task {
             id: id.into(),
             project: project().id,
+            slug: None,
             title: format!("Task {id}"),
             kind: Kind::Feature,
             status: Status::Ready,
@@ -322,6 +369,63 @@ mod tests {
         assert_eq!(cache.since, 30);
         assert!(cache.fetched_at > 0);
         assert_eq!(client.queries.borrow()[0].updated_since, None);
+    }
+
+    #[test]
+    fn an_empty_full_fetch_still_uses_the_incremental_cursor_afterward() {
+        let tmp = TempDir::new().unwrap();
+        let mut cache = Cache::load_from(project(), &tmp.path().join("cache"));
+        let client = FakeClient::new(list(Vec::new()));
+
+        cache.refresh(&client).unwrap();
+        cache.refresh(&client).unwrap();
+
+        let queries = client.queries.borrow();
+        assert_eq!(queries[0].updated_since, None);
+        assert_eq!(queries[1].updated_since, Some(0));
+    }
+
+    #[test]
+    fn first_refresh_replaces_a_loaded_snapshot_with_the_store_copy() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("cache");
+        let mut cache = Cache::load_from(project(), &dir);
+        cache
+            .refresh(&FakeClient::new(list(vec![
+                task("aaaa", 20, 10),
+                task("gone", 30, 4),
+            ])))
+            .unwrap();
+        let mut cache = Cache::load_from(project(), &dir);
+        let current = task("aaaa", 5, 3);
+        let client = FakeClient::new(list(vec![current.clone()]));
+
+        cache.refresh(&client).unwrap();
+
+        assert_eq!(client.queries.borrow()[0].updated_since, None);
+        assert_eq!(cache.tasks, [current]);
+        assert_eq!(cache.since, 5);
+        assert!(!cache.full_refresh_pending);
+
+        cache.refresh(&client).unwrap();
+        assert_eq!(client.queries.borrow()[1].updated_since, Some(5));
+    }
+
+    #[test]
+    fn conflict_reload_accepts_a_lower_store_version() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("cache");
+        let mut cache = Cache::load_from(project(), &dir);
+        cache
+            .refresh(&FakeClient::new(list(vec![task("aaaa", 20, 10)])))
+            .unwrap();
+        let current = task("aaaa", 5, 3);
+
+        cache.reload(current.clone()).unwrap();
+
+        assert_eq!(cache.tasks, [current]);
+        assert_eq!(cache.since, 20, "older data must not rewind the cursor");
+        assert!(!cache.stale);
     }
 
     #[test]

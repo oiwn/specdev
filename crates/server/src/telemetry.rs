@@ -788,6 +788,7 @@ mod tests {
     fn task_new() -> specdev_api::task::NewTask {
         specdev_api::task::NewTask {
             title: "Private title".into(),
+            slug: "private-task".into(),
             kind: specdev_api::task::Kind::Feature,
             priority: specdev_api::task::Priority::P2,
             risk: specdev_api::task::Risk::Safe,
@@ -806,6 +807,7 @@ mod tests {
         Task {
             id: "a234".into(),
             project: "project".into(),
+            slug: Some("private-task".into()),
             title: "Private title".into(),
             kind: specdev_api::task::Kind::Feature,
             status: specdev_api::task::Status::InProgress,
@@ -850,6 +852,7 @@ mod tests {
         let request = SetRequest {
             version: 3,
             patch: specdev_api::task::TaskPatch {
+                slug: None,
                 title: Some("Private title".into()),
                 labels: Some(vec!["api".into()]),
                 kind: None,
@@ -997,6 +1000,7 @@ mod tests {
         let request = SetRequest {
             version: 3,
             patch: specdev_api::task::TaskPatch {
+                slug: None,
                 title: Some("Private title".into()),
                 kind: None,
                 priority: None,
@@ -1142,6 +1146,7 @@ mod tests {
                             &SetRequest {
                                 version: 2,
                                 patch: specdev_api::task::TaskPatch {
+                                    slug: None,
                                     title: Some("Private title".into()),
                                     kind: None,
                                     priority: None,

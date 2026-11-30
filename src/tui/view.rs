@@ -35,9 +35,12 @@ pub struct DocView {
     sel: usize,
     /// Item mode (`>` on a list): the cursor is on one item of that list.
     item: Option<usize>,
-    /// First visible row of the view. A draw keeps the selection in view
-    /// and only scrolls when it would leave, so it stays put otherwise.
+    /// First visible row of the view. A draw keeps context around the
+    /// selection and only scrolls when that context would leave.
     scroll: u16,
+    /// Last vertical movement, used to keep the next whole item visible in
+    /// that direction as well as a two-line margin.
+    direction: i32,
     /// Visible rows of the view, from the last draw; PageUp/PageDown move
     /// by these.
     rows: u16,
@@ -56,6 +59,7 @@ impl DocView {
             sel: 0,
             item: None,
             scroll: 0,
+            direction: 1,
             rows: 0,
             tops: Vec::new(),
             muted: Vec::new(),
@@ -83,6 +87,7 @@ impl DocView {
         self.sel = 0;
         self.item = None;
         self.scroll = 0;
+        self.direction = 1;
         self.tops.clear();
         self.muted.clear();
     }
@@ -157,6 +162,7 @@ impl DocView {
         let Some(doc) = &self.doc else {
             return;
         };
+        let previous = (self.sel, self.item);
         let len = doc.blocks.len() as i32;
         if len == 0 {
             return;
@@ -171,11 +177,15 @@ impl DocView {
             let next = item as i32 + delta;
             if (0..count).contains(&next) {
                 self.item = Some(next as usize);
+                self.direction = delta;
                 return;
             }
             self.item = None;
         }
         self.sel = (self.sel as i32 + delta).clamp(0, len - 1) as usize;
+        if (self.sel, self.item) != previous {
+            self.direction = delta;
+        }
     }
 
     /// PageUp/PageDown: one page of the view, using the layout of the last
@@ -191,6 +201,7 @@ impl DocView {
             return;
         }
         self.item = None;
+        let previous = self.sel;
         let last = self.tops.len() - 1;
         // The block a page away, but always at least one block.
         self.sel = if delta > 0 {
@@ -202,6 +213,9 @@ impl DocView {
             let i = self.tops.iter().position(|&t| t >= near).unwrap_or(0);
             i.min(self.sel.saturating_sub(1))
         };
+        if self.sel != previous {
+            self.direction = delta;
+        }
     }
 
     /// How a block is framed in the view.
@@ -231,6 +245,7 @@ impl DocView {
             lines,
             border,
             list: false,
+            items: Vec::new(),
             picked: None,
         };
         match &vb.md.kind {
@@ -270,6 +285,8 @@ impl DocView {
                 let width = width.saturating_sub(2);
                 let picked = if selected { self.item } else { None };
                 let mut lines = Vec::new();
+                let mut item_ranges: Vec<Range<usize>> =
+                    Vec::with_capacity(items.len());
                 let mut range = None;
                 for (n, item) in items.iter().enumerate() {
                     // Blank lines between bullets in the source stay visible.
@@ -316,6 +333,7 @@ impl DocView {
                             hang,
                         ));
                     }
+                    item_ranges.push(start..lines.len());
                     if picked == Some(n) {
                         range = Some(start..lines.len());
                     }
@@ -329,6 +347,7 @@ impl DocView {
                     lines,
                     border,
                     list: true,
+                    items: item_ranges,
                     picked: range,
                 }
             }
@@ -402,14 +421,43 @@ impl Component for DocView {
         let height = inner.height;
         self.rows = height;
         self.tops = tops;
-        // Scroll only when the selection would leave the window.
-        let mut scroll = self.scroll.min(total.saturating_sub(height));
-        if cursor.1 >= scroll + height {
-            scroll = cursor.1 + 1 - height;
-        }
-        if cursor.0 < scroll {
-            scroll = cursor.0;
-        }
+        let (before, after) = if let Some(item) = self.item {
+            let view = &views[self.sel];
+            (
+                item_rows(view, self.tops[self.sel], item.saturating_sub(1))
+                    .filter(|_| item > 0),
+                item_rows(view, self.tops[self.sel], item.saturating_add(1)),
+            )
+        } else if self.sel > 0 {
+            let previous = self.sel - 1;
+            (
+                Some((
+                    self.tops[previous],
+                    self.tops[previous] + views[previous].height() - 1,
+                )),
+                (self.sel + 1 < views.len()).then(|| {
+                    let next = self.sel + 1;
+                    (self.tops[next], self.tops[next] + views[next].height() - 1)
+                }),
+            )
+        } else {
+            (
+                None,
+                (self.sel + 1 < views.len()).then(|| {
+                    let next = self.sel + 1;
+                    (self.tops[next], self.tops[next] + views[next].height() - 1)
+                }),
+            )
+        };
+        let scroll = scroll_with_margin(
+            self.scroll,
+            cursor,
+            self.direction,
+            before,
+            after,
+            height,
+            total,
+        );
         self.scroll = scroll;
         let buf = f.buffer_mut();
         for y in 0..height.min(total.saturating_sub(scroll)) {
@@ -514,6 +562,8 @@ struct BlockView {
     border: Border,
     /// Lists sit one column further in, leaving room for the item border.
     list: bool,
+    /// Every list item's row range in `lines`.
+    items: Vec<Range<usize>>,
     /// Item mode: the picked item's row range in `lines`.
     picked: Option<Range<usize>>,
 }
@@ -528,6 +578,58 @@ impl BlockView {
         let item = if self.picked.is_some() { 2 } else { 0 };
         self.lines.len() as u16 + frame + item
     }
+}
+
+const SCROLL_MARGIN: u16 = 2;
+
+/// The picked item's frame in document rows, inclusive of both borders.
+fn item_rows(view: &BlockView, top: u16, item: usize) -> Option<(u16, u16)> {
+    let lines = view.items.get(item)?;
+    let frame = u16::from(!matches!(view.border, Border::None));
+    let start = top
+        .saturating_add(frame)
+        .saturating_add(u16::try_from(lines.start).unwrap_or(u16::MAX));
+    let end = start
+        .saturating_add(u16::try_from(lines.len()).unwrap_or(u16::MAX))
+        .saturating_add(1);
+    Some((start, end))
+}
+
+/// Keep two rows beyond the selection in the direction of travel, or the
+/// whole neighboring block or item when that needs more. A selection taller
+/// than the pane keeps its top visible instead of chasing its off-screen bottom.
+fn scroll_with_margin(
+    current: u16,
+    cursor: (u16, u16),
+    direction: i32,
+    before: Option<(u16, u16)>,
+    after: Option<(u16, u16)>,
+    height: u16,
+    total: u16,
+) -> u16 {
+    let max_scroll = total.saturating_sub(height);
+    if cursor.1.saturating_sub(cursor.0).saturating_add(1) > height {
+        return cursor.0.min(max_scroll);
+    }
+    let top = if direction < 0 {
+        before.map_or(cursor.0.saturating_sub(SCROLL_MARGIN), |(start, _)| start)
+    } else {
+        cursor.0
+    };
+    let bottom = if direction > 0 {
+        let lines = cursor.1.saturating_add(1).saturating_add(SCROLL_MARGIN);
+        after.map_or(lines, |(_, end)| lines.max(end.saturating_add(1)))
+    } else {
+        cursor.1.saturating_add(1)
+    };
+    let mut scroll = current.min(max_scroll);
+    if scroll > top {
+        scroll = top;
+    }
+    if scroll.saturating_add(height) < bottom {
+        scroll = bottom.saturating_sub(height);
+    }
+    scroll.min(max_scroll)
 }
 
 /// Inline text as styled spans over `base`: the Markdown syntax is already
@@ -1001,26 +1103,124 @@ mod tests {
     }
 
     #[test]
-    fn the_view_scrolls_only_to_keep_the_selection_in_view() {
+    fn moving_through_blocks_keeps_the_next_block_and_two_lines_visible() {
         let content = (0..40).map(|i| format!("line {i}\n\n")).collect::<String>();
         let mut view = doc_view(&content);
         drawn(&mut view, 42, 8);
         assert_eq!(view.scroll, 0);
-        // The last block: the view follows it down.
-        view.sel = 39;
-        let (_, rows) = drawn(&mut view, 42, 8);
-        assert!(rows.join("\n").contains("line 39"), "{rows:#?}");
-        assert!(!rows.join("\n").contains("line 0"), "{rows:#?}");
+
+        for selected in 1..40 {
+            view.on(&key(Key::Down));
+            let (_, rows) = drawn(&mut view, 42, 8);
+            assert!(rows.join("\n").contains(&format!("line {selected}")));
+            if selected + 1 < 40 {
+                assert!(
+                    rows.join("\n").contains(&format!("line {}", selected + 1)),
+                    "the next block must stay visible: {rows:#?}"
+                );
+            }
+        }
+        // The document end may put the last selection on the bottom edge.
         assert!(view.scroll > 0);
-        // A block higher up, still inside the window: no jump.
-        let scroll = view.scroll;
-        view.sel = 38;
-        drawn(&mut view, 42, 8);
-        assert_eq!(view.scroll, scroll);
-        // Moving up one block at a time scrolls only at the top edge.
-        view.sel = 0;
-        drawn(&mut view, 42, 8);
+
+        for selected in (0..39).rev() {
+            view.on(&key(Key::Up));
+            let (_, rows) = drawn(&mut view, 42, 8);
+            assert!(rows.join("\n").contains(&format!("line {selected}")));
+            if selected > 0 {
+                assert!(
+                    rows.join("\n").contains(&format!("line {}", selected - 1)),
+                    "the previous block must stay visible: {rows:#?}"
+                );
+            }
+        }
         assert_eq!(view.scroll, 0);
+    }
+
+    #[test]
+    fn item_mode_keeps_the_neighboring_item_visible_in_both_directions() {
+        let content = (0..20)
+            .map(|i| format!("- item {i:02}\n"))
+            .collect::<String>();
+        let mut view = doc_view(&content);
+        view.on(&key(Key::Char('>')));
+        drawn(&mut view, 42, 8);
+
+        for selected in 0..20 {
+            if selected > 0 {
+                view.on(&key(Key::Down));
+            }
+            let (_, rows) = drawn(&mut view, 42, 8);
+            let screen = rows.join("\n");
+            assert!(screen.contains(&format!("item {selected:02}")));
+            if selected + 1 < 20 {
+                assert!(
+                    screen.contains(&format!("item {:02}", selected + 1)),
+                    "the next item must stay visible: {rows:#?}"
+                );
+            }
+        }
+
+        for selected in (0..19).rev() {
+            view.on(&key(Key::Up));
+            let (_, rows) = drawn(&mut view, 42, 8);
+            let screen = rows.join("\n");
+            assert!(screen.contains(&format!("item {selected:02}")));
+            if selected > 0 {
+                assert!(
+                    screen.contains(&format!("item {:02}", selected - 1)),
+                    "the previous item must stay visible: {rows:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tall_selection_shows_its_top() {
+        let content = format!(
+            "- [ ] tall\n{}\n- [ ] after\n",
+            (0..12)
+                .map(|i| format!("  ^^^ remark {i}\n"))
+                .collect::<String>()
+        );
+        let mut view = doc_view(&content);
+        view.item = Some(0);
+        let (_, rows) = drawn(&mut view, 42, 8);
+        let screen = rows.join("\n");
+        assert!(rows[1].contains('┏'), "the item's top frame: {rows:#?}");
+        assert!(screen.contains("tall"));
+        assert!(screen.contains("remark 0"));
+        assert!(!screen.contains("remark 11"));
+        assert!(!screen.contains("after"));
+    }
+
+    #[test]
+    fn paging_keeps_the_scroll_margin() {
+        let content = (0..20).map(|i| format!("p{i}\n\n")).collect::<String>();
+        let mut view = doc_view(&content);
+        drawn(&mut view, 42, 8);
+
+        view.on(&key(Key::PageDown));
+        let selected = view.sel;
+        let (_, rows) = drawn(&mut view, 42, 8);
+        let screen = rows.join("\n");
+        assert!(screen.contains(&format!("p{selected}")));
+        assert!(
+            screen.contains(&format!("p{}", selected + 1)),
+            "the block after a page-down stays visible: {rows:#?}"
+        );
+
+        view.on(&key(Key::PageUp));
+        let selected = view.sel;
+        let (_, rows) = drawn(&mut view, 42, 8);
+        let screen = rows.join("\n");
+        assert!(screen.contains(&format!("p{selected}")));
+        if selected > 0 {
+            assert!(
+                screen.contains(&format!("p{}", selected - 1)),
+                "the block before a page-up stays visible: {rows:#?}"
+            );
+        }
     }
 
     #[test]

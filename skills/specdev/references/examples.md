@@ -6,7 +6,7 @@ Start the service, create a draft from the project's section template, and read 
 
 ```sh
 specdev service start
-specdev task new "Fix empty captions" --kind bug --source "user report" --scope src/caption.rs --scope tests/caption.rs
+specdev task new "Fix empty captions" --slug fix-empty-captions --kind bug --source "user report" --scope src/caption.rs --scope tests/caption.rs
 specdev task show k7f3
 ```
 
@@ -219,7 +219,7 @@ A focused test passed, but the full Acceptance command `cargo test --workspace -
 
 Task `k7f3` is done and the user reports a broken sitemap link. Don't reopen it.
 
-- Create a follow-up with `specdev task new "Fix the sitemap link" --kind bug --source "user report"`.
+- Create a follow-up with `specdev task new "Fix the sitemap link" --slug fix-sitemap-link --kind bug --source "user report"`.
 - Read the new task's version, then run `specdev task link <new-id> depends k7f3 --version N`.
 - Keep the original task done; the follow-up owns the repair and its acceptance.
 

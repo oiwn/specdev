@@ -118,11 +118,11 @@ Required sections are `## Plan` and `## Acceptance` by default. Default optional
 
 **Who owns what:**
 
-- **Commands own:** id, version, status, stage, scope, priority, risk, kind, labels, assignee, source, parent, draft approval, accepted scope, start baseline, attempts, and history.
+- **Commands own:** id, slug, version, status, stage, scope, priority, risk, kind, labels, assignee, source, parent, draft approval, accepted scope, start baseline, attempts, and history.
 - **You own:** body prose through `task edit`, checkbox changes through `tick`, evidence for Manual checks, and proposing formal approval strings. Change the title only with explicit intent, through `task set`.
 - **The user owns:** approval of drafts and acceptance of results by confirming the formal string you propose, waivers, and git: branches, commits, the PR, the merge, the deploy. Specdev never writes to git and never runs project commands; `task done` writes the CHANGELOG entry.
 
-**Ids and versions.** Ids are four lowercase base32 characters, such as `k7f3`. `task show` prints the version. Writes name the version they read; a stale write is refused. Pass that version to `edit`, `set`, and `link`. If an `edit` conflicts after its first write attempt, it refetches and reapplies the exact edits once. If it still refuses, re-read and reassess; never loop writes.
+**Ids, slugs, and versions.** Ids are four lowercase base32 characters, such as `k7f3`. Every task command accepts the id or its project-scoped slug. Slugs are 5–40 lowercase letters, digits, and single hyphens; pick 2–4 words describing what the task does, never its number. Name a task created before slugs once with `specdev task set <id> slug <slug> --version <N>`. `task show` prints the version. Writes name the version they read; a stale write is refused. Pass that version to `edit`, `set`, and `link`. If an `edit` conflicts after its first write attempt, it refetches and reapplies the exact edits once. If it still refuses, re-read and reassess; never loop writes.
 
 **Writing a task — keep it short:**
 
@@ -137,7 +137,7 @@ Required sections are `## Plan` and `## Acceptance` by default. Default optional
 
 **Stages, in order** (happy path: draft → ready → in-progress/implement → verify → review → approval → done):
 
-1. **draft** — run `specdev task new "<title>" --kind <kind>`. Add `--source`, repeated `--scope <path>`, `--priority`, `--risk`, repeated `--label`, `--parent`, or a complete `--body`/`--body-file` as needed. The command prints the id. Fill Plan and Acceptance with `task edit`; patch fields with `task set`. The human reviews with `^^^`; apply instructions and answer dialogue with `&&&` through `task edit`. End with the proposed approval string. After confirmation, record it with `specdev task approve <id> --note "<confirmed string>"`, compress resolved dialogue, then run `specdev task advance <id>`. It refuses without recorded approval or while `^^^` remarks remain open, and records the approved scope.
+1. **draft** — run `specdev task new "<title>" --slug <slug> --kind <kind>`, choosing 2–4 words for what the task does. Add `--source`, repeated `--scope <path>`, `--priority`, `--risk`, repeated `--label`, `--parent`, or a complete `--body`/`--body-file` as needed. The command prints the id. Fill Plan and Acceptance with `task edit`; patch fields with `task set`. The human reviews with `^^^`; apply instructions and answer dialogue with `&&&` through `task edit`. End with the proposed approval string. After confirmation, record it with `specdev task approve <id> --note "<confirmed string>"`, compress resolved dialogue, then run `specdev task advance <id>`. It refuses without recorded approval or while `^^^` remarks remain open, and records the approved scope.
 2. **ready** — queued. Before the first edit, `specdev task advance <id>` → in-progress/implement, so state and `ctx.md` show the work while it happens. It refuses while another task is in progress; tasks waiting in approval don't count.
 3. **implement** — code only inside `scope`. Need another file? `specdev task scope <id> add <path>... --reason "..."` *before* touching it; a large expansion means the plan was wrong — say so. Tick Plan boxes with `specdev task tick <id> Plan <n>`; `specdev task advance <id>` → verify refuses while any Plan box is unticked.
 4. **verify** — run every Acceptance command yourself and tick each one that passes with `specdev task tick <id> Acceptance <n>`. Specdev checks the ticks, not the commands. During development use focused checks; before ticking, run the full scope the repo's hooks and CI run (same features, targets, flags). Don't rerun a passing broad suite unless code changed since. All pass → `specdev task advance <id>` → review. Any fail → `specdev task advance <id> --to fix`.
@@ -200,11 +200,11 @@ Pipeline commands enforce their body gates. Run `specdev check` once per logical
 Every flag, gate, and exit code is in `references/cli.md`; read it before using an unfamiliar command.
 
 - `specdev service start` — required before task commands.
-- `specdev task new <title> --kind <kind> [--body … | --body-file <path|->]` — create a draft.
-- `specdev task show <id>` / `specdev task list [--status …] [--kind …] [--priority …] [--label …] [--assignee …]` — read a task / filter the queue.
+- `specdev task new <title> --slug <slug> --kind <kind> [--body … | --body-file <path|->]` — create a draft with a readable name.
+- `specdev task show <id|slug>` / `specdev task list [--status …] [--kind …] [--priority …] [--label …] [--assignee …]` — read a task / filter the queue; list includes the slug column.
 - `specdev task edit <id> --version N --old … --new …` — ordered exact-match body edits; repeat pairs.
 - `specdev task tick <id> <section> <n> [--undo]` — change the 1-based checkbox in a section.
-- `specdev task set <id> --version N --title … --kind … --priority … --risk … --label … --assignee … --parent … --source …` — patch fields; pass only what changes.
+- `specdev task set <id|slug> --version N --title … --kind … --priority … --risk … --label … --assignee … --parent … --source …` — patch fields; pass only what changes. Name or rename once with `specdev task set <id|slug> slug <slug> --version N`.
 - `specdev task scope <id> add|rm <path>... --reason "..."` — change scope with a recorded reason.
 - `specdev task approve <id> --note "..."`, `specdev task advance <id> [--to <stage>]`, `specdev task block <id> --reason "..."` — approval and movement.
 - `specdev task done <id>... --approval "..." [--dry-run]` / `specdev task drop <id>... --reason "..."` — close accepted work / mark work that won't be done.

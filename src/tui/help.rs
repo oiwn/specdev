@@ -48,7 +48,6 @@ impl HelpPopup {
             Line::raw("  d          delete the newest unanswered ^^^ (confirms)"),
             Line::raw("  space      stored task: tick / untick a checkbox"),
             Line::raw("  a          stored task: add a timeline comment"),
-            Line::raw("  m          stored task: advance (choose a legal target)"),
             Line::raw("  r / s      jump to tracks / specs"),
             Line::raw(
                 "  Esc        keep draft · leave list · back to files · quit",
@@ -189,7 +188,6 @@ mod tests {
             "d          delete the newest unanswered ^^^ (confirms)",
             "space      stored task: tick / untick a checkbox",
             "a          stored task: add a timeline comment",
-            "m          stored task: advance (choose a legal target)",
             "r / s      jump to tracks / specs",
             "Esc        keep draft · leave list · back to files · quit",
             "q          quit: asks y / n (Ctrl-C quits at once)",
@@ -199,6 +197,7 @@ mod tests {
         ] {
             assert!(all.contains(line), "`{line}` missing: {all}");
         }
+        assert!(!all.contains("m          stored task"), "{all}");
         // Sixty percent of the screen wide, in the middle, with one thick frame.
         let top = rows.iter().find(|r| r.contains(" help ")).expect("a box");
         let frame: Vec<char> = top.chars().collect();

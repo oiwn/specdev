@@ -40,11 +40,27 @@ Make specdev's CLI output and TUI easy to read at a glance: grouped, aligned, co
 - `c` adds a new remark; `d` deletes only your newest unanswered `^^^` (with the confirm from `[tui] confirm_delete`).
 - Stored tasks write through the same versioned body write as `c`, reusing `Doc::replace_remark` and the delete path.
 
+### Scroll margin around the selection
+
+**Goal:** moving through a long list or document, you always see what comes next.
+
+- **Now:** the selection reaches the top or bottom edge of the pane before the view scrolls, so the next item is hidden (operator, 2026-11-30: "on large bullet lists it's difficult to scroll").
+- **Target:** like vim's `scrolloff`: the view scrolls early so that at least one whole item (block in block mode, list item in item mode), and at least 2 lines, stays visible beyond the selection in the direction of movement. Only at the very start or end of the document does the selection touch the edge. Same in Markdown files and stored tasks; paging (PgUp/PgDn) keeps the margin too.
+
+### Remove `m` (advance) from the TUI
+
+**Goal:** the TUI doesn't move tasks through the pipeline; the agent does.
+
+- **Now:** `m` opens a confirm with `from → to` and calls the gated advance. The gates are written for the agent, so the operator gets an agent's instruction instead of an action: on halalyx task agje (in-progress/review, empty `## Review`), `m` answered "task needs a `## Review` with your review of the diff against Plan and scope before approval; add it before `specdev task advance <id> --to approval`" (2026-11-30).
+- **Decision (operator, 2026-11-30):** remove `m`; the agent advances tasks. The operator's part stays as it is: remarks and ticks in the TUI, and approval or acceptance by confirming the agent's formal string, which the agent records.
+- **Target:** drop the key, its confirm dialog and the `Advance` request from the TUI (`src/tui/app.rs`, `store_worker.rs`, `help.rs`, the hint lines, the behavior tests); the header still shows status, stage, and what the task waits for (for example "waits for the agent's review"). `specdev task advance` in the CLI is unchanged.
+
 ### Task list: slug and status dot
 
 **Goal:** the left pane names a stored task in a few characters and shows its state at a glance.
 
-- **Now:** the full title fills the pane.
+- **Now:** the full title fills the pane, and the status comes after it in parentheses, so a long title hides it: in halalyx, done task agje reads `agje R1a: Spike: Toasty on Turso, FTS, ve` among 16 open tasks, unsorted (operator, 2026-11-30: "I don't see done tasks, where do they go?").
+- **Order:** open tasks first, grouped by status (in-progress, approval, ready, blocked, draft), then done and dropped at the bottom under a dim `done` subheading, newest first.
 - **Target:** `● <slug>`, with the dot colored by status: draft gray, ready blue, in-progress yellow (plus a dim stage letter: i, v, r, f), approval magenta, blocked red, done and dropped dim. The title and status line stay in the right pane's header. Needs the task slug (release-0-5-2, schema unit).
 
 ### skill check output

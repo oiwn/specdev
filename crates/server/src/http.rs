@@ -43,8 +43,7 @@ use crate::store::Store;
 use crate::task::{
     TaskError, TaskRepo, TaskView, check_approve, check_comment, check_fields,
     check_link_request, check_list, check_move, check_name as check_task_name,
-    check_new_task, check_scope_request, check_set, check_task_id, position,
-    task_from_view,
+    check_new_task, check_scope_request, check_set, position, task_from_view,
 };
 use crate::telemetry::{self, Failure, Trace};
 use crate::worker::Inference;
@@ -724,6 +723,7 @@ async fn status(
         project,
         project_error,
         cache: Some(app.store.counts()),
+        store: app.database.identity(),
     })
 }
 
@@ -734,6 +734,7 @@ async fn health(State(app): State<App>) -> Json<routes::Health> {
         version: env!("CARGO_PKG_VERSION").into(),
         uptime_s: app.started.elapsed().as_secs(),
         store: app.database.health().await,
+        decider: app.inference.decider(),
     })
 }
 
@@ -1308,7 +1309,6 @@ async fn get_task(
     id: &str,
     fields: Option<&[String]>,
 ) -> Result<TaskView, ApiError> {
-    check_task_id(id)?;
     if let Some(fields) = fields {
         check_fields(fields)?;
     }
@@ -1326,7 +1326,6 @@ async fn set_fields(
     Ok(trace
         .recorded(
             async {
-                check_task_id(id)?;
                 check_set(caller.actor, &request)?;
                 app.ensure_project(caller.project).await?;
                 app.tasks
@@ -1353,7 +1352,6 @@ async fn approve_task(
     Ok(trace
         .recorded(
             async {
-                check_task_id(id)?;
                 check_approve(caller.actor, &request)?;
                 app.ensure_project(caller.project).await?;
                 app.tasks
@@ -1375,7 +1373,6 @@ async fn change_scope(
     Ok(trace
         .recorded(
             async {
-                check_task_id(id)?;
                 check_scope_request(caller.actor, &request)?;
                 app.ensure_project(caller.project).await?;
                 app.tasks
@@ -1399,7 +1396,6 @@ async fn transition(
 ) -> Result<MoveResponse, ApiError> {
     let before = std::sync::Mutex::new(None);
     let operation = async {
-        check_task_id(id)?;
         check_move(caller.actor, &request)?;
         app.ensure_project(caller.project).await?;
         let view = app.tasks.get(caller.project, id, None).await?;
@@ -1433,7 +1429,6 @@ async fn add_comment(
     Ok(trace
         .recorded(
             async {
-                check_task_id(id)?;
                 check_comment(caller.actor, &request)?;
                 app.ensure_project(caller.project).await?;
                 app.tasks
@@ -1451,7 +1446,6 @@ async fn history(
     actor: &str,
     id: &str,
 ) -> Result<Vec<TaskEvent>, ApiError> {
-    check_task_id(id)?;
     check_task_name(actor, "the caller")?;
     app.ensure_project(project).await?;
     Ok(app.tasks.events(project, actor, id).await?)
@@ -1467,8 +1461,7 @@ async fn change_link(
     Ok(trace
         .recorded(
             async {
-                check_task_id(id)?;
-                check_link_request(id, &request)?;
+                check_link_request(&request)?;
                 check_task_name(caller.actor, "the caller")?;
                 app.ensure_project(caller.project).await?;
                 app.tasks
@@ -1591,6 +1584,7 @@ mod tests {
     use surrealdb::engine::any::Any;
 
     use super::*;
+    use crate::decide::{Decider, MODEL, OpenRouter};
     use crate::events::SurrealEvents;
     use crate::mail::SurrealMail;
     use crate::project::SurrealProjects;
@@ -1642,6 +1636,7 @@ mod tests {
     fn task_new(title: &str, label: &str) -> NewTask {
         NewTask {
             title: title.into(),
+            slug: title.to_lowercase().replace(' ', "-"),
             kind: Kind::Feature,
             priority: Priority::P2,
             risk: Risk::Safe,
@@ -1669,6 +1664,7 @@ mod tests {
 
     fn empty_patch() -> TaskPatch {
         TaskPatch {
+            slug: None,
             title: None,
             kind: None,
             priority: None,
@@ -1696,10 +1692,17 @@ mod tests {
     }
 
     async fn app(mail: Arc<dyn MailRepo>) -> App {
+        app_with_decider(mail, None).await
+    }
+
+    async fn app_with_decider(
+        mail: Arc<dyn MailRepo>,
+        decider: Option<Arc<dyn Decider>>,
+    ) -> App {
         let (inference, _worker) = Inference::spawn(Config {
             capacity: 8,
             deadline: Duration::from_secs(30),
-            decider: None,
+            decider,
         });
         App {
             inference,
@@ -1734,6 +1737,30 @@ mod tests {
         app.projects = Arc::new(SurrealProjects::on(db.clone()));
         app.tasks = Arc::new(SurrealTasks::on(db.clone()));
         (app, db)
+    }
+
+    #[tokio::test]
+    async fn health_reports_decider_configuration_without_a_model_call() {
+        for configured in [false, true] {
+            let decider = configured.then(|| {
+                Arc::new(OpenRouter::new("test-key", Duration::from_secs(1)))
+                    as Arc<dyn Decider>
+            });
+            let app = app_with_decider(
+                Arc::new(SurrealMail::new(Database::unconfigured())),
+                decider,
+            )
+            .await;
+            let Json(report) = health(State(app)).await;
+            assert_eq!(report.decider.model, MODEL);
+            assert_eq!(report.decider.configured, configured);
+            assert_eq!(report.decider.calls, 0);
+            assert_eq!(report.store, routes::StoreHealth::Unconfigured);
+            let value = serde_json::to_value(&report).unwrap();
+            assert_eq!(value["store"], json!({"state": "unconfigured"}));
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains("test-key"), "{json}");
+        }
     }
 
     #[test]

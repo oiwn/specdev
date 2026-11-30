@@ -21,7 +21,8 @@
 //! - `POST /import` [`ImportRequest`](crate::export::ImportRequest) →
 //!   [`ImportResponse`](crate::export::ImportResponse)
 //! - the task routes ([`TASKS`] and the constants after it): stored tasks,
-//!   their history, and links; every one needs the root header
+//!   their history, and links; every one needs the root header. A task `{id}`
+//!   path segment accepts a short id or a project-scoped slug.
 //! - the mail routes ([`MAIL_SEND`] and the constants after it): the agents'
 //!   mailbox; every one needs the root header and the agent header
 //!
@@ -135,6 +136,10 @@ pub struct Status {
     /// The cache. Absent from servers that don't report one.
     #[serde(default)]
     pub cache: Option<Cache>,
+    /// The configured store, without contacting it. Absent when unconfigured
+    /// and from servers that predate store identity reporting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreIdentity>,
 }
 
 /// Server and store health. The route answers 200 even when the store is
@@ -145,15 +150,45 @@ pub struct Health {
     /// Seconds since this server process started serving.
     pub uptime_s: u64,
     pub store: StoreHealth,
+    /// Configuration and usage of the hosted decider. Reading this never
+    /// places a decision call.
+    pub decider: Decider,
+}
+
+/// Where the configured task store lives. Credentials, URL paths, and query
+/// strings are deliberately absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoreIdentity {
+    pub endpoint: String,
+    pub namespace: String,
+    pub database: String,
+    pub auth_level: StoreAuthLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreAuthLevel {
+    Root,
+    Namespace,
+    Database,
 }
 
 /// Whether the server can reach its remote task store.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum StoreHealth {
-    Connected { version: String, round_trip_ms: f64 },
+    Connected {
+        endpoint: String,
+        namespace: String,
+        database: String,
+        auth_level: StoreAuthLevel,
+        version: String,
+        round_trip_ms: f64,
+    },
     Unconfigured,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// The in-memory cache: empty after every server start.
@@ -250,7 +285,7 @@ pub struct Model {
 
 /// The hosted Jev decider: pinned model, whether the server found its key,
 /// and what it has spent this run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decider {
     /// OpenRouter model id, pinned (not the `-latest` alias).
     pub model: String,
@@ -530,12 +565,16 @@ mod tests {
     #[test]
     fn store_health_uses_a_tagged_state() {
         let connected: StoreHealth = serde_json::from_str(
-            r#"{"state":"connected","version":"4.0.1","round_trip_ms":12.5}"#,
+            r#"{"state":"connected","endpoint":"ws://db.example:8000","namespace":"specdev","database":"tasks","auth_level":"root","version":"4.0.1","round_trip_ms":12.5}"#,
         )
         .unwrap();
         assert_eq!(
             connected,
             StoreHealth::Connected {
+                endpoint: "ws://db.example:8000".into(),
+                namespace: "specdev".into(),
+                database: "tasks".into(),
+                auth_level: StoreAuthLevel::Root,
                 version: "4.0.1".into(),
                 round_trip_ms: 12.5,
             }
@@ -544,6 +583,10 @@ mod tests {
             serde_json::from_str::<StoreHealth>(r#"{"state":"unconfigured"}"#)
                 .unwrap(),
             StoreHealth::Unconfigured
+        );
+        assert_eq!(
+            serde_json::to_value(StoreHealth::Unconfigured).unwrap(),
+            serde_json::json!({"state": "unconfigured"})
         );
         assert_eq!(
             serde_json::from_str::<StoreHealth>(
@@ -562,6 +605,7 @@ mod tests {
         let status: Status = serde_json::from_str(old).unwrap();
         assert!(status.cache.is_none());
         assert!(status.decider.is_none(), "pre-0.3 server");
+        assert!(status.store.is_none(), "pre-store-identity server");
     }
 
     fn thread() -> Thread {

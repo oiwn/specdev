@@ -22,7 +22,7 @@ use specdev_api::routes;
 use specdev_api::task::{
     CommentRequest, EventKind, Kind, LinkKind, LinkRequest, ListQuery, MAX_BODY,
     MAX_COMMENT, NewTask, Priority, Risk, SetRequest, Status, Task, TaskEvent,
-    TaskEvents, TaskList, TaskPatch, TaskView,
+    TaskEvents, TaskList, TaskPatch, TaskView, valid_task_slug,
 };
 
 use crate::Error;
@@ -44,6 +44,9 @@ pub enum TaskCommands {
     New {
         /// What needs doing
         title: String,
+        /// Readable task name (5–40 characters: lowercase letters, digits, single hyphens)
+        #[arg(long, value_parser = parse_task_slug)]
+        slug: String,
         /// What kind of work this is
         #[arg(long, value_parser = parse_enum::<Kind>)]
         kind: Kind,
@@ -74,7 +77,7 @@ pub enum TaskCommands {
     },
     /// Print a task, or just the values named by --field
     Show {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// Print only this task field; repeat for several
         #[arg(long, action = clap::ArgAction::Append, value_name = "NAME")]
@@ -82,7 +85,7 @@ pub enum TaskCommands {
     },
     /// Apply exact-match replacements to the Markdown body
     Edit {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// Version the caller read
         #[arg(long)]
@@ -96,7 +99,7 @@ pub enum TaskCommands {
     },
     /// Tick or untick a checkbox in a Markdown body section
     Tick {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// The `##` section heading text
         section: String,
@@ -126,11 +129,13 @@ pub enum TaskCommands {
     },
     /// Patch the given fields if the version is current
     Set {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// Version the caller read
         #[arg(long)]
-        version: u64,
+        version: Option<u64>,
+        #[command(subcommand)]
+        action: Option<SetAction>,
         /// New title
         #[arg(long)]
         title: Option<String>,
@@ -161,7 +166,7 @@ pub enum TaskCommands {
     },
     /// Advance one pipeline step, or walk to a later position with --to
     Advance {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// Target: draft, ready, approval, or an in-progress stage
         #[arg(long)]
@@ -169,7 +174,7 @@ pub enum TaskCommands {
     },
     /// Block an open task until the human decides where it goes next
     Block {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// Why the task cannot proceed
         #[arg(long)]
@@ -177,7 +182,7 @@ pub enum TaskCommands {
     },
     /// Record the human's approval of a draft
     Approve {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// The human's words, quoted
         #[arg(long)]
@@ -185,14 +190,14 @@ pub enum TaskCommands {
     },
     /// Change the implementation scope with a recorded reason
     Scope {
-        /// The task id
+        /// The task id or slug
         id: String,
         #[command(subcommand)]
         action: ScopeAction,
     },
     /// Finish accepted tasks and write their CHANGELOG entries
     Done {
-        /// Task ids; every task is checked before any is closed
+        /// Task ids or slugs; every task is checked before any is closed
         #[arg(required = true)]
         ids: Vec<String>,
         /// The user's acceptance in their words
@@ -204,7 +209,7 @@ pub enum TaskCommands {
     },
     /// Drop tasks that will not be done; no CHANGELOG entry is written
     Drop {
-        /// Task ids; every task is checked before any is dropped
+        /// Task ids or slugs; every task is checked before any is dropped
         #[arg(required = true)]
         ids: Vec<String>,
         /// Why the tasks will not be done
@@ -216,7 +221,7 @@ pub enum TaskCommands {
     },
     /// Append a comment-like event; body comes from --body or stdin
     Comment {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// Comment kind
         #[arg(long, value_parser = parse_comment_kind, default_value_t = EventKind::Comment)]
@@ -227,12 +232,12 @@ pub enum TaskCommands {
     },
     /// Add or remove a directed link if the version is current
     Link {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// Relationship kind
         #[arg(value_parser = parse_enum::<LinkKind>)]
         kind: LinkKind,
-        /// The other task's id
+        /// The other task's id or slug
         to: String,
         /// Version the caller read
         #[arg(long)]
@@ -243,16 +248,29 @@ pub enum TaskCommands {
     },
     /// Print the task's history, one line per event
     Log {
-        /// The task id
+        /// The task id or slug
         id: String,
     },
     /// Print a worker's brief, optionally limited to the last N comments
     Brief {
-        /// The task id
+        /// The task id or slug
         id: String,
         /// Only the last N comment-like events
         #[arg(long, value_name = "N")]
         last: Option<usize>,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum SetAction {
+    /// Name a task, or rename one that already has a slug
+    Slug {
+        /// Readable task name (5–40 characters: lowercase letters, digits, single hyphens)
+        #[arg(value_parser = parse_task_slug)]
+        slug: String,
+        /// Version the caller read
+        #[arg(long)]
+        version: Option<u64>,
     },
 }
 
@@ -287,6 +305,16 @@ where
     value.parse().map_err(|err: T::Err| err.to_string())
 }
 
+fn parse_task_slug(value: &str) -> Result<String, String> {
+    if valid_task_slug(value) {
+        Ok(value.to_string())
+    } else {
+        Err(format!(
+            "invalid task slug '{value}'; expected 5–40 characters: lowercase letters, digits, single hyphens, e.g. sync-pi-store"
+        ))
+    }
+}
+
 /// Comment kinds exclude the system-generated history entries.
 fn parse_comment_kind(value: &str) -> Result<EventKind, String> {
     let kind = parse_enum::<EventKind>(value)?;
@@ -308,6 +336,7 @@ pub fn run(
     match command {
         TaskCommands::New {
             title,
+            slug,
             kind,
             priority,
             risk,
@@ -322,6 +351,7 @@ pub fn run(
             let body = new_body(body, body_file, &config)?;
             validate_body(&body, &config)?;
             let request = NewTask {
+                slug,
                 title,
                 kind,
                 priority,
@@ -370,7 +400,7 @@ pub fn run(
                     body::apply_edits(&task.body, &pairs)
                         .map_err(|error| Error::Usage(error.to_string()))
                 })?;
-            output::emit(&SetReport::new(reply, vec!["body"])?, format)
+            output::emit(&SetReport::new(reply, id, vec!["body"])?, format)
         }
         TaskCommands::Tick {
             id,
@@ -383,7 +413,7 @@ pub fn run(
                 body::tick(&task.body, &section, n, !undo)
                     .map_err(|error| Error::Usage(error.to_string()))
             })?;
-            output::emit(&SetReport::new(reply, vec!["body"])?, format)
+            output::emit(&SetReport::new(reply, id, vec!["body"])?, format)
         }
         TaskCommands::List {
             status,
@@ -406,6 +436,7 @@ pub fn run(
         TaskCommands::Set {
             id,
             version,
+            action,
             title,
             kind,
             priority,
@@ -416,10 +447,29 @@ pub fn run(
             source,
             body,
         } => {
+            let (slug, action_version) = match action {
+                None => (None, None),
+                Some(SetAction::Slug { slug, version }) => (Some(slug), version),
+            };
+            let version = match (version, action_version) {
+                (Some(version), Some(action_version))
+                    if version != action_version =>
+                {
+                    return Err(Error::Usage(
+                        "task set received two different --version values".into(),
+                    ));
+                }
+                (version, action_version) => {
+                    version.or(action_version).ok_or_else(|| {
+                        Error::Usage("task set needs --version <N>".into())
+                    })?
+                }
+            };
             if let Some(body) = &body {
                 validate_body(body, &task_config()?)?;
             }
             let patch = TaskPatch {
+                slug,
                 title,
                 kind,
                 priority,
@@ -441,14 +491,14 @@ pub fn run(
             let fields = patch_fields(&patch);
             if fields.is_empty() {
                 return Err(Error::Usage(
-                    "task set needs at least one field: --title, --kind, --priority, --risk, --label, --assignee, --parent, --source, or --body".into(),
+                    "task set needs at least one field: slug <slug>, --title, --kind, --priority, --risk, --label, --assignee, --parent, --source, or --body".into(),
                 ));
             }
             let request = SetRequest { version, patch };
             let reply: Value = client
                 .post(&routes::TASK_SET.replace("{id}", &id), &request)
                 .map_err(|err| conflict_error(err, &id, version))?;
-            output::emit(&SetReport::new(reply, fields)?, format)
+            output::emit(&SetReport::new(reply, id, fields)?, format)
         }
         TaskCommands::Advance { id, to } => {
             pipeline::advance(&client, &id, to.as_deref(), format)
@@ -604,6 +654,7 @@ pub(crate) fn is_open(task: &Task) -> bool {
 
 fn body_patch(body: String) -> TaskPatch {
     TaskPatch {
+        slug: None,
         title: None,
         kind: None,
         priority: None,
@@ -733,6 +784,7 @@ fn query_value(value: &str) -> String {
 /// The fields a patch changes, in the order the command documents them.
 fn patch_fields(patch: &TaskPatch) -> Vec<&'static str> {
     [
+        ("slug", patch.slug.is_some()),
         ("title", patch.title.is_some()),
         ("kind", patch.kind.is_some()),
         ("priority", patch.priority.is_some()),
@@ -887,11 +939,15 @@ fn task_header(task: &Task) -> String {
         || task.status.to_string(),
         |stage| format!("{}/{stage}", task.status),
     );
+    let identity = task
+        .slug
+        .as_deref()
+        .map_or_else(|| task.id.clone(), |slug| format!("{} · {slug}", task.id));
     let mut lines = vec![
         format!("# {}", task.title),
         format!(
-            "{} · {status} · {} · {} · version {}",
-            task.id, task.kind, task.priority, task.version
+            "{identity} · {status} · {} · {} · version {}",
+            task.kind, task.priority, task.version
         ),
     ];
     if !task.labels.is_empty() {
@@ -990,8 +1046,13 @@ impl Report for ListReport {
             .iter()
             .map(|task| {
                 format!(
-                    "{}  {}  {}  {}  {}",
-                    task.id, task.status, task.priority, task.kind, task.title
+                    "{}  {}  {}  {}  {}  {}",
+                    task.id,
+                    task.slug.as_deref().unwrap_or("-"),
+                    task.status,
+                    task.priority,
+                    task.kind,
+                    task.title
                 )
             })
             .collect::<Vec<_>>()
@@ -1013,11 +1074,15 @@ struct SetReport {
 }
 
 impl SetReport {
-    fn new(reply: Value, fields: Vec<&'static str>) -> Result<Self, Error> {
+    fn new(
+        reply: Value,
+        id: String,
+        fields: Vec<&'static str>,
+    ) -> Result<Self, Error> {
         let task = mutation_task(&reply)?;
         Ok(Self {
             reply,
-            id: task.id,
+            id,
             version: task.version,
             fields,
         })
@@ -1271,6 +1336,7 @@ mod tests {
         Task {
             id: "k7f3".into(),
             project: "p".into(),
+            slug: None,
             title: "Ship task commands".into(),
             kind: Kind::Feature,
             status: Status::InProgress,
@@ -1313,7 +1379,7 @@ mod tests {
             ListReport::new(serde_json::to_value(&list).unwrap())
                 .unwrap()
                 .text(),
-            "k7f3  in-progress  p1  feature  Ship task commands"
+            "k7f3  -  in-progress  p1  feature  Ship task commands"
         );
         assert_eq!(
             ListReport::new(serde_json::json!({"tasks": []}))
@@ -1477,9 +1543,12 @@ mod tests {
         let mut changed = task();
         changed.version = 4;
         changed.body = "Use the set route.".into();
-        let report =
-            SetReport::new(serde_json::to_value(&changed).unwrap(), vec!["body"])
-                .unwrap();
+        let report = SetReport::new(
+            serde_json::to_value(&changed).unwrap(),
+            "k7f3".into(),
+            vec!["body"],
+        )
+        .unwrap();
         assert_eq!(report.text(), "k7f3 v4: set body");
     }
 
@@ -1536,15 +1605,18 @@ mod tests {
             "task",
             "new",
             "t",
+            "--slug",
+            "text-values",
             "--kind",
             "chore",
             "--body",
             "- [ ] one",
         ])
         .unwrap();
-        let TaskCommands::New { body, .. } = cli.command else {
+        let TaskCommands::New { slug, body, .. } = cli.command else {
             panic!("not new");
         };
+        assert_eq!(slug, "text-values");
         assert_eq!(body.as_deref(), Some("- [ ] one"));
 
         let cli = Cli::try_parse_from([
@@ -1564,6 +1636,44 @@ mod tests {
         };
         let pairs = edit_pairs(old, new).unwrap();
         assert_eq!(pairs[0].old, "- [ ] one");
+    }
+
+    #[test]
+    fn set_slug_parses_with_a_version_after_the_subcommand() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: TaskCommands,
+        }
+        let cli = Cli::try_parse_from([
+            "task",
+            "set",
+            "sync-pi-store",
+            "slug",
+            "sync-store-api",
+            "--version",
+            "3",
+        ])
+        .unwrap();
+        let TaskCommands::Set {
+            id,
+            version,
+            action,
+            ..
+        } = cli.command
+        else {
+            panic!("not set");
+        };
+        assert_eq!(id, "sync-pi-store");
+        assert_eq!(version, None);
+        assert_eq!(
+            action,
+            Some(SetAction::Slug {
+                slug: "sync-store-api".into(),
+                version: Some(3),
+            })
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ use tuirealm::state::{State, StateValue};
 use crate::md::{self, DocKind};
 
 use super::app::{Msg, pane_block};
+use super::browser::task_name;
 use super::doc::Doc;
 use super::theme::Theme;
 use super::view::DocView;
@@ -294,7 +295,6 @@ impl AppComponent<Msg, NoUserEvent> for StoredTaskView {
             match key.code {
                 Key::Char(' ') => return Some(Msg::TickCursor),
                 Key::Char('a') => return Some(Msg::CommentTask),
-                Key::Char('m') => return Some(Msg::AdvanceTask),
                 _ => {}
             }
         }
@@ -325,40 +325,60 @@ fn header_lines(
         task.labels.join(", ")
     };
     let assignee = task.assignee.as_deref().unwrap_or("-");
+    let name = task_name(task);
+    let identity = if name == task.id {
+        name.to_string()
+    } else {
+        format!("{} · {name}", task.id)
+    };
     let mut lines = vec![
         Line::styled(task.title.clone(), theme.heading),
         Line::styled(
             format!(
-                "{} · {status} · {} · {} · v{}",
-                task.id, task.kind, task.priority, task.version
+                "{identity} · {status} · {} · {} · v{}",
+                task.kind, task.priority, task.version
             ),
             theme.selection,
         ),
-        Line::styled(
-            format!(
-                "assignee: {assignee} · labels: {labels} · scope: {} · attempts: {} · risk: {}",
-                task.scope.len(),
-                task.attempts,
-                task.risk
-            ),
-            theme.muted,
-        ),
-        Line::styled(
-            format!(
-                "plan: {} · acceptance: {}",
-                progress(outline.checkbox_counts_in("Plan")),
-                progress(outline.checkbox_counts_in("Acceptance"))
-            ),
-            theme.dialog,
-        ),
     ];
-    if task.status == Status::Blocked {
-        lines.push(Line::styled(
-            format!("blocked: {}", task.blocked_reason.as_deref().unwrap_or("-")),
-            theme.remark,
-        ));
+    if let Some(wait) = wait_line(task) {
+        lines.push(Line::styled(wait, theme.muted.dim()));
     }
+    lines.push(Line::styled(
+        format!(
+            "assignee: {assignee} · labels: {labels} · scope: {} · attempts: {} · risk: {}",
+            task.scope.len(),
+            task.attempts,
+            task.risk
+        ),
+        theme.muted,
+    ));
+    lines.push(Line::styled(
+        format!(
+            "plan: {} · acceptance: {}",
+            progress(outline.checkbox_counts_in("Plan")),
+            progress(outline.checkbox_counts_in("Acceptance"))
+        ),
+        theme.dialog,
+    ));
     lines
+}
+
+fn wait_line(task: &Task) -> Option<String> {
+    match task.status {
+        Status::Draft => Some("waits for approval".to_string()),
+        Status::Ready => Some("waits to start".to_string()),
+        Status::InProgress => Some(task.stage.map_or_else(
+            || "in progress".to_string(),
+            |stage| format!("in progress ({stage})"),
+        )),
+        Status::Approval => Some("waits for your acceptance".to_string()),
+        Status::Blocked => Some(format!(
+            "blocked: {}",
+            task.blocked_reason.as_deref().unwrap_or("-")
+        )),
+        Status::Done | Status::Dropped => None,
+    }
 }
 
 fn progress((done, total): (usize, usize)) -> String {
@@ -472,6 +492,7 @@ A paragraph.
         Task {
             id: "k7f3".into(),
             project: "specdev".into(),
+            slug: None,
             title: "Stored task view".into(),
             kind: specdev_api::task::Kind::Feature,
             status: Status::InProgress,
@@ -575,6 +596,7 @@ A paragraph.
         for text in [
             "Stored task view",
             "k7f3 · in-progress/verify · feature · p1 · v12",
+            "in progress (verify)",
             "assignee: worker-1",
             "labels: api, tui",
             "scope: 2",

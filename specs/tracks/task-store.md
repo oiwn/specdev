@@ -60,6 +60,20 @@ Goal: the store runs on the operator's Raspberry Pi.
 - Agent memory (facts with kind, labels, source, superseded); areas as labels mapped to code paths.
 - An embedded on-disk store (`kv-surrealkv`), with the server applying the schema through the SurrealKit library.
 
+## Pipeline simplification (to think about)
+
+Operator, 2026-11-30: "I think this is a shitshow, we should prevent agents from doing that. Maybe think how to simplify the system?"
+
+- **The case:** halalyx's orch worked pypl from 01:03 to 01:26, then wrote the bookkeeping in one Python script: 8 Plan ticks, advance, 4 Acceptance ticks, advance, a Review, advance: 15 writes in a second. Whether any Acceptance command ran can't be told from the store.
+- **Why the design invites it:** the ritual costs one write per checkbox and one call per stage, so a capable agent scripts it; and the gates check form ("all boxes ticked", "`## Review` not empty"), not substance, so faking them is free.
+- **Proposal:**
+  - fewer states: draft, ready, active, review, done, plus blocked and dropped; no implement/verify/review/fix stages, no attempts counter;
+  - Plan boxes become the agent's notes, tickable but gating nothing;
+  - one evidence call, `specdev task submit <id> --summary "…" --check "<command>: pass" …`, moves active → review in one write and stores one report event with what specdev can check itself: the files changed since the task started (read from git), changes outside scope, and the agent's stated result for every Acceptance item; it refuses when nothing in scope changed or an Acceptance item has no result;
+  - review is the operator's: read that report in the TUI, confirm the acceptance string, the agent records it with `task done`; no agent-written `## Review` gate (the TUI's `m` goes away too).
+- **Open: should `submit` run the Acceptance commands itself** and store exit codes and output tails? Only that makes the evidence real, and it breaks the principle that specdev never runs project commands (`AGENTS.md`). Orch's lean: start without it; add it if stated results turn out false.
+- It changes the task schema (stages, attempts), so it lands in the same sync as the rest of the release track's schema pass (record links, store-enforced rules).
+
 ## Acceptance
 
 - [x] cargo fmt --check

@@ -409,7 +409,7 @@ fn task_routes_require_a_trusted_root_and_name_a_missing_store() {
     let agent = |dir: &Path, name: &str| {
         format!("{}specdev-agent: {name}\r\n", for_root(dir))
     };
-    let body = r#"{"title":"Stored task","kind":"feature"}"#;
+    let body = r#"{"title":"Stored task","slug":"stored-task","kind":"feature"}"#;
     let missing = (503, "store_unconfigured");
 
     let other = home.path().join("other");

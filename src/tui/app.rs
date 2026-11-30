@@ -21,8 +21,8 @@
 //! - `Composer`: `Title` is the box title (" comment ", " comment on item ",
 //!   " task comment ", or " edit remark "), `Text` the quoted target, `Value` the text the
 //!   editor opens with (a kept draft, the remark being edited, or empty).
-//! - `Confirm`: `Title` (" quit ", " delete remark ", or " advance <id> ")
-//!   and `Text` (the question and any legal target choices).
+//! - `Confirm`: `Title` (" quit " or " delete remark ") and `Text` (the
+//!   question).
 //! - `Help`: nothing.
 //!
 //! Keys are read on the main thread (`Model::event_loop`); only the stored-task
@@ -39,7 +39,6 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use specdev_api::pipeline::{self, Position};
 use specdev_api::task::EventKind;
 use tuirealm::application::Application;
 use tuirealm::component::AppComponent;
@@ -156,10 +155,6 @@ pub enum Msg {
     TickCursor,
     /// Compose a stored task's timeline comment.
     CommentTask,
-    /// Choose a legal stored-task advance target.
-    AdvanceTask,
-    /// Move the advance confirmation's target selection.
-    AdvanceSelect(i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +205,8 @@ pub struct Model {
     target: Option<Target>,
     /// Comment text kept across composer closes, keyed by the target span.
     draft: Option<(RangeInclusive<usize>, String)>,
-    /// The question the confirm popup is asking: one slot, so a delete and a
-    /// quit prompt can never be open at once.
+    /// The question the confirm popup is asking: one slot, so delete and quit
+    /// prompts can never be open at once.
     pending: Option<Pending>,
     /// Last stored-task refresh request; `None` means startup still owes one.
     last_task_refresh: Option<Instant>,
@@ -255,8 +250,7 @@ impl Model {
         let client = Client::from_env()
             .map(|client| client.with_timeout(TASK_TIMEOUT))
             .map_err(|error| error.to_string());
-        let store =
-            StoreWorker::spawn(root.to_path_buf(), config.clone(), cache, client);
+        let store = StoreWorker::spawn(config.clone(), cache, client);
         Self::build(root, browser, config, store)
     }
 
@@ -275,12 +269,7 @@ impl Model {
         let cache = browser.cache().cloned().unwrap_or_else(|| {
             Cache::load_from(crate::calllog::project(root), &root.join("cache"))
         });
-        let store = StoreWorker::spawn(
-            root.to_path_buf(),
-            config.clone(),
-            cache,
-            Ok(client),
-        );
+        let store = StoreWorker::spawn(config.clone(), cache, Ok(client));
         Self::build(root, browser, config, store)
     }
 
@@ -417,8 +406,6 @@ impl Model {
             Msg::Confirmed(yes) => self.confirmed(yes),
             Msg::TickCursor => self.tick_cursor(),
             Msg::CommentTask => self.start_task_comment(),
-            Msg::AdvanceTask => self.start_task_advance(),
-            Msg::AdvanceSelect(delta) => self.select_advance_target(delta),
         }
         None
     }
@@ -475,10 +462,10 @@ impl Model {
             (Some(_), _) => "Enter add · Esc keeps the draft",
             (None, Some(pending)) => ConfirmPopup::bar(pending).1,
             (None, None) if item_mode && stored => {
-                "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · m advance · ← or Esc leave list · q quit"
+                "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · ← or Esc leave list · q quit"
             }
             (None, None) if stored => {
-                "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · m advance · q quit"
+                "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · q quit"
             }
             (None, None) if item_mode => {
                 "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit"
@@ -633,24 +620,6 @@ impl Model {
             section: section.to_string(),
             index,
             undo,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn advance_task(&mut self, id: &str, to: Option<Position>) -> bool {
-        self.advance_task_at(id, self.task_version(id), to)
-    }
-
-    fn advance_task_at(
-        &mut self,
-        id: &str,
-        version: u64,
-        to: Option<Position>,
-    ) -> bool {
-        self.send_store(Request::Advance {
-            id: id.to_string(),
-            version,
-            to,
         })
     }
 
@@ -1300,57 +1269,6 @@ impl Model {
         self.tick_task(&id, &section, index, checked);
     }
 
-    /// `m`: confirm one legal pipeline move, choosing among branches.
-    fn start_task_advance(&mut self) {
-        if !self.stored_task_open() {
-            self.notice = "advance needs a stored task".to_string();
-            return;
-        }
-        if !self.stored_writable() {
-            return;
-        }
-        let Some(task) = self.task_view().and_then(|view| view.task()).cloned()
-        else {
-            return;
-        };
-        let from = Position {
-            status: task.status,
-            stage: task.stage,
-        };
-        let targets = pipeline::targets(from);
-        if targets.is_empty() {
-            self.notice =
-                format!("`{}` is `{from}`; no legal advance targets", task.id);
-            return;
-        }
-        let selected = pipeline::next(from)
-            .and_then(|next| targets.iter().position(|target| *target == next))
-            .unwrap_or(0);
-        self.ask(Pending::Advance {
-            id: task.id,
-            version: task.version,
-            from,
-            targets,
-            selected,
-        });
-    }
-
-    fn select_advance_target(&mut self, delta: i32) {
-        let Some(Pending::Advance {
-            targets, selected, ..
-        }) = &mut self.pending
-        else {
-            return;
-        };
-        *selected =
-            (*selected as i32 + delta).clamp(0, targets.len() as i32 - 1) as usize;
-        if let Some(pending) = self.pending.clone() {
-            for (attr, value) in ConfirmPopup::attributes(&pending) {
-                let _ = self.app.attr(&Id::Confirm, attr, value);
-            }
-        }
-    }
-
     /// `d` in the view: delete only the target's newest unanswered `^^^`,
     /// after a y/n prompt unless `[tui] confirm_delete = false`.
     fn start_delete(&mut self, block: usize, item: Option<usize>) {
@@ -1552,24 +1470,6 @@ impl Model {
                 self.delete_stored_remark(target)
             }
             (true, Some(Pending::Quit)) => self.quit = true,
-            (
-                true,
-                Some(Pending::Advance {
-                    id,
-                    version: _,
-                    targets,
-                    selected,
-                    ..
-                }),
-            ) => {
-                if let Some(to) = targets.get(selected).copied() {
-                    let version = self.task_version(&id);
-                    self.advance_task_at(&id, version, Some(to));
-                }
-            }
-            (false, Some(Pending::Advance { .. })) => {
-                self.notice = "advance cancelled".to_string();
-            }
             (false, Some(Pending::Delete(..) | Pending::DeleteStored { .. })) => {
                 self.notice = "kept".to_string()
             }
@@ -1694,10 +1594,10 @@ impl Model {
                         && !self.pending_writes.iter().any(|pending| {
                             pending.request.task_id() == Some(open.task.id.as_str())
                         })
-                        && self.stored.as_ref().is_none_or(|view| {
-                            view.task.id != open.task.id
-                                || open.task.version >= view.task.version
-                        })
+                        && self
+                            .stored
+                            .as_ref()
+                            .is_none_or(|view| view.task.id == open.task.id)
                     {
                         self.adopt_stored_view(open, true);
                     }
@@ -1722,9 +1622,13 @@ impl Model {
                     id,
                     message,
                     snapshot,
+                    reloaded,
                 } => {
                     self.finish_pending(id);
                     self.adopt_snapshot(snapshot);
+                    if let Some(open) = reloaded {
+                        self.adopt_stored_view(open, true);
+                    }
                     if !message.starts_with("cancelled after an earlier write")
                         || self.store_error.is_empty()
                     {
@@ -1826,12 +1730,6 @@ impl Model {
             .pending_writes
             .iter()
             .any(|pending| pending.request.task_id() == Some(task.id.as_str()))
-            || self
-                .task_view()
-                .and_then(|view| view.task())
-                .is_some_and(|shown| {
-                    shown.id == task.id && shown.version > task.version
-                })
         {
             return;
         }

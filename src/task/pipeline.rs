@@ -303,31 +303,6 @@ fn advance_inner_at<C: StoreClient + ?Sized>(
     Ok((task, replies))
 }
 
-/// Advance without printing, using the caller's project root rather than the
-/// process's working directory. Gates and the one-conflict retry are shared
-/// with the CLI walk.
-pub(crate) fn advance_stored<C: StoreClient + ?Sized>(
-    client: &C,
-    root: &Path,
-    config: &Config,
-    id: &str,
-    version: u64,
-    target: Option<Position>,
-) -> Result<Task, String> {
-    let project = project_at(root, config.clone());
-    let (task, _) = advance_inner_at(
-        client,
-        id,
-        target,
-        &mut Vec::new(),
-        &project,
-        true,
-        Some(version),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(task)
-}
-
 /// Plan a direct legal move or a forward walk. A walk never leaves draft and
 /// never takes a decision branch such as verify → fix.
 pub(super) fn advance_steps(
@@ -1085,6 +1060,7 @@ mod tests {
         Task {
             id: "k7f3".into(),
             project: "p".into(),
+            slug: None,
             title: "Ship task commands".into(),
             kind: specdev_api::task::Kind::Feature,
             status: position.status,

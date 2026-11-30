@@ -35,6 +35,104 @@ const ID_TRIES: usize = 8;
 
 type Refusal = WriteError<TaskError>;
 
+/// A task resolved by short id or slug inside one project.
+#[derive(Debug, Clone)]
+struct TaskRef {
+    short: String,
+    key: String,
+    row: Value,
+}
+
+trait TaskRows {
+    async fn task_rows(
+        &self,
+        sql: &str,
+        vars: Value,
+    ) -> Result<Vec<Value>, surrealdb::Error>;
+}
+
+impl TaskRows for Surreal<Any> {
+    async fn task_rows(
+        &self,
+        sql: &str,
+        vars: Value,
+    ) -> Result<Vec<Value>, surrealdb::Error> {
+        let mut response = self.query(sql).bind(vars).await?.check()?;
+        response.take(0)
+    }
+}
+
+impl TaskRows for Transaction<Any> {
+    async fn task_rows(
+        &self,
+        sql: &str,
+        vars: Value,
+    ) -> Result<Vec<Value>, surrealdb::Error> {
+        let mut response = self.query(sql).bind(vars).await?.check()?;
+        response.take(0)
+    }
+}
+
+/// Find the task holding a slug, optionally excluding the task being updated.
+async fn slug_holder(
+    tx: &Transaction<Any>,
+    project: &str,
+    slug: &str,
+    excluding: Option<&str>,
+) -> Result<Option<String>, Refusal> {
+    let sql = if excluding.is_some() {
+        "SELECT short FROM task WHERE project = $project AND slug = $slug \
+         AND record::id(id) != $key LIMIT 1"
+    } else {
+        "SELECT short FROM task WHERE project = $project AND slug = $slug LIMIT 1"
+    };
+    let mut vars = json!({ "project": project, "slug": slug });
+    if let Some(key) = excluding {
+        vars["key"] = json!(key);
+    }
+    Ok(tx
+        .task_rows(sql, vars)
+        .await?
+        .first()
+        .and_then(|row| row.get("short"))
+        .and_then(Value::as_str)
+        .map(str::to_string))
+}
+
+fn duplicate_slug(slug: &str, holder: &str) -> TaskError {
+    TaskError::Invalid(format!(
+        "task slug {slug:?} is already used by task {holder}"
+    ))
+}
+
+/// Resolve a short id first, then a slug, always within the caller's project.
+async fn resolve_task(
+    db: &impl TaskRows,
+    project: &str,
+    id: &str,
+) -> Result<TaskRef, Refusal> {
+    let mut rows = db
+        .task_rows(
+            "SELECT *, record::id(id) AS `key` FROM task \
+             WHERE project = $project AND short = $id LIMIT 1",
+            json!({ "project": project, "id": id }),
+        )
+        .await?;
+    if rows.is_empty() {
+        rows = db
+            .task_rows(
+                "SELECT *, record::id(id) AS `key` FROM task \
+                 WHERE project = $project AND slug = $id LIMIT 1",
+                json!({ "project": project, "id": id }),
+            )
+            .await?;
+    }
+    let row = rows.into_iter().next().ok_or_else(|| hidden(id))?;
+    let short = text(&row, "short")?;
+    let key = text(&row, "key")?;
+    Ok(TaskRef { short, key, row })
+}
+
 impl From<surrealdb::Error> for Refusal {
     fn from(error: surrealdb::Error) -> Self {
         WriteError::Store(error)
@@ -156,6 +254,11 @@ impl SurrealTasks {
             let task = task_record(project, &id, new, now);
             let tx = db.begin().await?;
             let written = async {
+                if let Some(holder) =
+                    slug_holder(&tx, project, &new.slug, None).await?
+                {
+                    return Err(duplicate_slug(&new.slug, &holder).into());
+                }
                 let sql = format!(
                     "{} RETURN record::id(id) AS `key`",
                     task_statement(new)
@@ -163,6 +266,7 @@ impl SurrealTasks {
                 let vars = json!({
                     "short": task.id,
                     "project": task.project,
+                    "slug": task.slug,
                     "title": task.title,
                     "kind": task.kind.as_str(),
                     "priority": task.priority.as_str(),
@@ -207,16 +311,9 @@ impl SurrealTasks {
         id: &str,
         fields: Option<&[String]>,
     ) -> Result<TaskView, Refusal> {
-        let sql = "SELECT *, record::id(id) AS `key` FROM task \
-                   WHERE project = $project AND short = $short LIMIT 1";
-        let vars = json!({ "project": project, "short": id });
-        let row = select_client(db, sql, vars)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| hidden(id))?;
-        let key = text(&row, "key")?;
-        let task = task_from_row(row)?;
+        let resolved = resolve_task(db, project, id).await?;
+        let key = resolved.key;
+        let task = task_from_row(resolved.row)?;
 
         // Both ends must be in the caller's project, even if a bypassing
         // writer created a cross-project relation.
@@ -295,10 +392,17 @@ impl SurrealTasks {
             let (assignments, vars, fields) = patch_assignment(&request.patch);
             let tx = db.begin().await?;
             let written = async {
+                let resolved = resolve_task(&tx, project, id).await?;
+                if let Some(slug) = &request.patch.slug
+                    && let Some(holder) =
+                        slug_holder(&tx, project, slug, Some(&resolved.key)).await?
+                {
+                    return Err(duplicate_slug(slug, &holder).into());
+                }
                 let (task, key) = update_versioned(
                     &tx,
                     project,
-                    id,
+                    &resolved,
                     request.version,
                     &assignments,
                     Value::Object(vars),
@@ -334,15 +438,8 @@ impl SurrealTasks {
             let now = now_ms();
             let tx = db.begin().await?;
             let written = async {
-                let sql = "SELECT *, record::id(id) AS `key` FROM task \
-                       WHERE project = $project AND short = $short LIMIT 1";
-                let row =
-                    select_tx(&tx, sql, json!({ "project": project, "short": id }))
-                        .await?
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| hidden(id))?;
-                let current = task_from_row(row)?;
+                let resolved = resolve_task(&tx, project, id).await?;
+                let current = task_from_row(resolved.row.clone())?;
                 if current.version != request.version {
                     return Err(TaskError::Conflict {
                         current: current.version,
@@ -353,7 +450,7 @@ impl SurrealTasks {
                 let (task, key) = update_versioned(
                     &tx,
                     project,
-                    id,
+                    &resolved,
                     request.version,
                     "approval = $approval",
                     json!({ "approval": request.note }),
@@ -389,15 +486,8 @@ impl SurrealTasks {
             let now = now_ms();
             let tx = db.begin().await?;
             let written = async {
-                let sql = "SELECT *, record::id(id) AS `key` FROM task \
-                       WHERE project = $project AND short = $short LIMIT 1";
-                let row =
-                    select_tx(&tx, sql, json!({ "project": project, "short": id }))
-                        .await?
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| hidden(id))?;
-                let current = task_from_row(row)?;
+                let resolved = resolve_task(&tx, project, id).await?;
+                let current = task_from_row(resolved.row.clone())?;
                 if current.version != request.version {
                     return Err(TaskError::Conflict {
                         current: current.version,
@@ -423,7 +513,7 @@ impl SurrealTasks {
                 let (task, key) = update_versioned(
                     &tx,
                     project,
-                    id,
+                    &resolved,
                     request.version,
                     "scope = $scope",
                     json!({ "scope": scope }),
@@ -459,15 +549,8 @@ impl SurrealTasks {
             let now = now_ms();
             let tx = db.begin().await?;
             let written = async {
-                let sql = "SELECT *, record::id(id) AS `key` FROM task \
-                       WHERE project = $project AND short = $short LIMIT 1";
-                let row =
-                    select_tx(&tx, sql, json!({ "project": project, "short": id }))
-                        .await?
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| hidden(id))?;
-                let current = task_from_row(row.clone())?;
+                let resolved = resolve_task(&tx, project, id).await?;
+                let current = task_from_row(resolved.row.clone())?;
                 if current.version != request.version {
                     return Err(TaskError::Conflict {
                         current: current.version,
@@ -514,7 +597,7 @@ impl SurrealTasks {
                     let holder = select_tx(
                         &tx,
                         sql,
-                        json!({ "project": project, "short": id }),
+                        json!({ "project": project, "short": resolved.short }),
                     )
                     .await?
                     .into_iter()
@@ -566,7 +649,7 @@ impl SurrealTasks {
                 let (task, key) = update_versioned(
                     &tx,
                     project,
-                    id,
+                    &resolved,
                     request.version,
                     &assignments.join(", "),
                     vars,
@@ -620,13 +703,14 @@ impl SurrealTasks {
             let now = now_ms();
             let tx = db.begin().await?;
             let written = async {
+                let resolved = resolve_task(&tx, project, id).await?;
                 let sql = "UPDATE task SET updated = $at \
                        WHERE project = $project AND short = $short \
                        RETURN *, record::id(id) AS `key`";
                 let row = select_tx(
                     &tx,
                     sql,
-                    json!({ "project": project, "short": id, "at": now }),
+                    json!({ "project": project, "short": resolved.short, "at": now }),
                 )
                 .await?
                 .into_iter()
@@ -645,7 +729,7 @@ impl SurrealTasks {
                 .await?;
                 Ok(TaskEvent {
                     id: event_id,
-                    task: id.into(),
+                    task: resolved.short,
                     at: now,
                     actor: actor.into(),
                     kind: request.kind,
@@ -665,20 +749,12 @@ impl SurrealTasks {
         project: &str,
         id: &str,
     ) -> Result<Vec<TaskEvent>, Refusal> {
-        let sql = "SELECT record::id(id) AS `key` FROM task \
-                   WHERE project = $project AND short = $short LIMIT 1";
-        let key =
-            select_client(db, sql, json!({ "project": project, "short": id }))
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| hidden(id))?;
-        let key = text(&key, "key")?;
+        let resolved = resolve_task(db, project, id).await?;
         let sql = "SELECT record::id(id) AS `key`, task.short AS task, at, actor, \
                    kind, body, data FROM task_event \
                    WHERE task = type::record('task', $key) \
                    ORDER BY at ASC, id ASC";
-        select_client(db, sql, json!({ "key": key }))
+        select_client(db, sql, json!({ "key": resolved.key }))
             .await?
             .into_iter()
             .map(|row| task_event_from_row(row).map_err(Refusal::from))
@@ -696,99 +772,89 @@ impl SurrealTasks {
             let now = now_ms();
             let tx = db.begin().await?;
             let written = async {
-            let sql = "SELECT short, version, record::id(id) AS `key` FROM task \
-                       WHERE project = $project AND short IN $shorts";
-            let rows = select_tx(
-                &tx,
-                sql,
-                json!({ "project": project, "shorts": [id, &request.to] }),
-            )
-            .await?;
-            let source = rows
-                .iter()
-                .find(|row| row.get("short").and_then(Value::as_str) == Some(id))
-                .ok_or_else(|| hidden(id))?;
-            let target = rows
-                .iter()
-                .find(|row| {
-                    row.get("short").and_then(Value::as_str) == Some(&request.to)
-                })
-                .ok_or_else(|| hidden(&request.to))?;
-            let current = source
-                .get("version")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| unreadable("no task version"))?;
-            if current != request.version {
-                return Err(TaskError::Conflict { current }.into());
-            }
-            let source_key = text(source, "key")?;
-            let target_key = text(target, "key")?;
-            let relation_vars = json!({
-                "source": source_key,
-                "target": target_key,
-                "kind": request.kind.as_str(),
-            });
-            if request.remove {
-                run(
+                let source = resolve_task(&tx, project, id).await?;
+                if source.short == request.to {
+                    return Err(TaskError::Invalid(
+                        "a task cannot link to itself".into(),
+                    )
+                    .into());
+                }
+                let target = resolve_task(&tx, project, &request.to).await?;
+                let current = source
+                    .row
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| unreadable("no task version"))?;
+                if current != request.version {
+                    return Err(TaskError::Conflict { current }.into());
+                }
+                let relation_vars = json!({
+                    "source": source.key,
+                    "target": target.key,
+                    "kind": request.kind.as_str(),
+                });
+                if request.remove {
+                    run(
                     &tx,
                     "DELETE task_link WHERE `in` = type::record('task', $source) \
                      AND out = type::record('task', $target) AND kind = $kind",
                     relation_vars,
                 )
                 .await?;
-            } else {
-                let sql = "SELECT VALUE id FROM task_link \
+                } else {
+                    let sql = "SELECT VALUE id FROM task_link \
                            WHERE `in` = type::record('task', $source) \
                              AND out = type::record('task', $target) \
                              AND kind = $kind LIMIT 1";
-                if !select_tx(&tx, sql, relation_vars.clone()).await?.is_empty() {
-                    return Err(TaskError::Invalid(
-                        "the link already exists".into(),
-                    )
-                    .into());
-                }
-                run(
-                    &tx,
-                    "LET $from = type::record('task', $source); \
+                    if !select_tx(&tx, sql, relation_vars.clone()).await?.is_empty()
+                    {
+                        return Err(TaskError::Invalid(
+                            "the link already exists".into(),
+                        )
+                        .into());
+                    }
+                    run(
+                        &tx,
+                        "LET $from = type::record('task', $source); \
                      LET $to = type::record('task', $target); \
                      RELATE $from->task_link->$to SET kind = $kind",
-                    relation_vars,
+                        relation_vars,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if is_duplicate_link(&error) {
+                            WriteError::Refused(TaskError::Invalid(
+                                "the link already exists".into(),
+                            ))
+                        } else {
+                            WriteError::Store(error)
+                        }
+                    })?;
+                }
+                let (task, key) = update_versioned(
+                    &tx,
+                    project,
+                    &source,
+                    request.version,
+                    "",
+                    Value::Object(Map::new()),
+                    now,
                 )
-                .await
-                .map_err(|error| {
-                    if is_duplicate_link(&error) {
-                        WriteError::Refused(TaskError::Invalid(
-                            "the link already exists".into(),
-                        ))
-                    } else {
-                        WriteError::Store(error)
-                    }
-                })?;
-            }
-            let (task, key) = update_versioned(
-                &tx,
-                project,
-                id,
-                request.version,
-                "",
-                Value::Object(Map::new()),
-                now,
-            )
-            .await?;
-            append_event(
-                &tx,
-                &key,
-                now,
-                actor,
-                EventKind::Set,
-                "",
-                Some(json!({
-                    "link": request.kind.as_str(),
-                    "to": request.to,
-                    "removed": request.remove,
-                })),
-            )
-            .await?;
+                .await?;
+                append_event(
+                    &tx,
+                    &key,
+                    now,
+                    actor,
+                    EventKind::Set,
+                    "",
+                    Some(json!({
+                        "link": request.kind.as_str(),
+                        "to": target.short,
+                        "removed": request.remove,
+                    })),
+                )
+                .await?;
                 Ok(task)
             }
             .await;
@@ -826,7 +892,6 @@ impl TaskRepo for SurrealTasks {
         fields: Option<&'a [String]>,
     ) -> BoxFuture<'a, Result<TaskView, TaskError>> {
         Box::pin(async move {
-            check_task_id(id)?;
             if let Some(fields) = fields {
                 check_fields(fields)?;
             }
@@ -868,7 +933,6 @@ impl TaskRepo for SurrealTasks {
         request: SetRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>> {
         Box::pin(async move {
-            check_task_id(id)?;
             check_set(actor, &request)?;
             match self.set_fields(project, actor, id, &request).await {
                 Ok(task) => Ok(task),
@@ -885,7 +949,6 @@ impl TaskRepo for SurrealTasks {
         request: ApproveRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>> {
         Box::pin(async move {
-            check_task_id(id)?;
             check_approve(actor, &request)?;
             match self.approve_task(project, actor, id, &request).await {
                 Ok(task) => Ok(task),
@@ -902,7 +965,6 @@ impl TaskRepo for SurrealTasks {
         request: ScopeRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>> {
         Box::pin(async move {
-            check_task_id(id)?;
             check_scope_request(actor, &request)?;
             match self.write_scope(project, actor, id, &request).await {
                 Ok(task) => Ok(task),
@@ -919,7 +981,6 @@ impl TaskRepo for SurrealTasks {
         request: MoveRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>> {
         Box::pin(async move {
-            check_task_id(id)?;
             check_move(actor, &request)?;
             match self.move_task(project, actor, id, &request).await {
                 Ok(task) => Ok(task),
@@ -936,7 +997,6 @@ impl TaskRepo for SurrealTasks {
         request: CommentRequest,
     ) -> BoxFuture<'a, Result<TaskEvent, TaskError>> {
         Box::pin(async move {
-            check_task_id(id)?;
             check_comment(actor, &request)?;
             match self.add_comment(project, actor, id, &request).await {
                 Ok(event) => Ok(event),
@@ -952,7 +1012,6 @@ impl TaskRepo for SurrealTasks {
         id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<TaskEvent>, TaskError>> {
         Box::pin(async move {
-            check_task_id(id)?;
             check_name(actor, "the caller")?;
             let result = self
                 .read(|db| async move { self.load_events(&db, project, id).await })
@@ -972,8 +1031,7 @@ impl TaskRepo for SurrealTasks {
         request: LinkRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>> {
         Box::pin(async move {
-            check_task_id(id)?;
-            check_link_request(id, &request)?;
+            check_link_request(&request)?;
             check_name(actor, "the caller")?;
             match self.change_link(project, actor, id, &request).await {
                 Ok(task) => Ok(task),
@@ -995,6 +1053,9 @@ fn patch_assignment(
         vars.insert(name.into(), value);
         fields.push(name.into());
     };
+    if let Some(slug) = &patch.slug {
+        add("slug", json!(slug));
+    }
     if let Some(title) = &patch.title {
         add("title", json!(title));
     }
@@ -1035,7 +1096,7 @@ fn patch_assignment(
 async fn update_versioned(
     tx: &Transaction<Any>,
     project: &str,
-    id: &str,
+    task: &TaskRef,
     version: u64,
     assignments: &str,
     vars: Value,
@@ -1046,7 +1107,7 @@ async fn update_versioned(
         .cloned()
         .ok_or_else(|| unreadable("update variables are not an object"))?;
     vars.insert("project".into(), json!(project));
-    vars.insert("short".into(), json!(id));
+    vars.insert("key".into(), json!(task.key));
     vars.insert("version".into(), json!(version));
     vars.insert("at".into(), json!(at));
     let mutation = if assignments.is_empty() {
@@ -1055,18 +1116,19 @@ async fn update_versioned(
         format!("{assignments}, version = version + 1, updated = $at")
     };
     let sql = format!(
-        "UPDATE task SET {mutation} WHERE project = $project AND short = $short \
-         AND version = $version RETURN *, record::id(id) AS `key`"
+        "UPDATE task SET {mutation} WHERE project = $project \
+         AND record::id(id) = $key AND version = $version \
+         RETURN *, record::id(id) AS `key`"
     );
     let row = select_tx(tx, &sql, Value::Object(vars))
         .await?
         .into_iter()
         .next();
     let Some(row) = row else {
-        let current = current_version(tx, project, id).await?;
+        let current = current_version(tx, project, &task.key).await?;
         return Err(match current {
             Some(current) => TaskError::Conflict { current }.into(),
-            None => hidden(id).into(),
+            None => hidden(&task.short).into(),
         });
     };
     written_task(row)
@@ -1075,11 +1137,12 @@ async fn update_versioned(
 async fn current_version(
     tx: &Transaction<Any>,
     project: &str,
-    id: &str,
+    key: &str,
 ) -> Result<Option<u64>, Refusal> {
-    let sql = "SELECT version FROM task WHERE project = $project AND short = $short LIMIT 1";
+    let sql = "SELECT version FROM task WHERE project = $project \
+               AND record::id(id) = $key LIMIT 1";
     Ok(
-        select_tx(tx, sql, json!({ "project": project, "short": id }))
+        select_tx(tx, sql, json!({ "project": project, "key": key }))
             .await?
             .first()
             .and_then(|row| row.get("version"))
@@ -1150,8 +1213,8 @@ fn is_duplicate_link(error: &surrealdb::Error) -> bool {
 /// absent value stays `NONE` instead of becoming `NULL`.
 fn task_statement(new: &NewTask) -> String {
     format!(
-        "CREATE task SET short = $short, project = $project, title = $title, \
-         kind = $kind, status = 'draft', priority = $priority, risk = $risk, \
+        "CREATE task SET short = $short, project = $project, slug = $slug, \
+         title = $title, kind = $kind, status = 'draft', priority = $priority, risk = $risk, \
          labels = $labels{}{}, scope = $scope, body = $body, \
          created = $at, updated = $at, version = 1",
         set("parent", new.parent.as_deref()),
@@ -1377,6 +1440,7 @@ mod tests {
     fn new(title: &str) -> NewTask {
         NewTask {
             title: title.into(),
+            slug: format!("task-{}", title.to_lowercase().replace(' ', "-")),
             kind: Kind::Feature,
             priority: Priority::P2,
             risk: Risk::Safe,
@@ -1393,6 +1457,7 @@ mod tests {
 
     fn empty_patch() -> TaskPatch {
         TaskPatch {
+            slug: None,
             title: None,
             kind: None,
             priority: None,
@@ -1521,6 +1586,7 @@ mod tests {
                     "worker-1",
                     NewTask {
                         title: "Store tasks".into(),
+                        slug: "store-tasks".into(),
                         kind: Kind::Feature,
                         priority: Priority::P1,
                         risk: Risk::NeedsApproval,
@@ -1538,6 +1604,7 @@ mod tests {
                 .unwrap();
             assert!(valid_task_id(&created.id), "{}", created.id);
             assert_eq!(created.project, "project");
+            assert_eq!(created.slug.as_deref(), Some("store-tasks"));
             assert_eq!(created.status, Status::Draft);
             assert_eq!(created.version, 1);
             assert_eq!(created.created, created.updated);
@@ -1581,6 +1648,204 @@ mod tests {
                 .await,
                 [json!({"short": created.id, "version": 1})]
             );
+        });
+    }
+
+    #[test]
+    fn slugs_are_project_scoped_and_duplicates_name_the_holder() {
+        scenario(async {
+            let (repo, _db) = tasks().await;
+            let first = repo.create("project", "orch", new("First")).await.unwrap();
+            let duplicate = repo
+                .create(
+                    "project",
+                    "orch",
+                    NewTask {
+                        slug: first.slug.clone().unwrap(),
+                        ..new("Duplicate")
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(duplicate, TaskError::Invalid(_)), "{duplicate}");
+            assert!(duplicate.to_string().contains(&first.id), "{duplicate}");
+
+            let second =
+                repo.create("project", "orch", new("Second")).await.unwrap();
+            let duplicate = repo
+                .update_fields(
+                    "project",
+                    "orch",
+                    &second.id,
+                    set_request(
+                        second.version,
+                        TaskPatch {
+                            slug: first.slug.clone(),
+                            ..empty_patch()
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(duplicate, TaskError::Invalid(_)), "{duplicate}");
+            assert!(duplicate.to_string().contains(&first.id), "{duplicate}");
+
+            let other = repo
+                .create(
+                    "other",
+                    "orch",
+                    NewTask {
+                        slug: first.slug.clone().unwrap(),
+                        ..new("Other")
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(other.slug, first.slug);
+        });
+    }
+
+    #[test]
+    fn missing_and_bad_slugs_are_refused_before_a_write() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let long = "a".repeat(41);
+            for slug in ["", "abcd", "Uppercase", "-leading", "trailing-", &long] {
+                let error = repo
+                    .create(
+                        "project",
+                        "orch",
+                        NewTask {
+                            slug: slug.into(),
+                            ..new("Bad slug")
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, TaskError::Invalid(_)), "{error}");
+            }
+            assert_eq!(count(&db, "task").await, 0);
+            assert_eq!(count(&db, "task_event").await, 0);
+        });
+    }
+
+    #[test]
+    fn get_set_and_move_resolve_a_slug() {
+        scenario(async {
+            let (repo, _db) = tasks().await;
+            let created = repo
+                .create(
+                    "project",
+                    "orch",
+                    NewTask {
+                        slug: "sync-pi-store".into(),
+                        ..new("Synchronize the store")
+                    },
+                )
+                .await
+                .unwrap();
+            let view = repo.get("project", "sync-pi-store", None).await.unwrap();
+            assert_eq!(view.task["id"], created.id);
+            assert_eq!(view.task["slug"], "sync-pi-store");
+
+            let set = repo
+                .update_fields(
+                    "project",
+                    "orch",
+                    "sync-pi-store",
+                    set_request(
+                        created.version,
+                        TaskPatch {
+                            title: Some("Synchronize the task store".into()),
+                            ..empty_patch()
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(set.slug.as_deref(), Some("sync-pi-store"));
+
+            repo.approve(
+                "project",
+                "orch",
+                "sync-pi-store",
+                ApproveRequest {
+                    version: set.version,
+                    note: "Approved".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let moved = repo
+                .transition(
+                    "project",
+                    "orch",
+                    "sync-pi-store",
+                    move_to(set.version + 1, Status::Ready, None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(moved.status, Status::Ready);
+            assert_eq!(moved.slug.as_deref(), Some("sync-pi-store"));
+        });
+    }
+
+    #[test]
+    fn old_rows_without_slugs_read_write_and_can_gain_one() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let first = repo.create("project", "orch", new("First")).await.unwrap();
+            let second =
+                repo.create("project", "orch", new("Second")).await.unwrap();
+            // The unique project/slug index must allow many legacy NONE values.
+            db.query("UPDATE task SET slug = NONE WHERE project = $project")
+                .bind(json!({ "project": "project" }))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+
+            let view = repo.get("project", &first.id, None).await.unwrap();
+            assert!(view.task.get("slug").is_none());
+            let written = repo
+                .update_fields(
+                    "project",
+                    "orch",
+                    &first.id,
+                    set_request(
+                        first.version,
+                        TaskPatch {
+                            title: Some("Old task".into()),
+                            ..empty_patch()
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            assert!(written.slug.is_none());
+
+            let slugged = repo
+                .update_fields(
+                    "project",
+                    "orch",
+                    &first.id,
+                    set_request(
+                        written.version,
+                        TaskPatch {
+                            slug: Some("legacy-task".into()),
+                            ..empty_patch()
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(slugged.slug.as_deref(), Some("legacy-task"));
+            let view = repo.get("project", "legacy-task", None).await.unwrap();
+            assert_eq!(view.task["id"], first.id);
+            assert_eq!(view.task["slug"], "legacy-task");
+
+            let untouched = repo.get("project", &second.id, None).await.unwrap();
+            assert!(untouched.task.get("slug").is_none());
         });
     }
 
@@ -3268,6 +3533,10 @@ mod tests {
         ));
         assert!(is_taken(&taken));
         for other in [
+            WriteError::Store(surrealdb::Error::validation(
+                "Database index `task_by_project_slug` already contains a conflicting value".into(),
+                None,
+            )),
             WriteError::Store(surrealdb::Error::validation(
                 "Database index `task_by_project_updated` already contains a conflicting value".into(),
                 None,

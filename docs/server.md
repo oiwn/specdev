@@ -33,7 +33,7 @@ Decision support is **experimental**. Results are probabilities and confidence, 
 
 ## Task store
 
-The store is a remote SurrealDB v4 instance reached over `wss://`; there is no embedded engine. The server reads `SURREALDB_HOST`, `SURREALDB_NAMESPACE`, `SURREALDB_NAME`, `SURREALDB_USER`, and `SURREALDB_PASSWORD` from the environment files above. `SURREALDB_AUTH_LEVEL` selects `root` (the default), `namespace`, or `database` sign-in. The namespace and database are selected after sign-in.
+The store is a remote SurrealDB v4 instance reached over `ws://` or `wss://`; there is no embedded engine. The server reads `SURREALDB_HOST`, `SURREALDB_NAMESPACE`, `SURREALDB_NAME`, `SURREALDB_USER`, and `SURREALDB_PASSWORD` from the environment files above. `SURREALDB_AUTH_LEVEL` selects `root` (the default), `namespace`, or `database` sign-in. The namespace and database are selected after sign-in.
 
 The connection is lazy: startup does not contact SurrealDB, and the first store operation connects. A failed connection, sign-in, selection, or probe drops the client so the next operation retries. Missing settings report `unconfigured`; they never stop the server. The server never applies schema changes; those are applied separately with SurrealKit.
 
@@ -48,7 +48,15 @@ surrealkit sync             # apply database/schema/*.surql
 
 Sync makes the database match the files and deletes every definition that is missing from them, so the namespace and database must be specdev's alone; check with `--dry-run` first. Run `surrealkit sync` after the schema changes that add the `project` table, the task body and pipeline fields, and qualified mail names; the server never applies or migrates schema itself. It does not need a restart afterwards: it only sends queries.
 
-`GET /health` performs a real health and version round trip. `specdev service health` prints the server and store on separate lines and exits non-zero unless the store is connected.
+`GET /health` performs a real health and version round trip. `specdev service health` names the server, the store's endpoint, namespace, and database, and the decider:
+
+```text
+server: up (specdev-server 0.3.0, uptime 13s)
+store: connected to ws://agentpi.example.ts.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 170 ms)
+decider: typesafe/jev-1.14 (ready)
+```
+
+The endpoint never includes credentials, a path, or a query. Without a decider key the last line is `decider: not configured (set OPENROUTER_API_KEY)`; this alone does not change the exit status. The command exits non-zero only when the server is down or the store is unconfigured or unreachable. `specdev service status` also prints `store: <endpoint>, namespace <namespace>, database <database>` from the loaded settings, without probing the store.
 
 ### Export and import
 
@@ -148,8 +156,8 @@ Every error is an HTTP status plus `{"error": {"code": "...", "message": "..."}}
 
 Routes:
 
-- `GET /status`: version, the decider (pinned model, whether it is configured, calls, last duration, last and total cost in USD, the last error), the pre-0.3 local-model shape for older CLIs, the decide queue, and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive while a call runs.
-- `GET /health`: server version and uptime, plus the store state: `connected` with the SurrealDB version and round-trip milliseconds, `unconfigured`, or `error` with a message. Always answers 200; the CLI derives its exit status from the component states.
+- `GET /status`: version, the decider (pinned model, whether it is configured, calls, last duration, last and total cost in USD, the last error), the pre-0.3 local-model shape for older CLIs, the decide queue, the configured store identity (sanitized endpoint, namespace, database, and auth level), and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive while a call runs.
+- `GET /health`: server version and uptime, the decider model and configuration, plus the store state: `connected` with the sanitized endpoint, namespace, database, auth level, SurrealDB version, and round-trip milliseconds; `unconfigured`; or `error` with a message. It reads decider state without making a model call. Always answers 200; the CLI derives its exit status from the server and store states.
 - `GET /project`: the resolved trusted-root identity (`id` is the slug, plus `name` and `root`); needs the root header. This is not the stored project metadata record.
 - `POST /project/reset`: drops the project's code-stat cache, which rebuilds on the next request; needs the root header and returns the resolved identity.
 - `GET /projects`: every stored project, ordered by slug; needs the root header and ensures the caller's project record.
@@ -221,4 +229,4 @@ The separate call log, `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (user-only), get
 
 ## From the CLI
 
-The `specdev` CLI is always built with the service client: `specdev service start|stop` run and stop the server; `specdev service status` shows the server, decider, queue, the current project, and the cache; `specdev service health` checks the server and remote store; `specdev task` drives stored tasks; `specdev project list|show|set` manages stored project metadata; `specdev stats` reports code stats with hotspots flagged against the project's thresholds; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon; `specdev msg` reads and writes the mailbox; `specdev status` shows in one line whether the server is up. See [commands](commands.md#server-commands).
+The `specdev` CLI is always built with the service client: `specdev service start|stop` run and stop the server; `specdev service status` shows the server, decider, configured store, queue, the current project, and the cache; `specdev service health` checks the server and remote store and reports the store identity and decider configuration; `specdev task` drives stored tasks; `specdev project list|show|set` manages stored project metadata; `specdev stats` reports code stats with hotspots flagged against the project's thresholds; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon; `specdev msg` reads and writes the mailbox; `specdev status` shows in one line whether the server is up. See [commands](commands.md#server-commands).

@@ -24,6 +24,13 @@ pub struct Theme {
     pub selection_bar: Style,
     pub dialog: Style,
     pub border: Style,
+    pub task_draft: Style,
+    pub task_ready: Style,
+    pub task_in_progress: Style,
+    pub task_approval: Style,
+    pub task_blocked: Style,
+    pub task_done: Style,
+    pub task_dropped: Style,
 }
 
 impl Theme {
@@ -56,6 +63,17 @@ impl Theme {
                 .bold(),
             dialog: Style::new().fg(color("dialog", &palette.dialog)?),
             border: Style::new().fg(color("border", &palette.border)?),
+            task_draft: Style::new().fg(color("task_draft", &palette.task_draft)?),
+            task_ready: Style::new().fg(color("task_ready", &palette.task_ready)?),
+            task_in_progress: Style::new()
+                .fg(color("task_in_progress", &palette.task_in_progress)?),
+            task_approval: Style::new()
+                .fg(color("task_approval", &palette.task_approval)?),
+            task_blocked: Style::new()
+                .fg(color("task_blocked", &palette.task_blocked)?),
+            task_done: Style::new().fg(color("task_done", &palette.task_done)?),
+            task_dropped: Style::new()
+                .fg(color("task_dropped", &palette.task_dropped)?),
         })
     }
 }
@@ -141,5 +159,41 @@ mod tests {
         let err = theme(&[("remark", "broun")]).unwrap_err().to_string();
         assert!(err.contains("tui.palette.remark"), "got {err}");
         assert!(theme(&[("answer", "#00ff00")]).is_ok());
+    }
+
+    #[test]
+    fn task_status_colors_default_to_truecolor_and_can_be_overridden() {
+        let defaults = theme(&[]).unwrap();
+        assert_eq!(defaults.task_draft.fg, Some(Color::Rgb(0x9e, 0x9e, 0x9e)));
+        assert_eq!(defaults.task_ready.fg, Some(Color::Rgb(0x5f, 0x87, 0xff)));
+        assert_eq!(
+            defaults.task_in_progress.fg,
+            Some(Color::Rgb(0xff, 0xd7, 0x5f))
+        );
+        assert_eq!(
+            defaults.task_approval.fg,
+            Some(Color::Rgb(0xff, 0x5f, 0xd7))
+        );
+        assert_eq!(defaults.task_blocked.fg, Some(Color::Rgb(0xff, 0x5f, 0x5f)));
+        assert_eq!(defaults.task_done.fg, Some(Color::Rgb(0x9e, 0x9e, 0x9e)));
+        assert_eq!(defaults.task_dropped.fg, Some(Color::Rgb(0x6c, 0x6c, 0x6c)));
+
+        let custom = theme(&[
+            ("task_draft", "#010203"),
+            ("task_ready", "#040506"),
+            ("task_in_progress", "#070809"),
+            ("task_approval", "#0a0b0c"),
+            ("task_blocked", "#0d0e0f"),
+            ("task_done", "#101112"),
+            ("task_dropped", "#131415"),
+        ])
+        .unwrap();
+        assert_eq!(custom.task_draft.fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(custom.task_ready.fg, Some(Color::Rgb(4, 5, 6)));
+        assert_eq!(custom.task_in_progress.fg, Some(Color::Rgb(7, 8, 9)));
+        assert_eq!(custom.task_approval.fg, Some(Color::Rgb(10, 11, 12)));
+        assert_eq!(custom.task_blocked.fg, Some(Color::Rgb(13, 14, 15)));
+        assert_eq!(custom.task_done.fg, Some(Color::Rgb(16, 17, 18)));
+        assert_eq!(custom.task_dropped.fg, Some(Color::Rgb(19, 20, 21)));
     }
 }

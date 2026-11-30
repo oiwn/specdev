@@ -30,6 +30,18 @@ pub fn valid_task_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
 }
 
+/// Whether `slug` is 5–40 lowercase ASCII letters, digits, or single hyphens
+/// between non-empty segments. The minimum keeps slugs distinct from short ids.
+pub fn valid_task_slug(slug: &str) -> bool {
+    (5..=40).contains(&slug.len())
+        && slug.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
 /// An enum was given a value outside its wire vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid {field} '{value}'; expected one of: {allowed}")]
@@ -254,6 +266,9 @@ pub struct Task {
     pub id: String,
     /// The trusted project's id.
     pub project: String,
+    /// Project-scoped readable identifier; see [`valid_task_slug`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
     /// At most [`MAX_TITLE`] characters.
     pub title: String,
     pub kind: Kind,
@@ -348,6 +363,9 @@ pub struct Link {
 pub struct NewTask {
     /// At most [`MAX_TITLE`] characters.
     pub title: String,
+    /// Project-scoped readable identifier; see [`valid_task_slug`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub slug: String,
     pub kind: Kind,
     #[serde(default)]
     pub priority: Priority,
@@ -399,6 +417,8 @@ pub struct ListQuery {
 /// stored value unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,6 +555,7 @@ mod tests {
         Task {
             id: "k7f3".into(),
             project: "0123456789abcdef".into(),
+            slug: Some("shared-task".into()),
             title: "Shared task types".into(),
             kind: Kind::Feature,
             status: Status::InProgress,
@@ -566,6 +587,7 @@ mod tests {
 
     fn empty_patch() -> TaskPatch {
         TaskPatch {
+            slug: None,
             title: None,
             kind: None,
             priority: None,
@@ -611,6 +633,27 @@ mod tests {
     }
 
     #[test]
+    fn task_slugs_are_distinct_from_short_ids_and_use_single_hyphens() {
+        for slug in ["abcde", "a-b-c", "sync-pi-store", &"a".repeat(40)] {
+            assert!(valid_task_slug(slug), "{slug}");
+        }
+        for slug in [
+            "",
+            "abcd",
+            "Abcde",
+            "-abcde",
+            "abcde-",
+            "abc--def",
+            "abc_def",
+            "abcde/",
+            "éabcd",
+            &"a".repeat(41),
+        ] {
+            assert!(!valid_task_slug(slug), "{slug}");
+        }
+    }
+
+    #[test]
     fn task_round_trips_and_omits_an_empty_summary() {
         round_trip(&task());
 
@@ -623,9 +666,11 @@ mod tests {
         bare.grade = None;
         bare.blocked_reason = None;
         bare.approval = None;
+        bare.slug = None;
         let json = serde_json::to_value(&bare).unwrap();
         for field in [
             "summary",
+            "slug",
             "stage",
             "assignee",
             "parent",
@@ -644,6 +689,7 @@ mod tests {
         let mut json = serde_json::to_value(task()).unwrap();
         for field in [
             "body",
+            "slug",
             "grade",
             "attempts",
             "blocked_reason",
@@ -655,6 +701,7 @@ mod tests {
         }
         let old: Task = serde_json::from_value(json).unwrap();
         assert!(old.body.is_empty());
+        assert!(old.slug.is_none());
         assert!(old.grade.is_none());
         assert_eq!(old.attempts, 0);
         assert!(old.blocked_reason.is_none());
@@ -667,6 +714,7 @@ mod tests {
     fn every_request_round_trips() {
         round_trip(&NewTask {
             title: "A task".into(),
+            slug: "a-task".into(),
             kind: Kind::Bug,
             priority: Priority::P0,
             risk: Risk::Destructive,
@@ -688,6 +736,7 @@ mod tests {
             updated_since: Some(1_700_000_000_000),
         });
         round_trip(&TaskPatch {
+            slug: Some("renamed-task".into()),
             title: Some("Renamed".into()),
             kind: Some(Kind::Maintenance),
             priority: Some(Priority::P2),
@@ -855,8 +904,11 @@ mod tests {
 
     #[test]
     fn optional_request_fields_have_defaults() {
-        let new: NewTask =
-            serde_json::from_str(r#"{"title":"A task","kind":"bug"}"#).unwrap();
+        let new: NewTask = serde_json::from_str(
+            r#"{"title":"A task","slug":"a-task","kind":"bug"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.slug, "a-task");
         assert_eq!(new.priority, Priority::P2);
         assert_eq!(new.risk, Risk::Safe);
         assert!(new.labels.is_empty());
@@ -867,6 +919,10 @@ mod tests {
         assert!(new.goal.is_empty());
         assert!(new.plan.is_empty());
         assert!(new.acceptance.is_empty());
+        assert!(
+            serde_json::from_str::<NewTask>(r#"{"title":"A task","kind":"bug"}"#)
+                .is_err()
+        );
 
         let query: ListQuery = serde_json::from_str("{}").unwrap();
         assert_eq!(serde_json::to_value(query).unwrap(), serde_json::json!({}));

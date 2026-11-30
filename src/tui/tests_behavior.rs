@@ -16,8 +16,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use specdev_api::task::{
-    CommentRequest, Kind, MoveRequest, Priority, Risk, SetRequest, Stage, Status,
-    Task, TaskEvent, TaskEvents, TaskList, TaskView,
+    CommentRequest, Kind, Priority, Risk, SetRequest, Stage, Status, Task,
+    TaskEvent, TaskEvents, TaskList, TaskView,
 };
 
 use super::app::{Model, to_event};
@@ -30,8 +30,8 @@ const FILES_HINT: &str =
     "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
 const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit";
 const ITEM_HINT: &str = "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit";
-const TASK_BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · m advance · q quit";
-const TASK_ITEM_HINT: &str = "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · m advance · ← or Esc leave list · q quit";
+const TASK_BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · q quit";
+const TASK_ITEM_HINT: &str = "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · ← or Esc leave list · q quit";
 
 /// The terminal the tests draw on: wide enough for every hint behind a
 /// notice, tall enough for a page of blocks and the whole composer.
@@ -137,6 +137,10 @@ impl MemoryStore {
         self.state.lock().unwrap().task.body.clone()
     }
 
+    fn replace(&self, task: Task) {
+        self.state.lock().unwrap().task = task;
+    }
+
     fn posts(&self) -> Vec<(String, Value)> {
         self.state.lock().unwrap().posts.clone()
     }
@@ -212,24 +216,6 @@ impl StoreClient for MemoryStore {
             }
             json!({ "task": state.task.clone() })
         } else if path
-            == specdev_api::routes::TASK_MOVE.replace("{id}", &state.task.id)
-        {
-            let request: MoveRequest = serde_json::from_value(body).unwrap();
-            if request.version != state.task.version {
-                return Err(
-                    "specdev-server: task version conflict (conflict)".into()
-                );
-            }
-            let from = state.task.stage.map_or_else(
-                || state.task.status.to_string(),
-                |stage| format!("{}/{}", state.task.status, stage),
-            );
-            state.task.version += 1;
-            state.task.updated += 1;
-            state.task.status = request.status;
-            state.task.stage = request.stage;
-            json!({ "task": state.task.clone(), "from": from })
-        } else if path
             == specdev_api::routes::TASK_COMMENT.replace("{id}", &state.task.id)
         {
             let request: CommentRequest = serde_json::from_value(body).unwrap();
@@ -282,6 +268,7 @@ fn stored_task() -> Task {
     Task {
         id: "k7f3".into(),
         project: "specdev".into(),
+        slug: None,
         title: "Show stored tasks".into(),
         kind: Kind::Feature,
         status: Status::InProgress,
@@ -312,16 +299,39 @@ fn stored_task() -> Task {
     }
 }
 
+fn task_with(
+    id: &str,
+    slug: Option<&str>,
+    status: Status,
+    stage: Option<Stage>,
+    updated: i64,
+) -> Task {
+    let mut task = stored_task();
+    task.id = id.into();
+    task.slug = slug.map(str::to_string);
+    task.title = format!("Long title for {id}");
+    task.status = status;
+    task.stage = stage;
+    task.updated = updated;
+    task
+}
+
 /// Write a snapshot through the fake client, then load it as a stale cache, as
 /// a restart of the TUI would.
 fn cached_browser(project: &Project) -> Browser {
+    browser_with_cached_task(project, stored_task())
+}
+
+fn browser_with_cached_task(project: &Project, task: Task) -> Browser {
+    browser_with_cached_tasks(project, vec![task])
+}
+
+fn browser_with_cached_tasks(project: &Project, tasks: Vec<Task>) -> Browser {
     let dir = project.dir.path().join("cache");
     let api_project = crate::calllog::project(project.dir.path());
     let mut cache = Cache::load_from(api_project.clone(), &dir);
     cache
-        .refresh(&FakeClient::new(Ok(TaskList {
-            tasks: vec![stored_task()],
-        })))
+        .refresh(&FakeClient::new(Ok(TaskList { tasks })))
         .unwrap();
     Browser::with_cache(project.dir.path(), Cache::load_from(api_project, &dir))
 }
@@ -666,12 +676,8 @@ fn files_are_grouped_as_tracks_then_specs() {
 fn cached_tasks_sit_between_tracks_and_specs() {
     let mut h = Harness::cached(grouped());
     let screen = h.screen();
-    for text in [
-        "── tracks",
-        "── tasks (stale)",
-        "k7f3 Show stored tasks (in-progress/implement)",
-        "── specs",
-    ] {
+    for text in ["── tracks", "── tasks (stale)", "● k7f3 i", "── specs"]
+    {
         assert!(screen.contains(text), "`{text}` missing: {screen}");
     }
     let ordered = ["── tracks", "── tasks (stale)", "── specs"]
@@ -682,14 +688,151 @@ fn cached_tasks_sit_between_tracks_and_specs() {
     );
 
     h.ch(']');
-    assert_eq!(
-        h.pointed(),
-        "k7f3 Show stored tasks (in-progress/implement)"
-    );
+    assert_eq!(h.pointed(), "● k7f3 i");
     h.ch(']');
     assert_eq!(h.pointed(), "ctx");
     h.ch('r');
     assert_eq!(h.pointed(), "alpha");
+}
+
+#[test]
+fn task_rows_show_slugs_status_dots_and_ids_without_slugs() {
+    let project = grouped();
+    let tasks = vec![
+        task_with("b222", None, Status::Draft, None, 10),
+        task_with(
+            "k7f3",
+            Some("sync-pi-store"),
+            Status::InProgress,
+            Some(Stage::Verify),
+            20,
+        ),
+        task_with("m333", Some("ready-work"), Status::Ready, None, 30),
+    ];
+    let browser = browser_with_cached_tasks(&project, tasks);
+    let mut h = Harness::start_with_browser(project, browser);
+    let screen = h.screen();
+
+    assert!(screen.contains("● k7f3 sync-pi-store v"), "{screen}");
+    assert!(screen.contains("● m333 ready-work"), "{screen}");
+    assert!(screen.contains("● b222"), "{screen}");
+    assert!(!screen.contains("Long title for k7f3"), "{screen}");
+    assert!(!screen.contains("(in-progress"), "{screen}");
+    assert_eq!(
+        h.fg_of("● k7f3 sync-pi-store"),
+        Some(h.model.theme.task_in_progress.fg.unwrap())
+    );
+    assert_eq!(
+        h.fg_of("● m333 ready-work"),
+        Some(h.model.theme.task_ready.fg.unwrap())
+    );
+}
+
+#[test]
+fn tasks_are_ordered_by_status_and_recency_with_done_last() {
+    let project = Project::new(&[]);
+    let tasks = vec![
+        task_with("f222", Some("done-old"), Status::Done, None, 40),
+        task_with(
+            "a222",
+            Some("implement-old"),
+            Status::InProgress,
+            Some(Stage::Implement),
+            10,
+        ),
+        task_with("c222", Some("ready-old"), Status::Ready, None, 20),
+        task_with("e222", Some("draft-old"), Status::Draft, None, 30),
+        task_with(
+            "g222",
+            Some("verify-new"),
+            Status::InProgress,
+            Some(Stage::Verify),
+            90,
+        ),
+        task_with("j222", Some("draft-new"), Status::Draft, None, 70),
+        task_with("m222", Some("dropped-old"), Status::Dropped, None, 45),
+        task_with("d222", Some("blocked"), Status::Blocked, None, 60),
+        task_with("h222", Some("ready-new"), Status::Ready, None, 80),
+        task_with("k222", Some("done-new"), Status::Done, None, 100),
+        task_with("l222", Some("dropped-new"), Status::Dropped, None, 110),
+        task_with("b222", Some("approval"), Status::Approval, None, 50),
+    ];
+    let browser = browser_with_cached_tasks(&project, tasks);
+    let mut h = Harness::start_with_store(project, browser, DownClient);
+    let screen = h.screen();
+    let ordered = [
+        "── tasks (stale)",
+        "● g222 verify-new v",
+        "● a222 implement-old i",
+        "● b222 approval",
+        "● h222 ready-new",
+        "● c222 ready-old",
+        "● d222 blocked",
+        "● j222 draft-new",
+        "● e222 draft-old",
+        "   done",
+        "● l222 dropped-new",
+        "● k222 done-new",
+        "● m222 dropped-old",
+        "● f222 done-old",
+    ];
+    let positions: Vec<_> = ordered
+        .iter()
+        .map(|text| {
+            screen
+                .find(text)
+                .unwrap_or_else(|| panic!("`{text}` missing:\n{screen}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "{positions:?}\n{screen}"
+    );
+    assert_eq!(h.pointed(), "● g222 verify-new v");
+
+    // The cursor crosses the non-selectable done heading without landing on it.
+    for _ in 0..7 {
+        h.key(KeyCode::Down);
+    }
+    assert_eq!(h.pointed(), "● e222 draft-old");
+    h.key(KeyCode::Down);
+    assert_eq!(h.pointed(), "● l222 dropped-new");
+    h.key(KeyCode::Up);
+    assert_eq!(h.pointed(), "● e222 draft-old");
+}
+
+#[test]
+fn stored_task_header_says_what_the_task_waits_for() {
+    let cases = [
+        (Status::Draft, None, None, "waits for approval"),
+        (Status::Ready, None, None, "waits to start"),
+        (
+            Status::InProgress,
+            Some(Stage::Verify),
+            None,
+            "in progress (verify)",
+        ),
+        (Status::Approval, None, None, "waits for your acceptance"),
+        (
+            Status::Blocked,
+            None,
+            Some("waiting for api"),
+            "blocked: waiting for api",
+        ),
+    ];
+    for (status, stage, reason, expected) in cases {
+        let project = Project::new(&[]);
+        let mut task = task_with("k7f3", Some("wait-task"), status, stage, 2);
+        task.blocked_reason = reason.map(str::to_string);
+        let browser = online_browser(&project, task.clone());
+        let store = MemoryStore::new(task);
+        let mut h = Harness::start_with_store(project, browser, store);
+        h.ch(']');
+        h.settle_store();
+        let screen = h.screen();
+        assert!(screen.contains(expected), "`{expected}` missing:\n{screen}");
+        assert_eq!(h.fg_of(expected), Some(h.model.theme.muted.fg.unwrap()));
+    }
 }
 
 #[test]
@@ -708,10 +851,7 @@ fn a_failed_task_refresh_keeps_the_rows_and_only_marks_the_group_stale() {
     assert_eq!(down.calls.get(), 1);
     let screen = h.screen();
     assert!(screen.contains("── tasks (stale)"), "{screen}");
-    assert!(
-        screen.contains("k7f3 Show stored tasks (in-progress/implement)"),
-        "{screen}"
-    );
+    assert!(screen.contains("● k7f3 i"), "{screen}");
     assert_eq!(h.bar(), FILES_HINT, "no error dialog or notice");
     assert!(!h.shows_box("comment"));
     assert!(!h.shows_box("help"));
@@ -725,33 +865,29 @@ fn a_failed_task_refresh_keeps_the_rows_and_only_marks_the_group_stale() {
 #[test]
 fn a_stored_write_reports_pending_then_its_refusal_without_blocking_keys() {
     let project = grouped();
-    let browser = cached_browser(&project);
-    let model = Model::with_store(project.dir.path(), browser, DownClient).unwrap();
-    let terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
-    let mut h = Harness {
-        project,
-        model,
-        terminal,
-    };
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    store.set_fail(true);
+    store.set_delay(Duration::from_millis(80));
 
-    assert!(h.model.advance_task("k7f3", None));
+    h.key(KeyCode::Char(' '));
     assert!(h.model.store_pending());
     h.ch('?');
     assert!(h.shows_box("help"), "keys still run while the worker waits");
     h.key(KeyCode::Esc);
-    for _ in 0..100 {
-        h.model.tick();
-        if !h.model.store_pending() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    h.settle_store();
 
     assert!(!h.model.store_pending());
     assert_eq!(h.model.store_error(), "server unavailable");
     let screen = h.screen();
     assert!(screen.contains("── tasks (stale)"), "{screen}");
-    assert!(screen.contains("k7f3 Show stored tasks"), "{screen}");
+    assert!(screen.contains("● k7f3 i"), "{screen}");
     assert!(h.bar().contains("server unavailable"), "{}", h.bar());
 }
 
@@ -762,7 +898,9 @@ fn opening_a_stored_task_shows_its_view_and_refreshes_from_the_worker() {
     cached.title = "Cached task".into();
     cached.body = "## Plan\n\n- [ ] cached item\n".into();
     let browser = online_browser(&project, cached);
-    let store = MemoryStore::new(stored_task());
+    let mut remote = stored_task();
+    remote.slug = Some("show-stored-tasks".into());
+    let store = MemoryStore::new(remote);
     let mut h = Harness::start_with_store(project, browser, store);
 
     h.ch(']');
@@ -775,7 +913,8 @@ fn opening_a_stored_task_shows_its_view_and_refreshes_from_the_worker() {
     let screen = h.screen();
     for text in [
         "k7f3 · Show stored tasks",
-        "k7f3 · in-progress/implement · feature · p1 · v3",
+        "k7f3 · show-stored-tasks · in-progress/implement · feature · p1 · v3",
+        "in progress (implement)",
         "assignee: worker-2",
         "labels: api, task-store",
         "plan: 0/2 · acceptance: 0/1",
@@ -797,6 +936,79 @@ fn opening_a_stored_task_shows_its_view_and_refreshes_from_the_worker() {
     assert_eq!(h.bar(), TASK_BLOCK_HINT);
     assert_eq!(h.model.stored_view().unwrap().task.version, 3);
     assert_eq!(h.read("specs/ctx.md"), MIX);
+}
+
+#[test]
+fn startup_refresh_heals_a_higher_cached_version_and_edits_at_the_store_version() {
+    let project = grouped();
+    let mut cached = stored_task();
+    cached.title = "Cloud copy".into();
+    cached.version = 10;
+    cached.updated = 100;
+    let browser = browser_with_cached_task(&project, cached);
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+
+    h.ch(']');
+    assert!(h.screen().contains("Cloud copy"), "cached rows open first");
+    h.settle_store();
+
+    assert_eq!(h.model.stored_view().unwrap().task.version, 3);
+    assert!(h.screen().contains("k7f3 · Show stored tasks"));
+    assert!(h.screen().contains("v3"));
+    assert!(!h.screen().contains("Cloud copy"));
+
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Char(' '));
+    h.settle_store();
+    assert_eq!(store.posts()[0].1["version"], 3);
+}
+
+#[test]
+fn a_conflict_reloads_a_lower_store_version_into_the_cache_and_open_view() {
+    let project = grouped();
+    let mut initial = stored_task();
+    initial.version = 10;
+    initial.updated = 20;
+    let browser = online_browser(&project, initial.clone());
+    let store = MemoryStore::new(initial);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    assert_eq!(h.model.stored_view().unwrap().task.version, 10);
+
+    let mut current = stored_task();
+    current.title = "Pi copy".into();
+    current.version = 3;
+    current.updated = 5;
+    current.body =
+        "## Plan\n\n- [ ] from the pi\n\n## Acceptance\n\n- [ ] works\n".into();
+    store.replace(current.clone());
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Char(' '));
+    h.settle_store();
+
+    let footer = h.bar();
+    assert!(footer.contains("stale version 10"), "{footer}");
+    assert!(footer.contains("current is 3"), "{footer}");
+    assert!(footer.contains("reloaded from the store"), "{footer}");
+    assert_eq!(h.model.stored_view().unwrap().task, current);
+    assert!(h.screen().contains("Pi copy"));
+    assert!(h.screen().contains("from the pi"));
+    assert!(store.posts().is_empty(), "the stale write sent no post");
+
+    assert_eq!(h.model.task_view().unwrap().target(), Some((1, Some(0))));
+    assert_eq!(h.framed(), "[ ] from the pi");
+    h.key(KeyCode::Char(' '));
+    assert!(h.model.store_pending(), "{}", h.bar());
+    h.settle_store();
+    let footer = h.bar();
+    assert_eq!(store.posts().len(), 1, "{footer}");
+    assert_eq!(store.posts()[0].1["version"], 3);
 }
 
 #[test]
@@ -837,7 +1049,7 @@ fn space_ticks_and_unticks_the_stored_checkbox_with_its_version() {
 }
 
 #[test]
-fn a_refused_stored_advance_shows_the_gate_message() {
+fn m_does_nothing_on_a_stored_task() {
     let project = grouped();
     let browser = online_browser(&project, stored_task());
     let store = MemoryStore::new(stored_task());
@@ -845,59 +1057,15 @@ fn a_refused_stored_advance_shows_the_gate_message() {
     h.ch(']');
     h.settle_store();
     h.key(KeyCode::Right);
+    let before = h.model.stored_view().unwrap().task.clone();
 
     h.ch('m');
-    assert!(h.shows_box("advance k7f3"));
-    assert!(h.has_line("in-progress/implement → in-progress/verify"));
-    h.ch('y');
-    h.settle_store();
 
-    assert!(store.posts().is_empty(), "a gate refusal sends no move");
-    assert!(
-        h.bar().contains("2 of 2 `## Plan` items unticked"),
-        "{}",
-        h.bar()
-    );
-    h.ch('?');
-    assert!(h.shows_box("help"));
-    assert!(
-        !h.bar().contains("unticked"),
-        "the next key clears the refusal"
-    );
-}
-
-#[test]
-fn stored_advance_can_choose_a_legal_branch() {
-    let project = grouped();
-    let mut task = stored_task();
-    task.status = Status::InProgress;
-    task.stage = Some(Stage::Verify);
-    let browser = online_browser(&project, task.clone());
-    let store = MemoryStore::new(task);
-    let mut h = Harness::start_with_store(project, browser, store.clone());
-    h.ch(']');
-    h.settle_store();
-    h.key(KeyCode::Right);
-
-    h.ch('m');
-    let screen = h.screen();
-    assert!(screen.contains("in-progress/review"), "{screen}");
-    assert!(screen.contains("in-progress/fix"), "{screen}");
-    assert!(h.has_line("in-progress/verify → in-progress/review"));
-    h.key(KeyCode::Down);
-    assert!(h.has_line("in-progress/verify → in-progress/fix"));
-    h.key(KeyCode::Enter);
-    h.settle_store();
-
-    assert!(h.screen().contains("in-progress/fix"));
-    let posts = store.posts();
-    assert_eq!(posts.len(), 1);
-    assert_eq!(
-        posts[0].0,
-        specdev_api::routes::TASK_MOVE.replace("{id}", "k7f3")
-    );
-    assert_eq!(posts[0].1["version"], 3);
-    assert_eq!(posts[0].1["stage"], "fix");
+    assert_eq!(h.bar(), TASK_BLOCK_HINT);
+    assert!(!h.shows_box("advance k7f3"));
+    assert!(!h.composing());
+    assert!(store.posts().is_empty());
+    assert_eq!(h.model.stored_view().unwrap().task, before);
 }
 
 #[test]
@@ -1174,18 +1342,12 @@ fn offline_stored_tasks_show_stale_and_block_every_edit() {
     );
     h.key(KeyCode::Down);
     h.key(KeyCode::Right);
-    for code in [
-        KeyCode::Char(' '),
-        KeyCode::Char('c'),
-        KeyCode::Char('a'),
-        KeyCode::Char('m'),
-    ] {
+    for code in [KeyCode::Char(' '), KeyCode::Char('c'), KeyCode::Char('a')] {
         h.key(code);
         let footer = h.bar();
         assert!(footer.contains("stale"), "{footer}");
         assert!(footer.contains("offline: read only"), "{footer}");
         assert!(!h.composing());
-        assert!(!h.shows_box("advance k7f3"));
         assert!(!h.model.store_pending());
     }
     assert!(store.posts().is_empty());
@@ -1841,7 +2003,6 @@ fn help_opens_on_question_and_any_key_closes_it() {
         "  d          delete the newest unanswered ^^^ (confirms)",
         "  space      stored task: tick / untick a checkbox",
         "  a          stored task: add a timeline comment",
-        "  m          stored task: advance (choose a legal target)",
         "  r / s      jump to tracks / specs",
         "  Esc        keep draft · leave list · back to files · quit",
         "  q          quit: asks y / n (Ctrl-C quits at once)",
@@ -1851,6 +2012,7 @@ fn help_opens_on_question_and_any_key_closes_it() {
     ] {
         assert!(screen.contains(line), "`{line}` missing");
     }
+    assert!(!screen.contains("m          stored task"), "{screen}");
     // Any key closes it, and does only that.
     h.ch('j');
     assert!(!h.shows_box("help"));

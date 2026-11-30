@@ -45,9 +45,21 @@ Publishing and tagging are the operator's.
 - Backup of the cloud store: `~/.specdev/backups/cloud-2026-11-29.json` (3 projects: halalyx 1 task and 10 events, specdev 1 task and 4 threads, theorb empty); its dry-run import reads back clean.
 - [ ] live: import the backup into the Pi's empty store, export it again, the two files match (unit 4)
 
+### 2a. Task slug and the task list — done 2026-11-30
+
+Pulled forward from unit 2 because the operator couldn't tell tasks apart in the TUI.
+
+- [x] S1 (worker-1, 55 min): `task.slug`, optional in the schema (existing tasks have none), `[a-z0-9-]`, 5–40 characters so it never looks like a 4-character id, unique per project (a UNIQUE index lets many rows share NONE); create requires it; every task route takes an id or a slug; export and import carry it
+- [x] operator: backup `~/.specdev/backups/pi-2026-11-30.json` (6 projects, 18 tasks), then `surrealkit sync` against the Pi
+- [x] S2 (worker-1, 15 min): `task new --slug` required and checked locally, `task set <id> slug … --version N`, slug in `show` and `list`, skills teach it
+- [x] T5 (worker-2): `● <slug>` rows with the status dot and a dim stage letter, open tasks grouped by status, done and dropped under a dim `done` subheading; `m` removed, the header says what the task waits for; orch removed the then-dead `advance_stored`
+- [x] live on the Pi: create by slug, show by slug, a duplicate refused naming its holder, rename by slug, drop (test task obyc)
+- [ ] existing tasks named once with `task set <id> slug <slug> --version N` (they show their id until then): halalyx's orch for its 17, orch for 5ozm
+- [ ] the operator looks at the new list in the halalyx TUI
+
 ### 2. Schema pass
 
-Everything from Decisions (slug, links, rules) in one sync, plus the API cleanup.
+Everything from Decisions (links, rules) in one sync, plus the API cleanup; the slug went ahead in 2a. Waits for the pipeline simplification (`task-store.md`, "Pipeline simplification"), which changes the task schema too.
 
 - [ ] `task.slug`: `[a-z0-9-]`, 1–40, no leading or trailing hyphen, unique index on `project, slug`; `task new --slug` required; `task set <id> slug`; every command resolves an id or a slug
 - [ ] record links per Decisions; queries bind them with `type::record(…)`, never by formatting an id into the SQL (the hyphenated-slug bug)
@@ -65,15 +77,17 @@ The `ui-fixes.md` units, as one package (same files):
 - [ ] task list: `● <slug>` with the status dot (after unit 2)
 - [x] remark threads: Enter (or `e`) rewords your newest unanswered `^^^`, or opens a follow-up after an `&&&`; `c` adds; `d` deletes only your newest unanswered `^^^` (T3, 2026-11-29)
 - [x] instant writes: the edit shows at once in gray, `saving N…` then `saved`, rolled back on a refusal; edits queue and rebase over this TUI's own chain of one-version writes (a foreign write breaks the chain: a real conflict); events refetch only when the version moved (T3)
-- [ ] the operator tries both live in `specdev tui`
+- [x] the operator tries both live in `specdev tui` (2026-11-29: "tui works as intended")
+- [x] scroll margin: the view scrolls before the selection reaches the pane's edge, one item and at least 2 lines of context; tall selections pin their top; paging and the files pane keep it (T4, 2026-11-30)
+- [ ] the operator tries the scroll margin on a long list
 
 ### 4. Move the store to the Pi
 
 - [x] the operator: SurrealDB on the Pi is ready (2026-11-29); the migration is planned after the current batch (E2, T3)
 - [x] 2026-11-29: switched; the server talks to `agentpi` over the tailnet and the backup is imported. Edits made on the cloud after the backup (5ozm v4–v10, test remarks only) were not carried over, by choice.
-- [ ] the TUI snapshot cache survives a store switch: it merges by `updated_since`, so a task the new store holds at a lower version is never refetched and every edit conflicts ("stale version 10, current is 3"). Fix: the cache records the store's identity (endpoint, namespace, database) and drops itself when it changes; a conflict refetches the task and takes the store's version even when it is lower. Workaround: delete `~/.specdev/cache/*.json`.
-- [ ] `specdev service health` names the store (endpoint, namespace, database; never the user or password) and the decider (model, configured or not, no paid call). Today the cloud and the Pi look the same except for the latency (operator: "health should show which database is connected").
-- [ ] latency over the tailnet is 170 ms, not a few ms: check whether Tailscale goes direct (`tailscale ping agentpi`) or through a relay, and try the LAN address
+- [x] the TUI snapshot cache heals after a store switch (T4, 2026-11-30): the first refresh after start is a full fetch that replaces the snapshot; a stale-version refusal reloads the store's copy even when lower ("reloaded from the store"). Before, the cache merged only by `updated_since` and 5ozm conflicted at "stale version 10, current is 3".
+- [x] `specdev service health` and `status` name the store (endpoint without credentials, namespace, database) and the decider (model, configured or not, no paid call) (H, 2026-11-30): `store: connected to ws://agentpi:8000, namespace specdev, database main (SurrealDB 4.0.1, 8.78 ms)`
+- [x] latency: 8.78 ms on `ws://agentpi:8000` (was 170 ms through the tailnet name, 300–1300 ms on the cloud)
 - [ ] reachable over the tailnet (`ws://`, or `wss://` through `tailscale serve`); `surrealkit sync` against it
 - [ ] export from the cloud, `SURREALDB_*` for the Pi in `~/.specdev/.env`, restart the server, import
 - [ ] live: `specdev service health` names the Pi; halalyx lists jcdd with its history; a TUI edit round-trips; the server log shows the latency drop
@@ -118,6 +132,8 @@ Its plan, minus hosted Jev; plus `ws up|down|status`, the crew skills, the `skil
 
 ## Checkpoints
 
+- 2026-11-30 — task slugs: optional slug per task, unique per project, required on task new, every task command takes an id or a slug; TUI list shows ● slug with a status-colored dot, open tasks grouped by status, done and dropped apart; the TUI no longer advances tasks
+- 2026-11-30 — store moved to the Pi by export and import (9 ms per call); health and status name the store and the decider; TUI keeps a scroll margin and its cache heals after a store switch
 - 2026-11-29 — no API versioning (specdev_api::routes); specdev service export and import with a round-trip test and a cloud backup; TUI remark threads and instant writes with queued, rebased edits
 - 2026-11-24 — skill install --local and skill update add a marked exceptions block to .agents/.gitignore when git would ignore the installed specdev skills; skill-stale points at skill update
 - 2026-11-24 — specdev skill update refreshes specdev's bundled skills in every installed scope and skips the rest; skill check hints it

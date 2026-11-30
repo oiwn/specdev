@@ -15,7 +15,7 @@ use specdev_api::export::{
 };
 use specdev_api::project::{Project, valid_slug};
 use specdev_api::routes::valid_mail_id;
-use specdev_api::task::valid_task_id;
+use specdev_api::task::{valid_task_id, valid_task_slug};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
@@ -116,7 +116,7 @@ async fn export_project(
 ) -> Result<ProjectExport, TransferError> {
     let slug = project.slug.as_str();
     let sql = concat!(
-        "SELECT record::id(id) AS `key`, short AS id, project, title, kind, status, \
+        "SELECT record::id(id) AS `key`, short AS id, project, slug, title, kind, status, \
          stage, priority, risk, grade, labels, assignee, parent, source, scope, body, \
          attempts, blocked_reason, approval, approved_scope, baseline, created, updated, version, \
          '' AS goal, '' AS plan, '' AS acceptance, '' AS review, '' AS summary \
@@ -258,6 +258,7 @@ fn validate_project(project: &ProjectExport) -> Result<(), TransferError> {
     let slug = project.project.slug.as_str();
     let mut task_keys = HashSet::new();
     let mut shorts = HashSet::new();
+    let mut slugs = HashSet::new();
     for task in &project.tasks {
         key(task.key.as_str(), "task")?;
         if !task_keys.insert(task.key.as_str()) {
@@ -277,6 +278,19 @@ fn validate_project(project: &ProjectExport) -> Result<(), TransferError> {
                 "project {slug:?}: task short id {:?} occurs more than once",
                 task.task.id
             )));
+        }
+        if let Some(task_slug) = &task.task.slug {
+            if !valid_task_slug(task_slug) {
+                return Err(invalid(format!(
+                    "project {slug:?}: task key {:?} has invalid slug {task_slug:?}",
+                    task.key
+                )));
+            }
+            if !slugs.insert(task_slug.as_str()) {
+                return Err(invalid(format!(
+                    "project {slug:?}: task slug {task_slug:?} occurs more than once"
+                )));
+            }
         }
         if task.task.project != slug {
             return Err(invalid(format!(
@@ -470,7 +484,7 @@ async fn import_project(
     Ok(project.counts())
 }
 
-/// Check exact keys before writing, plus the two logical unique indexes whose
+/// Check exact keys before writing, plus the logical unique indexes whose
 /// existing row may have a different key. Checks run under the database write
 /// gate; the transaction still protects against another server racing us.
 async fn preflight(
@@ -484,6 +498,11 @@ async fn preflight(
         .tasks
         .iter()
         .map(|row| row.task.id.as_str())
+        .collect();
+    let slugs: Vec<&str> = project
+        .tasks
+        .iter()
+        .filter_map(|row| row.task.slug.as_deref())
         .collect();
     let in_keys: Vec<&str> = project
         .task_links
@@ -511,6 +530,7 @@ async fn preflight(
         "project_slugs": [project.project.slug],
         "task_keys": task_keys,
         "shorts": shorts,
+        "slugs": slugs,
         "event_keys": project.task_events.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         "in_keys": in_keys,
         "out_keys": out_keys,
@@ -539,6 +559,8 @@ async fn preflight(
          WHERE record::id(id) IN $cursor_keys;",
         "SELECT record::id(id) AS `key`, reader, thread FROM cursor \
          WHERE project = $project AND reader IN $readers AND thread IN $cursor_threads;",
+        "SELECT record::id(id) AS `key`, slug FROM task \
+         WHERE project = $project AND slug IN $slugs;",
     );
     let mut response = db
         .query(sql)
@@ -556,6 +578,7 @@ async fn preflight(
     let messages: Vec<Value> = response.take(6).map_err(store_error)?;
     let cursors: Vec<Value> = response.take(7).map_err(store_error)?;
     let cursor_readers: Vec<Value> = response.take(8).map_err(store_error)?;
+    let task_slugs: Vec<Value> = response.take(9).map_err(store_error)?;
     let slug = project.project.slug.as_str();
 
     if !replace && projects.iter().any(|row| text(row, "key") == Some(slug)) {
@@ -642,6 +665,25 @@ async fn preflight(
         if text(row, "key") != Some(task.key.as_str()) {
             return Err(TransferError::Conflict(format!(
                 "project {slug:?}: task key {:?} conflicts with existing task {:?} by short id {short:?}",
+                task.key,
+                text(row, "key").unwrap_or_default()
+            )));
+        }
+    }
+    for row in &task_slugs {
+        let Some(task_slug) = text(row, "slug") else {
+            continue;
+        };
+        let Some(task) = project
+            .tasks
+            .iter()
+            .find(|task| task.task.slug.as_deref() == Some(task_slug))
+        else {
+            continue;
+        };
+        if text(row, "key") != Some(task.key.as_str()) {
+            return Err(TransferError::Conflict(format!(
+                "project {slug:?}: task key {:?} conflicts with existing task {:?} by slug {task_slug:?}",
                 task.key,
                 text(row, "key").unwrap_or_default()
             )));
@@ -751,6 +793,7 @@ fn push_task(
     let assignments = [
         assignment(vars, prefix, "short", &task.id),
         assignment(vars, prefix, "project", &task.project),
+        option_assignment(vars, prefix, "slug", task.slug.as_ref()),
         assignment(vars, prefix, "title", &task.title),
         assignment(vars, prefix, "kind", &task.kind),
         assignment(vars, prefix, "status", &task.status),
@@ -1027,6 +1070,7 @@ mod tests {
                 "orch",
                 specdev_api::task::NewTask {
                     title: "First".into(),
+                    slug: "first-task".into(),
                     kind: Kind::Feature,
                     priority: Priority::P2,
                     risk: Risk::Safe,
@@ -1048,6 +1092,7 @@ mod tests {
                 "orch",
                 specdev_api::task::NewTask {
                     title: "Second".into(),
+                    slug: "second-task".into(),
                     kind: Kind::Feature,
                     priority: Priority::P2,
                     risk: Risk::Safe,
@@ -1138,6 +1183,18 @@ mod tests {
             let backup = export_store(&source, None).await.unwrap();
             assert_eq!(backup.projects.len(), 2);
             assert_eq!(backup.projects[0].counts().task, 2);
+            assert!(
+                backup.projects[0]
+                    .tasks
+                    .iter()
+                    .any(|row| row.task.slug.as_deref() == Some("first-task"))
+            );
+            assert!(
+                backup.projects[0]
+                    .tasks
+                    .iter()
+                    .any(|row| row.task.slug.as_deref() == Some("second-task"))
+            );
             assert_eq!(backup.projects[0].counts().task_event, 3);
             assert_eq!(backup.projects[0].counts().task_link, 1);
             assert_eq!(backup.projects[0].counts().thread, 2);

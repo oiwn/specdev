@@ -11,7 +11,7 @@ use crate::Error;
 pub const CONFIG_FILE: &str = "specdev.toml";
 
 /// Written by `specdev init`. Must parse to exactly `Config::default()`.
-pub const DEFAULT_TOML: &str = r#"# specdev project config.
+pub const DEFAULT_TOML: &str = r##"# specdev project config.
 
 [task]
 # Sections every stored task body must have; `task new` creates them.
@@ -79,7 +79,14 @@ length_warn = 60
 # selection = "light blue"     # border drawn around the selected element
 # dialog = "light green"       # the comment modal
 # border = "gray"              # pane borders
-"#;
+# task_draft = "#9e9e9e"       # stored-task status dots
+# task_ready = "#5f87ff"
+# task_in_progress = "#ffd75f"
+# task_approval = "#ff5fd7"
+# task_blocked = "#ff5f5f"
+# task_done = "#9e9e9e"        # done and dropped dots are also dimmed
+# task_dropped = "#6c6c6c"
+"##;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -130,6 +137,13 @@ pub struct Palette {
     pub selection: String,
     pub dialog: String,
     pub border: String,
+    pub task_draft: String,
+    pub task_ready: String,
+    pub task_in_progress: String,
+    pub task_approval: String,
+    pub task_blocked: String,
+    pub task_done: String,
+    pub task_dropped: String,
 }
 
 impl Default for Palette {
@@ -148,6 +162,13 @@ impl Default for Palette {
             selection: "#ffd75f".to_string(),
             dialog: "#5fafff".to_string(),
             border: "#6c6c6c".to_string(),
+            task_draft: "#9e9e9e".to_string(),
+            task_ready: "#5f87ff".to_string(),
+            task_in_progress: "#ffd75f".to_string(),
+            task_approval: "#ff5fd7".to_string(),
+            task_blocked: "#ff5f5f".to_string(),
+            task_done: "#9e9e9e".to_string(),
+            task_dropped: "#6c6c6c".to_string(),
         }
     }
 }
@@ -174,6 +195,13 @@ struct RawPalette {
     selection: Option<String>,
     dialog: Option<String>,
     border: Option<String>,
+    task_draft: Option<String>,
+    task_ready: Option<String>,
+    task_in_progress: Option<String>,
+    task_approval: Option<String>,
+    task_blocked: Option<String>,
+    task_done: Option<String>,
+    task_dropped: Option<String>,
 }
 
 impl From<RawTui> for Tui {
@@ -202,6 +230,13 @@ impl From<RawPalette> for Palette {
             selection: pick(raw.selection, d.selection),
             dialog: pick(raw.dialog, d.dialog),
             border: pick(raw.border, d.border),
+            task_draft: pick(raw.task_draft, d.task_draft),
+            task_ready: pick(raw.task_ready, d.task_ready),
+            task_in_progress: pick(raw.task_in_progress, d.task_in_progress),
+            task_approval: pick(raw.task_approval, d.task_approval),
+            task_blocked: pick(raw.task_blocked, d.task_blocked),
+            task_done: pick(raw.task_done, d.task_done),
+            task_dropped: pick(raw.task_dropped, d.task_dropped),
         }
     }
 }
@@ -521,12 +556,14 @@ mod tests {
     fn tui_palette_defaults_and_overrides() {
         assert_eq!(Config::default().tui.palette, Palette::default());
         let c = Config::parse(
-            "[tui.palette]\nremark = \"#ff0000\"\nanswer = \"light blue\"\n",
+            "[tui.palette]\nremark = \"#ff0000\"\nanswer = \"light blue\"\ntask_ready = \"#123456\"\ntask_done = \"#abcdef\"\n",
         )
         .unwrap();
         let p = c.tui.palette;
         assert_eq!(p.remark, "#ff0000");
         assert_eq!(p.answer, "light blue");
+        assert_eq!(p.task_ready, "#123456");
+        assert_eq!(p.task_done, "#abcdef");
         assert_eq!(
             p.heading,
             Palette::default().heading,

@@ -1911,7 +1911,7 @@ fn service_import_refusal_exits_nonzero_with_the_existing_key() {
     server.join().unwrap();
 }
 
-const STATUS_BODY: &str = r#"{"version":"0.1.0","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"proj","name":"proj","root":"/x/proj"},"project_error":null,"cache":{"projects":2,"files":1,"functions":0}}"#;
+const STATUS_BODY: &str = r#"{"version":"0.1.0","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"proj","name":"proj","root":"/x/proj"},"project_error":null,"store":{"endpoint":"ws://agentpi.example.ts.net:8000","namespace":"specdev","database":"tasks","auth_level":"root"},"cache":{"projects":2,"files":1,"functions":0}}"#;
 
 #[test]
 fn service_status_sends_the_root_header_and_renders() {
@@ -1937,6 +1937,12 @@ fn service_status_sends_the_root_header_and_renders() {
     );
     assert!(out.contains("project: proj (/x/proj, id proj)"), "{out}");
     assert!(
+        out.contains(
+            "store: ws://agentpi.example.ts.net:8000, namespace specdev, database tasks"
+        ),
+        "{out}"
+    );
+    assert!(
         out.contains("cache: 2 projects, 1 file, 0 functions"),
         "{out}"
     );
@@ -1950,6 +1956,13 @@ fn service_status_sends_the_root_header_and_renders() {
     let json: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(json["model"]["state"], "ready");
     assert_eq!(json["socket"], socket.display().to_string());
+    assert_eq!(
+        json["store"]["endpoint"],
+        "ws://agentpi.example.ts.net:8000"
+    );
+    assert_eq!(json["store"]["namespace"], "specdev");
+    assert_eq!(json["store"]["database"], "tasks");
+    assert_eq!(json["store"]["auth_level"], "root");
 
     let requests = server.join().unwrap();
     assert!(requests[0].starts_with("GET /status HTTP/1.1\r\n"));
@@ -1963,19 +1976,37 @@ fn service_status_sends_the_root_header_and_renders() {
 
 #[test]
 fn service_health_reports_components_and_exit_status() {
-    for (store, code, last_line) in [
+    let connected = serde_json::json!({
+        "state": "connected",
+        "endpoint": "ws://agentpi.example.ts.net:8000",
+        "namespace": "specdev",
+        "database": "tasks",
+        "auth_level": "root",
+        "version": "4.0.1",
+        "round_trip_ms": 12.5,
+    });
+    for (store, configured, code, store_line) in [
         (
-            serde_json::json!({"state": "connected", "version": "4.0.1", "round_trip_ms": 12.5}),
+            connected.clone(),
+            true,
             0,
-            "store: connected (SurrealDB 4.0.1, 12.50 ms)",
+            "store: connected to ws://agentpi.example.ts.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 12.50 ms)",
+        ),
+        (
+            connected.clone(),
+            false,
+            0,
+            "store: connected to ws://agentpi.example.ts.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 12.50 ms)",
         ),
         (
             serde_json::json!({"state": "unconfigured"}),
+            false,
             1,
             "store: unconfigured (set SURREALDB_* in .env)",
         ),
         (
             serde_json::json!({"state": "error", "message": "database\nrefused"}),
+            false,
             1,
             "store: error (database refused)",
         ),
@@ -1985,6 +2016,16 @@ fn service_health_reports_components_and_exit_status() {
             "version": "0.3.0",
             "uptime_s": 7,
             "store": store,
+            "decider": {
+                "model": "typesafe/jev-1.14",
+                "configured": configured,
+                "active": false,
+                "calls": 0,
+                "last_ms": 0.0,
+                "last_cost_usd": 0.0,
+                "total_cost_usd": 0.0,
+                "error": null,
+            },
         })
         .to_string();
         let (socket, server) = fake_server(tmp.path(), vec![("200 OK", body)]);
@@ -1992,9 +2033,18 @@ fn service_health_reports_components_and_exit_status() {
             run_with_socket(tmp.path(), &socket, &["service", "health"], "");
         assert_eq!(actual, code, "{out}{err}");
         assert!(err.is_empty(), "{err}");
+        let decider_line = if configured {
+            "decider: typesafe/jev-1.14 (ready)"
+        } else {
+            "decider: not configured (set OPENROUTER_API_KEY)"
+        };
         assert_eq!(
             out.lines().collect::<Vec<_>>(),
-            vec!["server: up (specdev-server 0.3.0, uptime 7s)", last_line,]
+            vec![
+                "server: up (specdev-server 0.3.0, uptime 7s)",
+                store_line,
+                decider_line,
+            ]
         );
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("GET /health HTTP/1.1\r\n"));
@@ -2004,7 +2054,17 @@ fn service_health_reports_components_and_exit_status() {
     let body = serde_json::json!({
         "version": "0.3.0",
         "uptime_s": 7,
-        "store": {"state": "connected", "version": "4.0.1", "round_trip_ms": 12.5},
+        "store": connected,
+        "decider": {
+            "model": "typesafe/jev-1.14",
+            "configured": true,
+            "active": false,
+            "calls": 0,
+            "last_ms": 0.0,
+            "last_cost_usd": 0.0,
+            "total_cost_usd": 0.0,
+            "error": null,
+        },
     })
     .to_string();
     let (socket, server) = fake_server(tmp.path(), vec![("200 OK", body)]);
@@ -2020,6 +2080,16 @@ fn service_health_reports_components_and_exit_status() {
     assert_eq!(json["server"]["uptime_s"], 7);
     assert_eq!(json["store"]["state"], "connected");
     assert_eq!(json["store"]["version"], "4.0.1");
+    assert_eq!(
+        json["store"]["endpoint"],
+        "ws://agentpi.example.ts.net:8000"
+    );
+    assert_eq!(json["store"]["namespace"], "specdev");
+    assert_eq!(json["store"]["database"], "tasks");
+    assert_eq!(json["store"]["auth_level"], "root");
+    assert_eq!(json["decider"]["model"], "typesafe/jev-1.14");
+    assert_eq!(json["decider"]["configured"], true);
+    assert!(!out.contains("secret"), "{out}");
     server.join().unwrap();
 
     let missing = TempDir::new().unwrap();
@@ -2038,6 +2108,7 @@ fn service_health_reports_components_and_exit_status() {
     assert_eq!(json["server"]["state"], "down");
     assert!(json["server"]["error"].is_string());
     assert!(json["store"].is_null());
+    assert!(json["decider"].is_null());
 }
 
 #[test]
@@ -3223,6 +3294,7 @@ fn task_fixture() -> serde_json::Value {
     serde_json::json!({
         "id": "k7f3",
         "project": "p",
+        "slug": "ship-task-cli",
         "title": "Ship task commands",
         "kind": "feature",
         "status": "in-progress",
@@ -3415,6 +3487,41 @@ fn scan_without_a_server_keeps_local_remarks_and_warns_once() {
 }
 
 #[test]
+fn task_new_requires_a_valid_slug_before_contacting_the_server() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("no-server.sock");
+    for (args, expected) in [
+        (
+            vec!["task", "new", "No slug", "--kind", "feature"],
+            "required arguments were not provided",
+        ),
+        (
+            vec![
+                "task", "new", "Bad slug", "--slug", "Bad_Slug", "--kind",
+                "feature",
+            ],
+            "invalid task slug 'Bad_Slug'",
+        ),
+    ] {
+        let (out, err, code) = run_with_socket(tmp.path(), &socket, &args, "");
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+        assert!(err.contains(expected), "{err}");
+        if expected.starts_with("invalid task slug") {
+            assert!(
+                err.contains(
+                    "5–40 characters: lowercase letters, digits, single hyphens, e.g. sync-pi-store"
+                ),
+                "{err}"
+            );
+        } else {
+            assert!(err.contains("--slug <SLUG>"), "{err}");
+        }
+        assert!(!err.contains("not running"), "{err}");
+        assert!(!err.contains("specdev-server"), "{err}");
+    }
+}
+
+#[test]
 fn task_new_posts_the_task_and_names_the_caller() {
     let tmp = TempDir::new().unwrap();
     let task = task_fixture();
@@ -3434,6 +3541,8 @@ fn task_new_posts_the_task_and_names_the_caller() {
             "task",
             "new",
             "Ship task commands",
+            "--slug",
+            "ship-task-cli",
             "--as",
             "worker-2",
             "--kind",
@@ -3472,6 +3581,8 @@ fn task_new_posts_the_task_and_names_the_caller() {
             "task",
             "new",
             "Ship task commands",
+            "--slug",
+            "ship-task-cli",
             "--kind",
             "feature",
             "--format",
@@ -3490,7 +3601,15 @@ fn task_new_posts_the_task_and_names_the_caller() {
     let (out, err, code) = msg_with_env(
         tmp.path(),
         &socket,
-        &["task", "new", "Ship task commands", "--kind", "feature"],
+        &[
+            "task",
+            "new",
+            "Ship task commands",
+            "--slug",
+            "ship-task-cli",
+            "--kind",
+            "feature",
+        ],
         "",
         &[("SPECDEV_AGENT", "")],
     );
@@ -3518,6 +3637,7 @@ fn task_new_posts_the_task_and_names_the_caller() {
         body,
         serde_json::json!({
             "title": "Ship task commands",
+            "slug": "ship-task-cli",
             "kind": "feature",
             "priority": "p1",
             "risk": "needs-approval",
@@ -3538,6 +3658,7 @@ fn task_new_posts_the_task_and_names_the_caller() {
         body,
         serde_json::json!({
             "title": "Ship task commands",
+            "slug": "ship-task-cli",
             "kind": "feature",
             "priority": "p2",
             "risk": "safe",
@@ -3568,6 +3689,7 @@ fn task_show_prints_fields_and_passes_json_through() {
     let fields = serde_json::json!({
         "task": {
             "title": "Ship task commands",
+            "slug": "ship-task-cli",
             "body": "## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n",
             "labels": ["api", "task-store"],
             "version": 3,
@@ -3593,7 +3715,7 @@ fn task_show_prints_fields_and_passes_json_through() {
     assert_eq!(
         out.trim(),
         "# Ship task commands\n\
-         k7f3 · in-progress/implement · feature · p1 · version 3\n\
+         k7f3 · ship-task-cli · in-progress/implement · feature · p1 · version 3\n\
          labels: api, task-store\n\
          assignee: worker-2\n\
          scope: src, crates/api\n\n\
@@ -3608,18 +3730,18 @@ fn task_show_prints_fields_and_passes_json_through() {
     );
 
     let (out, err, code) = run(&[
-        "task", "show", "k7f3", "--field", "title", "--field", "body", "--field",
-        "labels", "--field", "version",
+        "task", "show", "k7f3", "--field", "title", "--field", "slug", "--field",
+        "body", "--field", "labels", "--field", "version",
     ]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
-        "Ship task commands\n## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n\napi, task-store\n3"
+        "Ship task commands\nship-task-cli\n## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n\napi, task-store\n3"
     );
 
     let (out, err, code) = run(&[
-        "task", "show", "k7f3", "--field", "title", "--field", "body", "--field",
-        "labels", "--field", "version", "--format", "json",
+        "task", "show", "k7f3", "--field", "title", "--field", "slug", "--field",
+        "body", "--field", "labels", "--field", "version", "--format", "json",
     ]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
@@ -3647,15 +3769,37 @@ fn task_show_prints_fields_and_passes_json_through() {
     assert!(request(0).starts_with("GET /tasks/k7f3 HTTP/1.1\r\n"));
     assert!(request(1).starts_with("GET /tasks/k7f3 HTTP/1.1\r\n"));
     assert!(request(2).starts_with(
-        "GET /tasks/k7f3?fields=title,body,labels,version HTTP/1.1\r\n"
+        "GET /tasks/k7f3?fields=title,slug,body,labels,version HTTP/1.1\r\n"
     ));
     assert!(request(3).starts_with(
-        "GET /tasks/k7f3?fields=title,body,labels,version HTTP/1.1\r\n"
+        "GET /tasks/k7f3?fields=title,slug,body,labels,version HTTP/1.1\r\n"
     ));
     assert!(request(4).starts_with("GET /tasks/zzzz HTTP/1.1\r\n"));
     for head in (0..5).map(request) {
         assert!(head.contains("\r\nspecdev-agent: operator\r\n"), "{head}");
     }
+}
+
+#[test]
+fn task_show_accepts_a_slug_and_projects_its_slug_field() {
+    let tmp = TempDir::new().unwrap();
+    let fields =
+        serde_json::json!({"task": {"slug": "ship-task-cli"}, "links": []});
+    let (socket, server) =
+        fake_server(tmp.path(), vec![("200 OK", fields.to_string())]);
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "show", "ship-task-cli", "--field", "slug"],
+        "",
+    );
+    assert_eq!((code, out.trim(), err.as_str()), (0, "ship-task-cli", ""));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .starts_with("GET /tasks/ship-task-cli?fields=slug HTTP/1.1\r\n")
+    );
 }
 
 #[test]
@@ -3669,6 +3813,7 @@ fn task_list_sends_filters_and_prints_one_line_per_task() {
     ready["stage"] = serde_json::Value::Null;
     ready["priority"] = serde_json::json!("p3");
     ready["kind"] = serde_json::json!("chore");
+    ready.as_object_mut().unwrap().remove("slug");
     let list = serde_json::json!({"tasks": [task, ready]});
     let (socket, server) = fake_server(
         tmp.path(),
@@ -3706,8 +3851,8 @@ fn task_list_sends_filters_and_prints_one_line_per_task() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
-        "k7f3  in-progress  p1  feature  Ship task commands\n\
-         a2b3  ready  p3  chore  Verify the routes"
+        "k7f3  ship-task-cli  in-progress  p1  feature  Ship task commands\n\
+         a2b3  -  ready  p3  chore  Verify the routes"
     );
 
     let mut json_args = filters.to_vec();
@@ -3753,11 +3898,15 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
     relisted["labels"] = serde_json::json!(["cli", "store"]);
     relisted["scope"] = serde_json::json!(["src/task.rs", "tests/cli.rs"]);
     relisted["version"] = serde_json::json!(5);
+    let mut renamed = relisted.clone();
+    renamed["slug"] = serde_json::json!("ship-task-writes");
+    renamed["version"] = serde_json::json!(6);
     let (socket, server) = fake_server(
         tmp.path(),
         vec![
             ("200 OK", changed.to_string()),
             ("200 OK", relisted.to_string()),
+            ("200 OK", renamed.to_string()),
         ],
     );
 
@@ -3803,6 +3952,25 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
         (0, "k7f3 v5: set labels", "")
     );
 
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &[
+            "task",
+            "set",
+            "ship-task-cli",
+            "slug",
+            "ship-task-writes",
+            "--version",
+            "5",
+        ],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "ship-task-cli v6: set slug", "")
+    );
+
     // No field is a usage refusal, not an attempted connection.
     let (out, err, code) =
         run(tmp.path(), &["task", "set", "k7f3", "--version", "3"]);
@@ -3819,7 +3987,7 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
     assert!(err.contains("unexpected argument '--scope'"), "{err}");
 
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     let request = |index: usize| {
         let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
         (
@@ -3848,6 +4016,15 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
             "patch": {
                 "labels": ["cli", "store"],
             },
+        })
+    );
+    let (line, body) = request(2);
+    assert_eq!(line, "POST /tasks/ship-task-cli/set HTTP/1.1");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "version": 5,
+            "patch": {"slug": "ship-task-writes"},
         })
     );
 }
@@ -3915,6 +4092,8 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
         "task",
         "new",
         "Ship task commands",
+        "--slug",
+        "ship-task-cli",
         "--kind",
         "feature",
         "--body",
@@ -4613,7 +4792,7 @@ fn task_brief_prints_the_working_fields_and_last_comments() {
         out.trim(),
         format!(
             "# Ship task commands\n\
-             k7f3 · in-progress/implement · feature · p1 · version 3\n\
+             k7f3 · ship-task-cli · in-progress/implement · feature · p1 · version 3\n\
              labels: api, task-store\n\
              assignee: worker-2\n\
              scope: src, crates/api\n\n\
@@ -4749,10 +4928,29 @@ fn task_new_builds_one_validated_markdown_body_from_each_source() {
         fake_server(tmp.path(), vec![("200 OK", reply.to_string()); 4]);
 
     for (args, stdin) in [
-        (vec!["task", "new", "Template", "--kind", "feature"], ""),
         (
             vec![
-                "task", "new", "Explicit", "--kind", "feature", "--body", explicit,
+                "task",
+                "new",
+                "Template",
+                "--slug",
+                "task-template-body",
+                "--kind",
+                "feature",
+            ],
+            "",
+        ),
+        (
+            vec![
+                "task",
+                "new",
+                "Explicit",
+                "--slug",
+                "explicit-task-body",
+                "--kind",
+                "feature",
+                "--body",
+                explicit,
             ],
             "",
         ),
@@ -4761,6 +4959,8 @@ fn task_new_builds_one_validated_markdown_body_from_each_source() {
                 "task",
                 "new",
                 "File",
+                "--slug",
+                "file-task-body",
                 "--kind",
                 "feature",
                 "--body-file",
@@ -4773,6 +4973,8 @@ fn task_new_builds_one_validated_markdown_body_from_each_source() {
                 "task",
                 "new",
                 "Stdin",
+                "--slug",
+                "stdin-task-body",
                 "--kind",
                 "feature",
                 "--body-file",
@@ -4805,7 +5007,15 @@ fn task_new_builds_one_validated_markdown_body_from_each_source() {
         tmp.path(),
         &tmp.path().join("no-server.sock"),
         &[
-            "task", "new", "Invalid", "--kind", "feature", "--body", invalid,
+            "task",
+            "new",
+            "Invalid",
+            "--slug",
+            "invalid-task-body",
+            "--kind",
+            "feature",
+            "--body",
+            invalid,
         ],
         "",
     );
@@ -4844,7 +5054,7 @@ fn task_show_renders_markdown_and_keeps_the_full_json_reply() {
     assert_eq!(
         out,
         "# Ship task commands\n\
-         k7f3 · in-progress/implement · feature · p1 · version 3\n\
+         k7f3 · ship-task-cli · in-progress/implement · feature · p1 · version 3\n\
          labels: api, task-store\n\
          assignee: worker-2\n\
          scope: src, crates/api\n\n\

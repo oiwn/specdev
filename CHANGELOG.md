@@ -11,6 +11,12 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-11-30 — release 0.5.2
+
+- store moved to the Pi by export and import (9 ms per call); health and status name the store and the decider; TUI keeps a scroll margin and its cache heals after a store switch
+- task slugs: optional slug per task, unique per project, required on task new, every task command takes an id or a slug; TUI list shows ● slug with a status-colored dot, open tasks grouped by status, done and dropped apart; the TUI no longer advances tasks
+- Track `release-0-5-2`
+
 ## 2026-11-29 — release 0.5.2
 
 - no API versioning (specdev_api::routes); specdev service export and import with a round-trip test and a cloud backup; TUI remark threads and instant writes with queued, rebased edits

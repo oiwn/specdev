@@ -16,11 +16,13 @@ use tuirealm::ratatui::text::{Line, Span};
 use tuirealm::ratatui::widgets::{List, ListItem, ListState};
 use tuirealm::state::{State, StateValue};
 
-use specdev_api::task::Status;
+use specdev_api::task::{Stage, Status};
 
 use super::app::{Msg, pane_block, quit_now};
-use super::browser::{Browser, FlatItem, Group};
+use super::browser::{Browser, FlatItem, Group, Heading};
 use super::theme::Theme;
+
+const SCROLL_MARGIN: usize = 2;
 
 pub struct FilesPane {
     props: Props,
@@ -136,8 +138,13 @@ impl FilesPane {
             .iter()
             .filter_map(|i| i.entry.as_ref())
             .map(|e| {
-                let status = e.status.as_ref().map_or(0, |s| s.chars().count() + 3);
-                e.label.chars().count() + status
+                let stage = stage_letter(e.status.as_deref()).map_or(0, |_| 2);
+                // Stored rows add a dot and space, the id, and an optional stage.
+                let dot = e.status.as_ref().map_or(0, |_| 2);
+                let id = e.task_id.as_deref().map_or(0, |id| {
+                    id.chars().count() + usize::from(!e.label.is_empty())
+                });
+                e.label.chars().count() + id + dot + stage
             })
             .max()
             .unwrap_or(0);
@@ -211,56 +218,127 @@ impl Component for FilesPane {
     fn view(&mut self, f: &mut Frame, area: Rect) {
         let theme = &self.theme;
         let active = self.active();
+        let block = pane_block(" files ", active, theme);
+        let row_width = block.inner(area).width as usize;
         let mut rows: Vec<ListItem> = Vec::new();
+        let mut file_rows = Vec::new();
         // Spacer rows shift display rows away from `items` indices.
         let mut selected_row = None;
         let mut last_group: Option<Group> = None;
         for (i, item) in self.items.iter().enumerate() {
             match &item.entry {
-                None => {
-                    if last_group.is_some() {
-                        rows.push(ListItem::new(""));
+                None => match item.heading {
+                    Some(Heading::Done) => {
+                        rows.push(ListItem::new(Line::styled(
+                            "   done",
+                            theme.muted.dim(),
+                        )));
                     }
-                    rows.push(ListItem::new(Line::styled(
-                        self.group_header(item.group),
-                        theme.heading,
-                    )));
-                    last_group = Some(item.group);
-                }
+                    Some(Heading::Group) => {
+                        if last_group.is_some() {
+                            rows.push(ListItem::new(""));
+                        }
+                        rows.push(ListItem::new(Line::styled(
+                            self.group_header(item.group),
+                            theme.heading,
+                        )));
+                        last_group = Some(item.group);
+                    }
+                    None => {}
+                },
                 Some(entry) => {
                     let selected = i == self.sel;
+                    file_rows.push(rows.len());
                     if selected {
                         selected_row = Some(rows.len());
                     }
                     let pointer = if selected { "▶ " } else { "  " };
-                    let mut line =
-                        vec![Span::raw(pointer), Span::raw(entry.label.clone())];
-                    if let Some(status) = &entry.status {
-                        line.push(Span::raw(" "));
-                        line.push(Span::styled(
-                            format!("({status})"),
-                            status_style(theme, status),
-                        ));
-                    }
-                    let style = if entry.read_only {
+                    let style = if selected && active {
+                        theme.selection_bar
+                    } else if entry.read_only {
                         theme.muted
                     } else {
                         Style::new()
                     };
-                    rows.push(ListItem::new(Line::from(line).style(style)));
+                    let pointer_style = if selected && !active {
+                        theme.selection
+                    } else {
+                        style
+                    };
+                    let accent = |span: Style| {
+                        if selected && active {
+                            theme.selection_bar.bg.map_or(span, |bg| span.bg(bg))
+                        } else {
+                            span
+                        }
+                    };
+                    let mut line = vec![Span::styled(pointer, pointer_style)];
+                    if entry.status.is_some() {
+                        line.push(Span::styled(
+                            "●",
+                            accent(status_style(theme, entry.status.as_deref())),
+                        ));
+                        line.push(Span::styled(" ", style));
+                    }
+                    if let Some(id) = &entry.task_id {
+                        line.push(Span::styled(id.clone(), accent(theme.muted)));
+                        if !entry.label.is_empty() {
+                            line.push(Span::styled(" ", style));
+                            let stage = stage_letter(entry.status.as_deref());
+                            let fixed = pointer.chars().count()
+                                + 2
+                                + id.chars().count()
+                                + 1
+                                + stage.map_or(0, |_| 2);
+                            let label = ellipsize(
+                                &entry.label,
+                                row_width.saturating_sub(fixed),
+                            );
+                            line.push(Span::styled(label, style));
+                        }
+                    } else {
+                        line.push(Span::styled(entry.label.clone(), style));
+                    }
+                    if let Some(letter) = stage_letter(entry.status.as_deref()) {
+                        line.push(Span::styled(" ", style));
+                        line.push(Span::styled(
+                            letter.to_string(),
+                            accent(theme.muted.dim()),
+                        ));
+                    }
+                    rows.push(ListItem::new(Line::from(line)));
                 }
             }
         }
         let mut state = ListState::default();
         state.select(selected_row);
-        let block = pane_block(" files ", active, theme);
         // The layout data the page keys read, written by the draw that owns it.
         self.rows = block.inner(area).height;
-        let list = List::new(rows).block(block).highlight_style(if active {
-            theme.selection_bar
-        } else {
-            theme.selection
-        });
+        if let Some(selected) = selected_row
+            && self.rows > 0
+        {
+            let height = self.rows as usize;
+            let mut above = selected.saturating_sub(SCROLL_MARGIN);
+            let mut below = selected
+                .saturating_add(SCROLL_MARGIN + 1)
+                .saturating_sub(height);
+            if let Some(at) = file_rows.iter().position(|&row| row == selected) {
+                if let Some(&previous) =
+                    at.checked_sub(1).and_then(|i| file_rows.get(i))
+                {
+                    above = above.min(previous);
+                }
+                if let Some(&next) = file_rows.get(at + 1) {
+                    below =
+                        below.max(next.saturating_add(1).saturating_sub(height));
+                }
+            }
+            let offset = above.max(below).min(rows.len().saturating_sub(height));
+            *state.offset_mut() = offset;
+        }
+        // Selection is painted into the row so the status dot keeps its own
+        // foreground color; the pointer carries the unfocused accent.
+        let list = List::new(rows).block(block).highlight_style(Style::new());
         f.render_stateful_widget(list, area, &mut state);
     }
 
@@ -310,7 +388,6 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             Key::Char('c') => Some(Msg::ComposeCursor),
             Key::Char('e') => Some(Msg::EditCursor),
             Key::Char('a') => Some(Msg::CommentTask),
-            Key::Char('m') => Some(Msg::AdvanceTask),
             // `>` and `<` act on list items in the view; ← has nowhere left to go.
             Key::Char('>') | Key::Char('<') | Key::Left | Key::Char('h') => None,
             _ => None,
@@ -318,14 +395,45 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
     }
 }
 
-fn status_style(theme: &Theme, status: &str) -> Style {
-    match status.split('/').next().and_then(|s| s.parse().ok()) {
-        Some(Status::InProgress) => theme.checkbox_open,
-        Some(Status::Approval) => theme.answer,
-        Some(Status::Ready) => theme.code,
-        Some(Status::Blocked) => theme.remark,
-        _ => theme.muted,
+fn status_style(theme: &Theme, status: Option<&str>) -> Style {
+    let status = status
+        .and_then(|status| status.split('/').next().and_then(|s| s.parse().ok()));
+    match status {
+        Some(Status::Draft) => theme.task_draft,
+        Some(Status::Ready) => theme.task_ready,
+        Some(Status::InProgress) => theme.task_in_progress,
+        Some(Status::Approval) => theme.task_approval,
+        Some(Status::Blocked) => theme.task_blocked,
+        Some(Status::Done) => theme.task_done.dim(),
+        Some(Status::Dropped) => theme.task_dropped.dim(),
+        None => theme.muted,
     }
+}
+
+fn stage_letter(status: Option<&str>) -> Option<char> {
+    let (status, stage) = status?.split_once('/')?;
+    if status.parse::<Status>().ok()? != Status::InProgress {
+        return None;
+    }
+    let stage: Stage = stage.parse().ok()?;
+    Some(match stage {
+        Stage::Implement => 'i',
+        Stage::Verify => 'v',
+        Stage::Review => 'r',
+        Stage::Fix => 'f',
+    })
+}
+
+fn ellipsize(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut shortened: String = text.chars().take(width - 1).collect();
+    shortened.push('…');
+    shortened
 }
 
 #[cfg(test)]
@@ -344,17 +452,29 @@ mod tests {
         Entry {
             path: PathBuf::from(format!("specs/{label}.md")),
             label: label.to_string(),
+            task_id: None,
             group,
             status: None,
             read_only: group == Group::Tasks,
         }
     }
 
-    /// A stored task with its status.
-    fn task(label: &str, status: &str) -> Entry {
+    /// A stored task without a slug.
+    fn task(id: &str, status: &str) -> Entry {
         Entry {
+            path: PathBuf::from(format!("task:{id}")),
+            label: String::new(),
+            task_id: Some(id.to_string()),
+            group: Group::Tasks,
             status: Some(status.to_string()),
-            ..file(Group::Tasks, label)
+            read_only: false,
+        }
+    }
+
+    fn task_with_slug(id: &str, slug: &str, status: &str) -> Entry {
+        Entry {
+            label: slug.to_string(),
+            ..task(id, status)
         }
     }
 
@@ -377,6 +497,10 @@ mod tests {
 
     fn preview(label: &str) -> Option<Msg> {
         Some(Msg::Preview(PathBuf::from(format!("specs/{label}.md"))))
+    }
+
+    fn column(row: &str, needle: &str) -> u16 {
+        row[..row.find(needle).unwrap()].chars().count() as u16
     }
 
     /// Draw `pane` on a `width` × `height` area: the cells and the text by row.
@@ -424,6 +548,7 @@ mod tests {
             Key::Char('h'),
             Key::Char('d'),
             Key::Char('t'),
+            Key::Char('m'),
         ] {
             assert_eq!(pane.on(&key(code)), None, "{code:?}");
         }
@@ -480,6 +605,55 @@ mod tests {
         // Already the first file.
         assert_eq!(pane.on(&key(Key::PageUp)), None);
         assert_eq!(pane.sel, 1);
+    }
+
+    #[test]
+    fn the_cursor_keeps_two_context_rows_in_the_files_pane() {
+        let labels: Vec<String> = (0..20).map(|i| format!("f{i:02}")).collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let mut pane = focused_pane(specs(&refs));
+        drawn(&mut pane, 40, 8);
+
+        for _ in 0..5 {
+            pane.on(&key(Key::Down));
+        }
+        let (_, rows) = drawn(&mut pane, 40, 8);
+        let screen = rows.join("\n");
+        assert!(screen.contains("f05"), "the selected file: {rows:#?}");
+        assert!(screen.contains("f03"), "two rows above: {rows:#?}");
+        assert!(screen.contains("f06"), "the next file: {rows:#?}");
+
+        for _ in 0..14 {
+            pane.on(&key(Key::Down));
+        }
+        let (_, rows) = drawn(&mut pane, 40, 8);
+        assert!(rows.join("\n").contains("f19"), "the last file: {rows:#?}");
+        pane.on(&key(Key::Up));
+        let (_, rows) = drawn(&mut pane, 40, 8);
+        let screen = rows.join("\n");
+        assert!(screen.contains("f18"));
+        assert!(screen.contains("f17"), "the previous file stays visible");
+    }
+
+    #[test]
+    fn the_next_file_stays_visible_across_a_group_header() {
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            entries.push(file(Group::Tracks, &format!("t{i:02}")));
+        }
+        for i in 0..10 {
+            entries.push(file(Group::Specs, &format!("s{i:02}")));
+        }
+        let mut pane = focused_pane(entries);
+        drawn(&mut pane, 40, 8);
+        for _ in 0..9 {
+            pane.on(&key(Key::Down));
+        }
+        let (_, rows) = drawn(&mut pane, 40, 8);
+        let screen = rows.join("\n");
+        assert!(screen.contains("t09"), "{rows:#?}");
+        assert!(screen.contains("── specs"), "{rows:#?}");
+        assert!(screen.contains("s00"), "the next file crosses the header");
     }
 
     #[test]
@@ -588,41 +762,151 @@ mod tests {
     }
 
     #[test]
-    fn stored_tasks_show_their_header_and_are_muted() {
+    fn tasks_without_slugs_show_the_id_once_in_muted() {
         let mut pane = FilesPane::new(Theme::resolve(&Palette::default()).unwrap());
         pane.set_browser(&Browser::with_entries(vec![
             file(Group::Tracks, "alpha"),
-            file(Group::Tasks, "k7f3"),
+            task("k7f3", "ready"),
         ]));
         let (buffer, rows) = drawn(&mut pane, 80, 12);
         assert!(rows.join("\n").contains("── tasks"));
         let task = rows.iter().position(|r| r.contains("k7f3")).unwrap();
-        let x = rows[task].find("k7f3").unwrap() as u16;
+        assert!(rows[task].contains("● k7f3"), "{rows:#?}");
+        assert_eq!(rows[task].matches("k7f3").count(), 1);
+        let x = column(&rows[task], "k7f3");
         assert_eq!(buffer[(x, task as u16)].fg, pane.theme.muted.fg.unwrap());
     }
 
     #[test]
-    fn rows_show_the_status_of_stored_tasks() {
+    fn task_rows_mute_the_id_but_not_the_slug() {
+        let mut pane = FilesPane::new(Theme::resolve(&Palette::default()).unwrap());
+        pane.set_browser(&Browser::with_entries(vec![task_with_slug(
+            "k7f3",
+            "store-export-import",
+            "ready",
+        )]));
+        let (buffer, rows) = drawn(&mut pane, 60, 12);
+        let row = rows.iter().position(|r| r.contains("k7f3")).unwrap();
+        assert!(
+            rows[row].contains("● k7f3 store-export-import"),
+            "{rows:#?}"
+        );
+        let id = column(&rows[row], "k7f3");
+        let slug = column(&rows[row], "store-export-import");
+        assert_eq!(buffer[(id, row as u16)].fg, pane.theme.muted.fg.unwrap());
+        assert_ne!(buffer[(slug, row as u16)].fg, pane.theme.muted.fg.unwrap());
+    }
+
+    #[test]
+    fn narrow_task_rows_keep_the_id_and_ellipsize_the_slug() {
+        let mut pane = focused_pane(vec![task_with_slug(
+            "k7f3",
+            "store-export-import",
+            "ready",
+        )]);
+        let (_, rows) = drawn(&mut pane, 18, 6);
+        let row = rows.iter().position(|r| r.contains("k7f3")).unwrap();
+        assert!(rows[row].contains("● k7f3 store-…"), "{rows:#?}");
+        assert!(!rows[row].contains("store-export-import"), "{rows:#?}");
+    }
+
+    #[test]
+    fn rows_show_the_colored_dot_and_stage_of_stored_tasks() {
         // header, k7f3 (selected), k7f4
         let mut pane = focused_pane(vec![
-            task("k7f3", "in-progress/implement"),
-            task("k7f4", "ready"),
+            task_with_slug("k7f3", "show-stored-tasks", "in-progress/implement"),
+            task_with_slug("k7f4", "ready-work", "ready"),
         ]);
         let (buffer, rows) = drawn(&mut pane, 60, 12);
         let row = rows.iter().position(|r| r.contains("k7f4")).unwrap();
-        assert!(rows[row].contains("  k7f4 (ready)"), "{rows:#?}");
-        // A status has its color: `ready` is code-colored.
-        let x = rows[row].find("(ready").unwrap() as u16;
-        assert_eq!(buffer[(x, row as u16)].fg, pane.theme.code.fg.unwrap());
-        // The selected row carries the bar instead, all along the row.
+        assert!(rows[row].contains("  ● k7f4 ready-work"), "{rows:#?}");
+        let x = column(&rows[row], "●");
+        assert_eq!(
+            buffer[(x, row as u16)].fg,
+            pane.theme.task_ready.fg.unwrap()
+        );
         let selected = rows
             .iter()
-            .position(|r| r.contains("▶ k7f3 (in-progress/implement)"))
+            .position(|r| r.contains("▶ ● k7f3 show-stored-tasks i"))
             .unwrap();
+        let dot = column(&rows[selected], "●");
         assert_eq!(
-            buffer[(x, selected as u16)].bg,
+            buffer[(dot, selected as u16)].fg,
+            pane.theme.task_in_progress.fg.unwrap()
+        );
+        assert_eq!(
+            buffer[(dot, selected as u16)].bg,
             pane.theme.selection_bar.bg.unwrap()
         );
+        let stage = rows[selected][..rows[selected].rfind('i').unwrap()]
+            .chars()
+            .count() as u16;
+        assert!(
+            buffer[(stage, selected as u16)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+    }
+
+    #[test]
+    fn every_status_has_its_dot_color_and_terminal_dots_are_dim() {
+        let entries = vec![
+            task_with_slug("a111", "draft", "draft"),
+            task_with_slug("b222", "ready", "ready"),
+            task_with_slug("c333", "working", "in-progress/review"),
+            task_with_slug("d444", "approval", "approval"),
+            task_with_slug("e555", "blocked", "blocked"),
+            task_with_slug("f666", "done", "done"),
+            task_with_slug("g777", "dropped", "dropped"),
+        ];
+        let mut pane = focused_pane(entries);
+        let (buffer, rows) = drawn(&mut pane, 80, 16);
+        let cases = [
+            ("draft", pane.theme.task_draft.fg.unwrap(), false),
+            ("ready", pane.theme.task_ready.fg.unwrap(), false),
+            ("working", pane.theme.task_in_progress.fg.unwrap(), false),
+            ("approval", pane.theme.task_approval.fg.unwrap(), false),
+            ("blocked", pane.theme.task_blocked.fg.unwrap(), false),
+            ("done", pane.theme.task_done.fg.unwrap(), true),
+            ("dropped", pane.theme.task_dropped.fg.unwrap(), true),
+        ];
+        for (name, color, dim) in cases {
+            let row = rows
+                .iter()
+                .position(|row| row.contains(name) && row.contains('●'))
+                .unwrap();
+            let x = column(&rows[row], "●");
+            assert_eq!(buffer[(x, row as u16)].fg, color, "{name}");
+            assert_eq!(
+                buffer[(x, row as u16)].modifier.contains(Modifier::DIM),
+                dim,
+                "{name}"
+            );
+        }
+        let heading = rows
+            .iter()
+            .position(|row| row.contains("done") && !row.contains('●'))
+            .unwrap();
+        let x = column(&rows[heading], "done");
+        assert_eq!(buffer[(x, heading as u16)].fg, pane.theme.muted.fg.unwrap());
+        assert!(buffer[(x, heading as u16)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn stage_letters_are_compact() {
+        for (stage, letter) in [
+            (Stage::Implement, 'i'),
+            (Stage::Verify, 'v'),
+            (Stage::Review, 'r'),
+            (Stage::Fix, 'f'),
+        ] {
+            assert_eq!(
+                stage_letter(Some(&format!("in-progress/{stage}"))),
+                Some(letter)
+            );
+        }
+        assert_eq!(stage_letter(Some("ready")), None);
+        assert_eq!(stage_letter(Some("approval/review")), None);
     }
 
     #[test]
@@ -633,14 +917,16 @@ mod tests {
         assert_eq!(pane.width(200), 5 + long.len() as u16);
         assert_eq!(pane.width(80), 20, "a quarter of the screen");
         assert_eq!(pane.width(40), 18, "but never below 18");
-        // A status is part of the row: " (status)".
-        let label = "k7f3-show-stored-tasks";
-        let status = "in-progress/implement";
-        let pane = focused_pane(vec![task(label, status)]);
-        assert_eq!(
-            pane.width(400),
-            5 + label.len() as u16 + 3 + status.len() as u16
-        );
+        // A stored row adds "● ", the id and separator, and an optional stage.
+        let slug = "show-stored-tasks";
+        let pane = focused_pane(vec![task_with_slug(
+            "k7f3",
+            slug,
+            "in-progress/implement",
+        )]);
+        assert_eq!(pane.width(400), 5 + slug.len() as u16 + 9);
+        let pane = focused_pane(vec![task_with_slug("k7f3", slug, "ready")]);
+        assert_eq!(pane.width(400), 5 + slug.len() as u16 + 7);
         // Nothing to show: the minimum.
         assert_eq!(FilesPane::new(pane.theme.clone()).width(200), 18);
     }

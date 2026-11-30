@@ -3,16 +3,13 @@
 //! results. No network or cache write runs on the UI thread.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-use specdev_api::pipeline::Position;
 use specdev_api::task::{EventKind, Task, TaskEvents};
 
 use crate::config::Config;
 use crate::task::cache::{
-    Cache, StoreClient, advance_stored, comment_stored, fetch_stored,
-    remark_stored, tick_stored,
+    Cache, StoreClient, comment_stored, fetch_stored, remark_stored, tick_stored,
 };
 
 /// The open task's last fetched history. A refresh with a matching version
@@ -36,11 +33,6 @@ pub(super) enum Request {
         section: String,
         index: usize,
         undo: bool,
-    },
-    Advance {
-        id: String,
-        version: u64,
-        to: Option<Position>,
     },
     /// A `^^^` on the cursor target, placed like a Markdown file's remark:
     /// under the list item (indented), or after the block and its markers.
@@ -86,7 +78,6 @@ impl Request {
         match self {
             Self::Refresh { .. } => None,
             Self::Tick { id, .. }
-            | Self::Advance { id, .. }
             | Self::Remark { id, .. }
             | Self::ReplaceRemark { id, .. }
             | Self::DeleteRemark { id, .. }
@@ -98,7 +89,6 @@ impl Request {
         match self {
             Self::Refresh { .. } => 0,
             Self::Tick { version, .. }
-            | Self::Advance { version, .. }
             | Self::Remark { version, .. }
             | Self::ReplaceRemark { version, .. }
             | Self::DeleteRemark { version, .. }
@@ -110,7 +100,6 @@ impl Request {
         match self {
             Self::Refresh { .. } => {}
             Self::Tick { version: at, .. }
-            | Self::Advance { version: at, .. }
             | Self::Remark { version: at, .. }
             | Self::ReplaceRemark { version: at, .. }
             | Self::DeleteRemark { version: at, .. }
@@ -169,19 +158,6 @@ impl Request {
             } => {
                 let doc = checked_doc(&task.id, &task.body, *block, *item, quote)?;
                 task.body = doc.remove_remark(*line, original)?;
-            }
-            Self::Advance { to, .. } => {
-                let from = specdev_api::pipeline::Position {
-                    status: task.status,
-                    stage: task.stage,
-                };
-                let next = (*to).or_else(|| specdev_api::pipeline::next(from));
-                if let Some(to) = next
-                    && specdev_api::pipeline::is_legal(from, to)
-                {
-                    task.status = to.status;
-                    task.stage = to.stage;
-                }
             }
             // Timeline comments do not advance the task version.
             Self::Comment { .. } => return Ok(task),
@@ -269,6 +245,8 @@ pub(super) enum Response {
         id: u64,
         message: String,
         snapshot: Cache,
+        /// The authoritative task fetched after a stale-version refusal.
+        reloaded: Option<StoredView>,
     },
 }
 
@@ -312,7 +290,6 @@ pub(super) struct StoreWorker {
 
 impl StoreWorker {
     pub(super) fn spawn<C>(
-        root: PathBuf,
         config: Config,
         cache: Cache,
         client: Result<C, String>,
@@ -353,7 +330,7 @@ impl StoreWorker {
                     let versioned = !matches!(request, Request::Comment { .. });
                     let response = match &client {
                         Ok(client) => {
-                            handle(client, &root, &config, &mut cache, id, request)
+                            handle(client, &config, &mut cache, id, request)
                         }
                         Err(message) => match request {
                             Request::Refresh { .. } => Response::Refreshed {
@@ -367,6 +344,7 @@ impl StoreWorker {
                                     id,
                                     message: message.clone(),
                                     snapshot: cache.clone(),
+                                    reloaded: None,
                                 }
                             }
                         },
@@ -413,6 +391,7 @@ impl StoreWorker {
                                     message: "cancelled after an earlier write was refused"
                                         .to_string(),
                                     snapshot: cache.clone(),
+                                    reloaded: None,
                                 };
                                 if results.send(response).is_err() {
                                     return;
@@ -498,7 +477,6 @@ impl StoreWorker {
 
 fn handle<C: StoreClient + ?Sized>(
     client: &C,
-    root: &Path,
     config: &Config,
     cache: &mut Cache,
     id: u64,
@@ -507,7 +485,8 @@ fn handle<C: StoreClient + ?Sized>(
     match request {
         Request::Refresh { open } => refresh(client, cache, open),
         request => {
-            let result = write(client, root, config, request);
+            let task_id = request.task_id().map(str::to_string);
+            let result = write(client, config, request);
             match result {
                 Ok(task) => {
                     let task_id = task.id.clone();
@@ -531,6 +510,13 @@ fn handle<C: StoreClient + ?Sized>(
                     }
                 }
                 Err(message) => {
+                    if conflict_error(&message)
+                        && let Some(task_id) = task_id.as_deref()
+                    {
+                        return reload_after_conflict(
+                            client, cache, id, task_id, &message,
+                        );
+                    }
                     if transport_error(&message) {
                         cache.mark_stale();
                     }
@@ -538,6 +524,7 @@ fn handle<C: StoreClient + ?Sized>(
                         id,
                         message,
                         snapshot: cache.clone(),
+                        reloaded: None,
                     }
                 }
             }
@@ -553,6 +540,43 @@ fn transport_error(message: &str) -> bool {
         || message.starts_with("talking to specdev-server")
         || message.contains("connection refused")
         || message.contains("broken pipe")
+}
+
+fn conflict_error(message: &str) -> bool {
+    message.starts_with("task-conflict: ") || message.ends_with(" (conflict)")
+}
+
+fn reload_after_conflict<C: StoreClient + ?Sized>(
+    client: &C,
+    cache: &mut Cache,
+    id: u64,
+    task_id: &str,
+    refusal: &str,
+) -> Response {
+    let task = match fetch_stored(client, task_id) {
+        Ok(task) => task,
+        Err(error) => {
+            return Response::Failed {
+                id,
+                message: format!("{refusal}; reload failed: {error}"),
+                snapshot: cache.clone(),
+                reloaded: None,
+            };
+        }
+    };
+    let mut message = format!("{refusal}; reloaded from the store");
+    if let Err(error) = cache.reload(task.clone()) {
+        message.push_str(&format!("; cache refresh failed: {error}"));
+    }
+    let events = client
+        .events(task_id)
+        .unwrap_or_else(|_| TaskEvents { events: Vec::new() });
+    Response::Failed {
+        id,
+        message,
+        snapshot: cache.clone(),
+        reloaded: Some(StoredView { task, events }),
+    }
 }
 
 fn refresh<C: StoreClient + ?Sized>(
@@ -597,7 +621,6 @@ fn load_view<C: StoreClient + ?Sized>(
 
 fn write<C: StoreClient + ?Sized>(
     client: &C,
-    root: &Path,
     config: &Config,
     request: Request,
 ) -> Result<Task, String> {
@@ -617,9 +640,6 @@ fn write<C: StoreClient + ?Sized>(
             !undo,
             config,
         ),
-        Request::Advance { id, version, to } => {
-            advance_stored(client, root, config, &id, version, to)
-        }
         Request::Remark {
             id,
             version,
@@ -676,8 +696,8 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
     use specdev_api::task::{
-        CommentRequest, Kind, ListQuery, MoveRequest, Priority, Risk, SetRequest,
-        Stage, Status, TaskEvent, TaskList, TaskView,
+        CommentRequest, Kind, ListQuery, Priority, Risk, SetRequest, Stage, Status,
+        TaskEvent, TaskList, TaskView,
     };
     use tempfile::TempDir;
 
@@ -826,19 +846,6 @@ mod tests {
                 }
                 json!({ "task": state.task.clone() })
             } else if path
-                == specdev_api::routes::TASK_MOVE.replace("{id}", &state.task.id)
-            {
-                let request: MoveRequest = serde_json::from_value(body).unwrap();
-                let from = Position {
-                    status: state.task.status,
-                    stage: state.task.stage,
-                };
-                state.task.version = request.version + 1;
-                state.task.updated += 1;
-                state.task.status = request.status;
-                state.task.stage = request.stage;
-                json!({ "task": state.task.clone(), "from": from.to_string() })
-            } else if path
                 == specdev_api::routes::TASK_COMMENT.replace("{id}", &state.task.id)
             {
                 let request: CommentRequest = serde_json::from_value(body).unwrap();
@@ -865,6 +872,7 @@ mod tests {
         Task {
             id: "k7f3".into(),
             project: "p".into(),
+            slug: None,
             title: "Stored task".into(),
             kind: Kind::Feature,
             status: Status::InProgress,
@@ -902,12 +910,8 @@ mod tests {
             crate::calllog::project(dir.path()),
             &dir.path().join("cache"),
         );
-        let worker = StoreWorker::spawn(
-            dir.path().to_path_buf(),
-            Config::default(),
-            cache,
-            Ok(store.clone()),
-        );
+        let worker =
+            StoreWorker::spawn(Config::default(), cache, Ok(store.clone()));
         (dir, worker)
     }
 
@@ -943,31 +947,6 @@ mod tests {
         assert!(open.task.body.contains("- [x] one"));
         assert_eq!(open.task.version, 2);
         assert_eq!(snapshot.tasks, vec![open.task.clone()]);
-    }
-
-    #[test]
-    fn a_refused_gate_comes_back_as_a_message_without_a_move() {
-        let store = FakeStore::new(task());
-        let (_dir, mut worker) = worker(&store);
-        worker
-            .send(Request::Advance {
-                id: "k7f3".into(),
-                version: 1,
-                to: None,
-            })
-            .unwrap();
-        let Response::Failed {
-            message, snapshot, ..
-        } = wait(&mut worker)
-        else {
-            panic!("gate refusal did not fail");
-        };
-        assert!(snapshot.tasks.is_empty(), "a gate refusal sends no move");
-        assert!(
-            message.contains("2 of 2 `## Plan` items unticked"),
-            "{message}"
-        );
-        assert!(store.state.lock().unwrap().posts.is_empty());
     }
 
     #[test]

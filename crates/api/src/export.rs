@@ -164,6 +164,7 @@ mod tests {
         let task = Task {
             id: "a234".into(),
             project: "project-one".into(),
+            slug: Some("portable-task".into()),
             title: "Portable".into(),
             kind: Kind::Feature,
             status: Status::InProgress,
@@ -261,6 +262,7 @@ mod tests {
         let json = serde_json::to_value(&export).unwrap();
         assert_eq!(json["projects"][0]["tasks"][0]["key"], "generated-task-key");
         assert_eq!(json["projects"][0]["tasks"][0]["id"], "a234");
+        assert_eq!(json["projects"][0]["tasks"][0]["slug"], "portable-task");
         assert_eq!(
             json["projects"][0]["task_events"][0]["task"],
             "generated-task-key"

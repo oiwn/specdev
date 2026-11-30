@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use specdev_api::routes::StoreHealth;
+use specdev_api::routes::{StoreAuthLevel, StoreHealth, StoreIdentity};
 use surrealdb::Surreal;
 use surrealdb::engine::any::{Any, connect};
 use surrealdb::opt::auth::{Database as DatabaseAuth, Namespace, Root};
@@ -127,8 +127,16 @@ impl Database {
         matches!(self.configuration, Configuration::Ready(_))
     }
 
+    /// The store's non-secret identity, without a connection or probe.
+    pub fn identity(&self) -> Option<StoreIdentity> {
+        match &self.configuration {
+            Configuration::Ready(settings) => Some(settings.identity()),
+            Configuration::Missing | Configuration::Invalid(_) => None,
+        }
+    }
+
     /// The connected client for store operations, connecting on first use.
-    /// A failed connection is an error with the password redacted; nothing
+    /// A failed connection is an error with credentials redacted; nothing
     /// is cached, so the next call retries. Call [`Self::disconnect`] when
     /// an operation fails, so a stale session is dropped too.
     pub async fn client(&self) -> Result<Surreal<Any>, ClientError> {
@@ -148,9 +156,9 @@ impl Database {
                 *cached = Some(db.clone());
                 Ok(db)
             }
-            Ok(Err(error)) => Err(ClientError::Message(redact(
+            Ok(Err(error)) => Err(ClientError::Message(redact_error(
                 &error.to_string(),
-                &settings.password,
+                settings,
             ))),
             Err(_) => Err(ClientError::Message(format!(
                 "database did not answer within {} s",
@@ -304,14 +312,21 @@ impl Database {
         .await;
 
         match probe {
-            Ok(Ok((version, round_trip_ms))) => StoreHealth::Connected {
-                version,
-                round_trip_ms,
-            },
+            Ok(Ok((version, round_trip_ms))) => {
+                let identity = settings.identity();
+                StoreHealth::Connected {
+                    endpoint: identity.endpoint,
+                    namespace: identity.namespace,
+                    database: identity.database,
+                    auth_level: identity.auth_level,
+                    version,
+                    round_trip_ms,
+                }
+            }
             Ok(Err(error)) => {
                 *cached = None;
                 StoreHealth::Error {
-                    message: redact(&error.to_string(), &settings.password),
+                    message: redact_error(&error.to_string(), settings),
                 }
             }
             Err(_) => {
@@ -435,6 +450,19 @@ fn jitter_ms(span: u64) -> u64 {
 }
 
 impl Settings {
+    fn identity(&self) -> StoreIdentity {
+        StoreIdentity {
+            endpoint: sanitize_endpoint(&self.host),
+            namespace: self.namespace.clone(),
+            database: self.database.clone(),
+            auth_level: match self.auth_level {
+                AuthLevel::Root => StoreAuthLevel::Root,
+                AuthLevel::Namespace => StoreAuthLevel::Namespace,
+                AuthLevel::Database => StoreAuthLevel::Database,
+            },
+        }
+    }
+
     fn from_env() -> Result<Option<Self>, String> {
         let value = |name| std::env::var(name).ok();
         Self::from_values(
@@ -535,12 +563,37 @@ async fn connect_to(settings: &Settings) -> surrealdb::Result<Surreal<Any>> {
     Ok(db)
 }
 
-fn redact(message: &str, password: &str) -> String {
-    if password.is_empty() {
-        message.to_string()
+/// Keep only the URL scheme and authority, and remove any user info. The
+/// connection settings still require `ws://` or `wss://`, but accepting a bare
+/// host here keeps this sanitizer safe for every value it may be given.
+fn sanitize_endpoint(host: &str) -> String {
+    let (scheme, rest) = match host.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => ("", host),
+    };
+    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_len];
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if scheme.is_empty() {
+        authority.to_string()
     } else {
-        message.replace(password, "[redacted]")
+        format!("{scheme}://{authority}")
     }
+}
+
+fn redact_error(message: &str, settings: &Settings) -> String {
+    let endpoint = sanitize_endpoint(&settings.host);
+    let message = message.replace(&settings.host, &endpoint);
+    let mut secrets = [settings.username.as_str(), settings.password.as_str()];
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .fold(message, |message, secret| {
+            message.replace(secret, "[redacted]")
+        })
 }
 
 #[cfg(test)]
@@ -739,6 +792,43 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_identity_omits_credentials_paths_and_queries() {
+        for (host, expected) in [
+            (
+                "ws://alice:secret@db.example:8000/rpc?token=secret#fragment",
+                "ws://db.example:8000",
+            ),
+            ("wss://db.example:443/rpc", "wss://db.example:443"),
+            ("ws://db.example:8000?token=secret", "ws://db.example:8000"),
+            ("db.example:8000", "db.example:8000"),
+        ] {
+            assert_eq!(sanitize_endpoint(host), expected, "{host}");
+        }
+
+        let mut settings = settings();
+        settings.host = "ws://alice:secret@db.example:8000/rpc?token=secret".into();
+        settings.namespace = "specdev".into();
+        settings.database = "tasks".into();
+        let identity = settings.identity();
+        assert_eq!(identity.endpoint, "ws://db.example:8000");
+        assert_eq!(identity.namespace, "specdev");
+        assert_eq!(identity.database, "tasks");
+        assert_eq!(identity.auth_level, StoreAuthLevel::Root);
+        let json = serde_json::to_string(&StoreHealth::Connected {
+            endpoint: identity.endpoint,
+            namespace: identity.namespace,
+            database: identity.database,
+            auth_level: identity.auth_level,
+            version: "4.0.1".into(),
+            round_trip_ms: 1.0,
+        })
+        .unwrap();
+        assert!(!json.contains("alice"), "{json}");
+        assert!(!json.contains("secret"), "{json}");
+        assert!(!json.contains("/rpc"), "{json}");
+    }
+
+    #[test]
     fn missing_settings_are_unconfigured() {
         assert!(matches!(
             Settings::from_values(None, None, None, None, None, None),
@@ -760,10 +850,10 @@ mod tests {
     #[test]
     fn auth_level_defaults_to_root_and_rejects_unknown_values() {
         assert_eq!(settings().auth_level, AuthLevel::Root);
-        for (value, expected) in [
-            ("root", AuthLevel::Root),
-            ("namespace", AuthLevel::Namespace),
-            ("database", AuthLevel::Database),
+        for (value, expected, wire) in [
+            ("root", AuthLevel::Root, StoreAuthLevel::Root),
+            ("namespace", AuthLevel::Namespace, StoreAuthLevel::Namespace),
+            ("database", AuthLevel::Database, StoreAuthLevel::Database),
         ] {
             let parsed = Settings::from_values(
                 Some("wss://db.example".into()),
@@ -776,6 +866,7 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(parsed.auth_level, expected);
+            assert_eq!(parsed.identity().auth_level, wire);
         }
         assert!(
             Settings::from_values(
@@ -874,7 +965,7 @@ mod tests {
                 health,
                 StoreHealth::Connected {
                     ref version,
-                    round_trip_ms: _
+                    ..
                 } if version.starts_with('4')
             ),
             "{health:?}"
@@ -882,9 +973,18 @@ mod tests {
     }
 
     #[test]
-    fn errors_redact_the_password() {
-        assert_eq!(redact("bad secret", "secret"), "bad [redacted]");
-        assert_eq!(redact("bad secret", ""), "bad secret");
+    fn errors_redact_credentials_and_sanitize_the_endpoint() {
+        let mut settings = settings();
+        settings.host = "ws://alice:secret@db.example:8000/rpc?token=secret".into();
+        settings.username = "alice".into();
+        settings.password = "secret".into();
+        assert_eq!(
+            redact_error(
+                "connecting to ws://alice:secret@db.example:8000/rpc?token=secret failed for alice with secret",
+                &settings,
+            ),
+            "connecting to ws://db.example:8000 failed for [redacted] with [redacted]"
+        );
     }
 
     #[tokio::test]
