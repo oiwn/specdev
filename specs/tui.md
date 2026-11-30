@@ -5,7 +5,8 @@ The operator's window into a project: read specs, tracks and stored tasks; answe
 ## Layout
 
 - **Files pane** (left): three groups, `tracks`, `tasks`, `specs`. Moving the cursor previews the entry at once.
-- **Task rows:** `● <id> <slug>`. The dot's color is the status: draft gray, ready blue, in-progress yellow (with a dim stage letter: i, v, r, f), approval magenta, blocked red. Open tasks come first, grouped by status, newest first; done and dropped tasks sit under a dim `done` heading.
+- **Task rows:** `● <id> <slug>`. The dot's color is the status: draft gray, ready blue, in-progress yellow (with a dim stage letter: i, v, r, f), approval magenta, blocked red. Open tasks come first, grouped by status, newest first; done and dropped tasks sit under a foldable `done` row.
+- **Folders:** specs in subfolders of `specs/` sit under fold rows (`▸ crawlers  12` folded with its file count, `▾ crawlers` open); files inside show their stem, indented by depth. Top-level files come first, then folders. Folders and `done` start folded; the folder holding the cursor's file opens. Fold state lasts for the session.
 - **View pane** (right): the selected file or task as blocks (headings, paragraphs, lists, code). A stored task adds a header (title; `id · slug · status · kind · priority · version`; what it waits for; Plan and Acceptance progress) and a timeline at the end (the last few events, older ones counted).
 - **Status bar:** the hint line for the current mode, then notices: `saving N…`, `saved`, a refusal, `stale` when the store is unreachable.
 - **Help:** `?`.
@@ -32,6 +33,7 @@ The operator's window into a project: read specs, tracks and stored tasks; answe
 - `↑`/`↓` or `j`/`k`: move; the view previews the entry.
 - `[` / `]`: previous / next group; `r` / `s`: jump to tracks / specs.
 - `→`, `l`, Enter or `g`: focus the view.
+- On a fold row (a folder or `done`): Enter, `→`, `l` or Space opens or closes it; `←`/`h` closes it. `←`/`h` on a file inside a folder moves to the folder's row.
 
 **View, block mode**
 - `↑`/`↓` or `j`/`k`: move block by block; the view keeps one item of margin above and below the selection.
@@ -62,12 +64,11 @@ The operator's window into a project: read specs, tracks and stored tasks; answe
 
 - **Add a task** from the tasks pane (`specs/ideas.md`, 2026-11-30).
 - **A key that jumps to tasks**, like `r` and `s`; today only `[`/`]` reach the group.
-- **Filter or fold the `done` group** when it grows long; search across tasks.
+- **Search** across tasks and files.
 - **Multi-line remarks** (`ctrl+j` for a new line, bullets; `specs/ideas.md`, comments editor).
 - **A dashboard** of what waits for the operator across projects.
 
 ## Open questions
 
 - Should Space also tick checkboxes in Markdown files, or stay stored-task only?
-- Does the `done` group need a cap (for example the last 10, with a count of the rest)?
 - Should accepting a result have a TUI step after all (the operator presses a key, the agent is told), or stay words-only?

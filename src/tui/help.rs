@@ -36,6 +36,12 @@ impl HelpPopup {
             Line::raw("  → or l     files → view → list items (> also steps in)"),
             Line::raw("  ← or h     list items → view → files (< also steps out)"),
             Line::raw(
+                "  Enter/→    folder or done row: open or close it (space too)",
+            ),
+            Line::raw(
+                "  ← or h     closes an open fold row · a file goes up to its folder",
+            ),
+            Line::raw(
                 "  [ / ]      previous / next group (tracks / tasks / specs)",
             ),
             Line::raw(
@@ -181,6 +187,8 @@ mod tests {
             "PgUp/PgDn  page the files or the view",
             "→ or l     files → view → list items (> also steps in)",
             "← or h     list items → view → files (< also steps out)",
+            "Enter/→    folder or done row: open or close it (space too)",
+            "← or h     closes an open fold row · a file goes up to its folder",
             "[ / ]      previous / next group (tracks / tasks / specs)",
             "Enter/g    focus view (files) · Enter acts on the view thread",
             "Enter/e    reword an open ^^^ · follow up after &&& · add if none",

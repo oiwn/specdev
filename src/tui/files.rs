@@ -1,9 +1,12 @@
 //! The files pane: the grouped list of spec files. Owner: coder (task 0048).
 //!
-//! The pane owns its rows, its cursor, and the row count of
-//! its last draw (what PageUp/PageDown move by). The model pushes the
-//! browser to it with `set_browser` and applies the `Msg`s its keys return;
-//! a cursor that lands on another file asks for a preview.
+//! The pane owns its rows, its cursor, which folds are open, and the row
+//! count of its last draw (what PageUp/PageDown move by). The model pushes
+//! the browser to it with `set_browser` and applies the `Msg`s its keys
+//! return; a cursor that lands on another file asks for a preview, one on
+//! a fold row leaves the view as it is.
+
+use std::collections::HashSet;
 
 use tuirealm::command::{Cmd, CmdResult};
 use tuirealm::component::{AppComponent, Component};
@@ -23,13 +26,19 @@ use super::browser::{Browser, FlatItem, Group, Heading};
 use super::theme::Theme;
 
 const SCROLL_MARGIN: usize = 2;
+/// Columns of indent per folder.
+const INDENT: usize = 2;
 
 pub struct FilesPane {
     props: Props,
     theme: Theme,
-    /// Rows in display order: a group header, then its files.
+    /// Every row in display order, folders open or not.
+    all: Vec<FlatItem>,
+    /// The rows on screen: `all` without what the folded rows hide.
     items: Vec<FlatItem>,
-    /// The file under the cursor.
+    /// The fold rows the operator opened, by key; every other fold is folded.
+    opened: HashSet<String>,
+    /// The cursor: a row of `items`.
     sel: usize,
     /// Visible rows of the pane, from the last draw; PageUp/PageDown move by
     /// these.
@@ -41,7 +50,9 @@ impl FilesPane {
         Self {
             props: Props::default(),
             theme,
+            all: Vec::new(),
             items: Vec::new(),
+            opened: HashSet::new(),
             sel: 0,
             rows: 0,
         }
@@ -56,45 +67,118 @@ impl FilesPane {
     }
 
     /// The rows to show, from the browser (at start and after a directory
-    /// changed). The cursor stays on the same file, else on the
-    /// nearest file before it; a cursor that had to move asks for a preview.
+    /// changed). Folds keep their state: one seen for the first time is
+    /// folded, one the operator opened stays open. The cursor stays on its
+    /// row, or on its file: folds hiding that file open. A file that is gone
+    /// leaves the cursor on the nearest row of its group or an earlier one,
+    /// which asks for a preview. At the start the cursor is on the first
+    /// file, whatever folds hide it open.
     pub fn set_browser(&mut self, browser: &Browser) -> Option<Msg> {
-        let current = self
-            .items
-            .get(self.sel)
-            .and_then(|i| i.entry.as_ref())
-            .map(|e| (e.path.clone(), e.group));
-        self.items = browser.flat();
-        let same = current.as_ref().and_then(|(path, _)| {
-            self.items
-                .iter()
-                .position(|i| i.entry.as_ref().is_some_and(|e| &e.path == path))
+        let before = self.items.get(self.sel).cloned();
+        self.all = browser.flat();
+        // A fold the list lost starts over when it returns.
+        let all = &self.all;
+        self.opened.retain(|key| {
+            all.iter()
+                .any(|row| row.fold().is_some_and(|fold| &fold.key == key))
         });
-        let fallback = || {
-            let group = current.as_ref().map(|(_, g)| *g);
-            let before = self.items.iter().rposition(|i| {
-                i.entry.is_some() && group.is_some_and(|g| i.group <= g)
-            });
-            before.or_else(|| self.items.iter().position(|i| i.entry.is_some()))
+        self.recompute();
+        let found = |rows: &[FlatItem]| {
+            before
+                .as_ref()
+                .and_then(|row| rows.iter().position(|other| other.same_as(row)))
         };
-        match same.or_else(fallback) {
-            Some(i) if same.is_some() => self.sel = i,
+        if let Some(i) = found(&self.items) {
+            self.sel = i;
+            return None;
+        }
+        if let Some(at) = found(&self.all) {
+            self.open_down_to(at);
+            self.sel = found(&self.items).unwrap_or(self.sel);
+            return None;
+        }
+        let Some(before) = before else {
+            // The start, or a list that was empty: the first file.
+            return match self.all.iter().position(FlatItem::is_file) {
+                Some(at) => {
+                    self.open_down_to(at);
+                    self.sel =
+                        self.items.iter().position(FlatItem::is_file).unwrap_or(0);
+                    self.preview()
+                }
+                None => {
+                    self.sel = 0;
+                    None
+                }
+            };
+        };
+        // Gone: the nearest row of its group or an earlier one, else the first row.
+        let near = self
+            .items
+            .iter()
+            .rposition(|row| row.selectable() && row.group <= before.group)
+            .or_else(|| self.items.iter().position(FlatItem::selectable));
+        match near {
             Some(i) => {
                 self.sel = i;
-                return self.preview();
+                self.preview()
             }
-            None => self.sel = 0,
+            None => {
+                self.sel = 0;
+                None
+            }
         }
-        None
     }
 
-    /// `r`/`t`/`s`: cursor to the first file of the group, or a notice when
-    /// the project has none.
+    /// The rows on screen: whatever sits under a folded row goes with it.
+    fn recompute(&mut self) {
+        // The folds that are open, and on screen themselves.
+        let mut open: HashSet<&str> = HashSet::new();
+        self.items = self
+            .all
+            .iter()
+            .filter(|row| {
+                let shown = row
+                    .inside
+                    .as_ref()
+                    .is_none_or(|inside| open.contains(inside.as_str()));
+                if shown
+                    && let Some(fold) = row.fold()
+                    && self.opened.contains(&fold.key)
+                {
+                    open.insert(fold.key.as_str());
+                }
+                shown
+            })
+            .cloned()
+            .collect();
+    }
+
+    /// Open every fold on the way down to the row at `at` of `all`, so that
+    /// the row is on screen.
+    fn open_down_to(&mut self, at: usize) {
+        let mut inside = self.all[at].inside.clone();
+        while let Some(key) = inside {
+            self.opened.insert(key.clone());
+            inside = self.fold_row(&key).and_then(|row| row.inside.clone());
+        }
+        self.recompute();
+    }
+
+    /// The fold row with this key, in `all`.
+    fn fold_row(&self, key: &str) -> Option<&FlatItem> {
+        self.all
+            .iter()
+            .find(|row| row.fold().is_some_and(|fold| fold.key == key))
+    }
+
+    /// `r`/`s`: cursor to the first row of the group, a file or a fold row,
+    /// or a notice when the project has none.
     pub fn jump_to(&mut self, group: Group) -> Option<Msg> {
         match self
             .items
             .iter()
-            .position(|i| i.group == group && i.entry.is_some())
+            .position(|i| i.group == group && i.selectable())
         {
             Some(i) => {
                 self.sel = i;
@@ -104,9 +188,9 @@ impl FilesPane {
         }
     }
 
-    /// `[`/`]`: first file of the previous/next group in display order
+    /// `[`/`]`: first row of the previous/next group in display order
     /// (tracks, tasks, specs). Groups are contiguous in `flat()`: the
-    /// first entry of each is its start.
+    /// first row the cursor may stop on is its start.
     pub fn jump_group(&mut self, delta: i32) -> Option<Msg> {
         let current = self
             .items
@@ -115,7 +199,7 @@ impl FilesPane {
             .or_else(|| self.items.first().map(|i| i.group))?;
         let mut starts: Vec<(Group, usize)> = Vec::new();
         for (i, item) in self.items.iter().enumerate() {
-            if item.entry.is_some()
+            if item.selectable()
                 && starts.last().is_none_or(|(g, _)| *g != item.group)
             {
                 starts.push((item.group, i));
@@ -130,21 +214,36 @@ impl FilesPane {
         self.preview()
     }
 
-    /// Wide enough for the longest visible row, never more than a quarter of
+    /// Wide enough for the longest row there is, folded or not, so that a
+    /// fold opening never moves the document; never more than a quarter of
     /// the screen: the document is what's being read.
     pub fn width(&self, total: u16) -> u16 {
         let longest = self
-            .items
+            .all
             .iter()
-            .filter_map(|i| i.entry.as_ref())
-            .map(|e| {
-                let stage = stage_letter(e.status.as_deref()).map_or(0, |_| 2);
-                // Stored rows add a dot and space, the id, and an optional stage.
-                let dot = e.status.as_ref().map_or(0, |_| 2);
-                let id = e.task_id.as_deref().map_or(0, |id| {
-                    id.chars().count() + usize::from(!e.label.is_empty())
-                });
-                e.label.chars().count() + id + dot + stage
+            .filter_map(|row| {
+                let indent = INDENT * row.depth;
+                if let Some(entry) = &row.entry {
+                    let stage =
+                        stage_letter(entry.status.as_deref()).map_or(0, |_| 2);
+                    // Stored rows add a dot and space, the id, and an optional stage.
+                    let dot = entry.status.as_ref().map_or(0, |_| 2);
+                    let id = entry.task_id.as_deref().map_or(0, |id| {
+                        id.chars().count() + usize::from(!entry.label.is_empty())
+                    });
+                    return Some(
+                        indent + entry.label.chars().count() + id + dot + stage,
+                    );
+                }
+                // A fold row at its widest: the arrow and a space, the name,
+                // two spaces, the count.
+                let fold = row.fold()?;
+                Some(
+                    indent
+                        + format!("▸ {}  {}", fold.name, fold.count)
+                            .chars()
+                            .count(),
+                )
             })
             .max()
             .unwrap_or(0);
@@ -157,7 +256,8 @@ impl FilesPane {
         format!("── {} ", group.title())
     }
 
-    /// The file under the cursor is always the one shown.
+    /// The file under the cursor is always the one shown; on a fold row
+    /// the view keeps what it has.
     fn preview(&self) -> Option<Msg> {
         self.items
             .get(self.sel)
@@ -176,14 +276,14 @@ impl FilesPane {
             if !(0..len).contains(&i) {
                 return None;
             }
-            if self.items[i as usize].entry.is_some() {
+            if self.items[i as usize].selectable() {
                 self.sel = i as usize;
                 return self.preview();
             }
         }
     }
 
-    /// PageUp/PageDown: one page of files, using the row count of the last
+    /// PageUp/PageDown: one page of rows, using the row count of the last
     /// draw. Before any draw it is a single step.
     fn page(&mut self, delta: i32) -> Option<Msg> {
         let len = self.items.len() as i32;
@@ -192,17 +292,23 @@ impl FilesPane {
         }
         let target =
             (self.sel as i32 + delta * self.rows as i32).clamp(0, len - 1) as usize;
-        // Land on a file: onward past headers, else back toward the cursor.
-        let file = |i: &usize| self.items[*i].entry.is_some();
+        // Land on a row the cursor may stop on: onward past headings, else
+        // back toward the cursor.
         let found = if delta > 0 {
             (target..self.items.len())
-                .find(file)
-                .or_else(|| (self.sel..target).rev().find(file))
+                .find(|i| self.items[*i].selectable())
+                .or_else(|| {
+                    (self.sel..target)
+                        .rev()
+                        .find(|i| self.items[*i].selectable())
+                })
         } else {
             (0..=target)
                 .rev()
-                .find(file)
-                .or_else(|| (target..self.sel).find(file))
+                .find(|i| self.items[*i].selectable())
+                .or_else(|| {
+                    (target..self.sel).find(|i| self.items[*i].selectable())
+                })
         };
         match found {
             Some(i) if i != self.sel => {
@@ -211,6 +317,47 @@ impl FilesPane {
             }
             _ => None,
         }
+    }
+
+    /// Whether the cursor is on a fold row.
+    fn on_fold(&self) -> bool {
+        self.items
+            .get(self.sel)
+            .is_some_and(|row| row.fold().is_some())
+    }
+
+    /// Enter, `→`, `l` or Space on a fold row: open or close it. The cursor
+    /// stays on the row and the view keeps its file.
+    fn toggle(&mut self) -> Option<Msg> {
+        let key = self
+            .items
+            .get(self.sel)
+            .and_then(|row| row.fold())
+            .map(|fold| fold.key.clone())?;
+        if !self.opened.remove(&key) {
+            self.opened.insert(key);
+        }
+        self.recompute();
+        None
+    }
+
+    /// `←`/`h`: an open fold row closes; a file inside a folder goes up to
+    /// the folder's row. A folded row, or a file at the top, stays.
+    fn leave(&mut self) -> Option<Msg> {
+        let row = self.items.get(self.sel)?;
+        if let Some(fold) = row.fold() {
+            if self.opened.remove(&fold.key) {
+                self.recompute();
+            }
+        } else if let Some(key) = &row.inside
+            && let Some(i) = self
+                .items
+                .iter()
+                .position(|row| row.fold().is_some_and(|fold| &fold.key == key))
+        {
+            self.sel = i;
+        }
+        None
     }
 }
 
@@ -221,71 +368,92 @@ impl Component for FilesPane {
         let block = pane_block(" files ", active, theme);
         let row_width = block.inner(area).width as usize;
         let mut rows: Vec<ListItem> = Vec::new();
-        let mut file_rows = Vec::new();
-        // Spacer rows shift display rows away from `items` indices.
+        // Rows the cursor may sit on, and the one it is on, as display rows:
+        // spacer rows shift these away from `items` indices.
+        let mut cursor_rows = Vec::new();
         let mut selected_row = None;
         let mut last_group: Option<Group> = None;
         for (i, item) in self.items.iter().enumerate() {
-            match &item.entry {
-                None => match item.heading {
-                    Some(Heading::Done) => {
-                        rows.push(ListItem::new(Line::styled(
-                            "   done",
-                            theme.muted.dim(),
-                        )));
+            let selected = i == self.sel;
+            let indent = " ".repeat(INDENT * item.depth);
+            match item.heading.as_ref() {
+                Some(Heading::Group) => {
+                    if last_group.is_some() {
+                        rows.push(ListItem::new(""));
                     }
-                    Some(Heading::Group) => {
-                        if last_group.is_some() {
-                            rows.push(ListItem::new(""));
-                        }
-                        rows.push(ListItem::new(Line::styled(
-                            self.group_header(item.group),
-                            theme.heading,
-                        )));
-                        last_group = Some(item.group);
-                    }
-                    None => {}
-                },
-                Some(entry) => {
-                    let selected = i == self.sel;
-                    file_rows.push(rows.len());
+                    rows.push(ListItem::new(Line::styled(
+                        self.group_header(item.group),
+                        theme.heading,
+                    )));
+                    last_group = Some(item.group);
+                }
+                Some(Heading::Folder(fold) | Heading::Done(fold)) => {
+                    // `done` keeps the muted look of the heading it was.
+                    let rest = if matches!(item.heading, Some(Heading::Done(_))) {
+                        theme.muted.dim()
+                    } else {
+                        Style::new()
+                    };
+                    let look = Look::new(theme, selected, active, rest);
+                    cursor_rows.push(rows.len());
                     if selected {
                         selected_row = Some(rows.len());
                     }
-                    let pointer = if selected { "▶ " } else { "  " };
-                    let style = if selected && active {
-                        theme.selection_bar
-                    } else if entry.read_only {
+                    let folded = !self.opened.contains(&fold.key);
+                    let arrow = if folded { "▸" } else { "▾" };
+                    let mut line = vec![
+                        Span::styled(look.pointer, look.pointer_style),
+                        Span::styled(indent, look.style),
+                        Span::styled(format!("{arrow} {}", fold.name), look.style),
+                    ];
+                    if folded {
+                        let count = format!("  {}", fold.count);
+                        line.push(Span::styled(
+                            count,
+                            look.accent(theme, theme.muted.dim()),
+                        ));
+                    }
+                    rows.push(ListItem::new(Line::from(line)));
+                }
+                None => {
+                    let Some(entry) = &item.entry else {
+                        continue;
+                    };
+                    let rest = if entry.read_only {
                         theme.muted
                     } else {
                         Style::new()
                     };
-                    let pointer_style = if selected && !active {
-                        theme.selection
-                    } else {
-                        style
-                    };
-                    let accent = |span: Style| {
-                        if selected && active {
-                            theme.selection_bar.bg.map_or(span, |bg| span.bg(bg))
-                        } else {
-                            span
-                        }
-                    };
-                    let mut line = vec![Span::styled(pointer, pointer_style)];
+                    let look = Look::new(theme, selected, active, rest);
+                    cursor_rows.push(rows.len());
+                    if selected {
+                        selected_row = Some(rows.len());
+                    }
+                    let style = look.style;
+                    let mut line = vec![
+                        Span::styled(look.pointer, look.pointer_style),
+                        Span::styled(indent, style),
+                    ];
                     if entry.status.is_some() {
                         line.push(Span::styled(
                             "●",
-                            accent(status_style(theme, entry.status.as_deref())),
+                            look.accent(
+                                theme,
+                                status_style(theme, entry.status.as_deref()),
+                            ),
                         ));
                         line.push(Span::styled(" ", style));
                     }
                     if let Some(id) = &entry.task_id {
-                        line.push(Span::styled(id.clone(), accent(theme.muted)));
+                        line.push(Span::styled(
+                            id.clone(),
+                            look.accent(theme, theme.muted),
+                        ));
                         if !entry.label.is_empty() {
                             line.push(Span::styled(" ", style));
                             let stage = stage_letter(entry.status.as_deref());
-                            let fixed = pointer.chars().count()
+                            let fixed = look.pointer.chars().count()
+                                + INDENT * item.depth
                                 + 2
                                 + id.chars().count()
                                 + 1
@@ -303,7 +471,7 @@ impl Component for FilesPane {
                         line.push(Span::styled(" ", style));
                         line.push(Span::styled(
                             letter.to_string(),
-                            accent(theme.muted.dim()),
+                            look.accent(theme, theme.muted.dim()),
                         ));
                     }
                     rows.push(ListItem::new(Line::from(line)));
@@ -322,13 +490,13 @@ impl Component for FilesPane {
             let mut below = selected
                 .saturating_add(SCROLL_MARGIN + 1)
                 .saturating_sub(height);
-            if let Some(at) = file_rows.iter().position(|&row| row == selected) {
+            if let Some(at) = cursor_rows.iter().position(|&row| row == selected) {
                 if let Some(&previous) =
-                    at.checked_sub(1).and_then(|i| file_rows.get(i))
+                    at.checked_sub(1).and_then(|i| cursor_rows.get(i))
                 {
                     above = above.min(previous);
                 }
-                if let Some(&next) = file_rows.get(at + 1) {
+                if let Some(&next) = cursor_rows.get(at + 1) {
                     below =
                         below.max(next.saturating_add(1).saturating_sub(height));
                 }
@@ -381,6 +549,10 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             Key::Down | Key::Char('j') => self.move_selection(1),
             Key::PageUp => self.page(-1),
             Key::PageDown => self.page(1),
+            Key::Char(' ') => self.toggle(),
+            Key::Right | Key::Char('l') | Key::Enter if self.on_fold() => {
+                self.toggle()
+            }
             // The model focuses the view only when a file is open.
             Key::Right | Key::Char('l') | Key::Enter | Key::Char('g') => {
                 Some(Msg::FocusView)
@@ -388,9 +560,49 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             Key::Char('c') => Some(Msg::ComposeCursor),
             Key::Char('e') => Some(Msg::EditCursor),
             Key::Char('a') => Some(Msg::CommentTask),
-            // `>` and `<` act on list items in the view; ← has nowhere left to go.
-            Key::Char('>') | Key::Char('<') | Key::Left | Key::Char('h') => None,
+            // `>` and `<` act on list items in the view.
+            Key::Char('>') | Key::Char('<') => None,
+            Key::Left | Key::Char('h') => self.leave(),
             _ => None,
+        }
+    }
+}
+
+/// How a row the cursor may sit on is drawn.
+struct Look {
+    pointer: &'static str,
+    pointer_style: Style,
+    /// The row's text: the selection bar when the cursor is on it and the
+    /// pane has the focus, else the row's own style.
+    style: Style,
+    bar: bool,
+}
+
+impl Look {
+    fn new(theme: &Theme, selected: bool, active: bool, rest: Style) -> Self {
+        let style = if selected && active {
+            theme.selection_bar
+        } else {
+            rest
+        };
+        Self {
+            pointer: if selected { "▶ " } else { "  " },
+            pointer_style: if selected && !active {
+                theme.selection
+            } else {
+                style
+            },
+            style,
+            bar: selected && active,
+        }
+    }
+
+    /// A span that keeps its own color on the bar.
+    fn accent(&self, theme: &Theme, span: Style) -> Style {
+        if self.bar {
+            theme.selection_bar.bg.map_or(span, |bg| span.bg(bg))
+        } else {
+            span
         }
     }
 }
@@ -448,12 +660,20 @@ mod tests {
     use tuirealm::ratatui::buffer::Buffer;
     use tuirealm::ratatui::style::Modifier;
 
+    /// A file of a group. A label with a `/` is a nested spec
+    /// (`crawlers/bpjph`): its folders, then its own name.
     fn file(group: Group, label: &str) -> Entry {
+        let (folders, name) = label.rsplit_once('/').unwrap_or(("", label));
         Entry {
             path: PathBuf::from(format!("specs/{label}.md")),
-            label: label.to_string(),
+            label: name.to_string(),
             task_id: None,
             group,
+            folders: folders
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect(),
             status: None,
             read_only: group == Group::Tasks,
         }
@@ -466,6 +686,7 @@ mod tests {
             label: String::new(),
             task_id: Some(id.to_string()),
             group: Group::Tasks,
+            folders: Vec::new(),
             status: Some(status.to_string()),
             read_only: false,
         }
@@ -516,6 +737,35 @@ mod tests {
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
         (buffer, rows)
+    }
+
+    /// The pane on these entries with every fold open: the whole list is on
+    /// screen, the cursor where `focused_pane` left it.
+    fn unfolded(entries: Vec<Entry>) -> FilesPane {
+        let mut pane = focused_pane(entries);
+        let folds: Vec<String> = pane
+            .all
+            .iter()
+            .filter_map(|row| row.fold())
+            .map(|fold| fold.key.clone())
+            .collect();
+        pane.opened.extend(folds);
+        pane.recompute();
+        pane
+    }
+
+    /// The pane's rows on a 40 × 12 screen, trailing blanks trimmed.
+    fn text(pane: &mut FilesPane) -> Vec<String> {
+        drawn(pane, 40, 12)
+            .1
+            .iter()
+            .map(|row| row.trim().to_string())
+            .collect()
+    }
+
+    /// Whether the pane shows `needle`.
+    fn shows(pane: &mut FilesPane, needle: &str) -> bool {
+        text(pane).join("\n").contains(needle)
     }
 
     #[test]
@@ -859,7 +1109,7 @@ mod tests {
             task_with_slug("f666", "done", "done"),
             task_with_slug("g777", "dropped", "dropped"),
         ];
-        let mut pane = focused_pane(entries);
+        let mut pane = unfolded(entries);
         let (buffer, rows) = drawn(&mut pane, 80, 16);
         let cases = [
             ("draft", pane.theme.task_draft.fg.unwrap(), false),
@@ -883,6 +1133,7 @@ mod tests {
                 "{name}"
             );
         }
+        // The done row keeps the muted look of the heading it was.
         let heading = rows
             .iter()
             .position(|row| row.contains("done") && !row.contains('●'))
@@ -910,10 +1161,315 @@ mod tests {
     }
 
     #[test]
-    fn nested_spec_labels_fit_the_pane_and_preview_their_full_path() {
-        let pane = focused_pane(specs(&["research/latency"]));
-        assert_eq!(pane.width(200), 5 + "research/latency".len() as u16);
-        assert_eq!(pane.preview(), preview("research/latency"));
+    fn a_folder_starts_folded_with_its_file_count() {
+        let mut pane = focused_pane(vec![
+            file(Group::Specs, "ctx"),
+            file(Group::Specs, "crawlers/one"),
+            file(Group::Specs, "crawlers/sub/deep"),
+            file(Group::Specs, "crawlers/two"),
+        ]);
+        // header, ctx, the folder row: the cursor starts on the top-level file.
+        assert_eq!((pane.sel, pane.preview()), (1, preview("ctx")));
+        let (buffer, rows) = drawn(&mut pane, 40, 8);
+        let screen = rows.join("\n");
+        let row = rows
+            .iter()
+            .position(|r| r.contains("▸ crawlers  3"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        for hidden in ["one", "two", "deep", "sub", "▾"] {
+            assert!(!screen.contains(hidden), "`{hidden}` shows: {rows:#?}");
+        }
+        // The count is muted and dim.
+        let x = column(&rows[row], "3");
+        assert_eq!(buffer[(x, row as u16)].fg, pane.theme.muted.fg.unwrap());
+        assert!(buffer[(x, row as u16)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn enter_space_and_right_open_a_folder_and_close_it_again() {
+        let mut pane = focused_pane(vec![
+            file(Group::Specs, "ctx"),
+            file(Group::Specs, "crawlers/one"),
+            file(Group::Specs, "crawlers/two"),
+        ]);
+        // header, ctx, ▸ crawlers  2
+        assert_eq!(pane.sel, 1);
+        assert_eq!(pane.on(&key(Key::Char(' '))), None, "space on a file");
+        pane.sel = 2;
+        for code in [Key::Enter, Key::Char(' '), Key::Right, Key::Char('l')] {
+            assert_eq!(pane.on(&key(code)), None, "{code:?} opens: no message");
+            assert_eq!(pane.sel, 2, "the cursor stays on the row");
+            let screen = text(&mut pane).join("\n");
+            assert!(screen.contains("▾ crawlers"), "{code:?}: {screen}");
+            assert!(
+                screen.contains("one") && screen.contains("two"),
+                "{code:?}: {screen}"
+            );
+            assert_eq!(pane.on(&key(code)), None, "{code:?} closes: no message");
+            let screen = text(&mut pane).join("\n");
+            assert!(screen.contains("▸ crawlers  2"), "{code:?}: {screen}");
+            assert!(!screen.contains("one"), "{code:?}: {screen}");
+        }
+        // On a file those keys keep their meaning, and `g` still goes to the
+        // view from a fold row.
+        pane.sel = 1;
+        assert_eq!(pane.on(&key(Key::Right)), Some(Msg::FocusView));
+        pane.sel = 2;
+        assert_eq!(pane.on(&key(Key::Char('g'))), Some(Msg::FocusView));
+        assert!(shows(&mut pane, "▸ crawlers  2"), "`g` opened nothing");
+    }
+
+    #[test]
+    fn left_goes_up_to_the_folder_and_closes_an_open_one() {
+        let mut pane = focused_pane(specs(&["crawlers/sub/deep", "crawlers/one"]));
+        // The cursor's file opened its folder on load: header, ▾ crawlers,
+        // one, ▸ sub  1. The subfolder is new: folded.
+        assert_eq!(pane.sel, 2);
+        // Down to the subfolder, open it, down to its file.
+        assert_eq!(
+            pane.on(&key(Key::Down)),
+            None,
+            "a fold row previews nothing"
+        );
+        assert_eq!(pane.sel, 3);
+        assert_eq!(pane.on(&key(Key::Enter)), None);
+        assert_eq!(pane.on(&key(Key::Down)), preview("crawlers/sub/deep"));
+        assert_eq!(pane.sel, 4);
+        // ← from the nested file: up to its folder's row.
+        assert_eq!(pane.on(&key(Key::Left)), None);
+        assert_eq!(pane.sel, 3);
+        // ← on an open fold row closes it; on a folded one, nothing.
+        assert_eq!(pane.on(&key(Key::Char('h'))), None);
+        assert_eq!(pane.sel, 3);
+        assert!(shows(&mut pane, "▸ sub  1") && !shows(&mut pane, "deep"));
+        assert_eq!(pane.on(&key(Key::Left)), None);
+        assert!(shows(&mut pane, "▸ sub  1"));
+        // A file directly in a folder goes up to that folder.
+        assert_eq!(pane.on(&key(Key::Up)), preview("crawlers/one"));
+        assert_eq!(pane.on(&key(Key::Left)), None);
+        assert_eq!(pane.sel, 1);
+        assert_eq!(pane.on(&key(Key::Left)), None);
+        assert!(shows(&mut pane, "▸ crawlers  2"));
+        assert_eq!(pane.sel, 1);
+    }
+
+    #[test]
+    fn the_cursor_opens_the_way_down_to_its_file() {
+        // The only file is deep inside: on load, the way down to it opens.
+        let mut pane = focused_pane(specs(&["crawlers/sub/deep"]));
+        assert_eq!(
+            (pane.sel, pane.preview()),
+            (3, preview("crawlers/sub/deep"))
+        );
+        // Each level indents two columns, after the border and the pointer.
+        let (_, rows) = drawn(&mut pane, 40, 8);
+        let left = (1 + 2) as u16;
+        assert_eq!(column(&rows[2], "▾"), left, "{rows:#?}");
+        assert_eq!(column(&rows[3], "▾"), left + INDENT as u16, "{rows:#?}");
+        assert_eq!(
+            column(&rows[4], "deep"),
+            left + 2 * INDENT as u16,
+            "{rows:#?}"
+        );
+        // The same on a reload that finds the folders folded under the cursor:
+        // they open, and the view is not asked to preview the file again.
+        pane.opened.clear();
+        assert_eq!(
+            pane.set_browser(&Browser::with_entries(specs(&["crawlers/sub/deep"]))),
+            None
+        );
+        assert_eq!(pane.sel, 3);
+        assert!(shows(&mut pane, "  ▾ sub"));
+        // Gone: the cursor falls to the nearest row of the group, a file
+        // here, and previews it.
+        assert_eq!(
+            pane.set_browser(&Browser::with_entries(specs(&[
+                "crawlers/sub/other"
+            ]))),
+            preview("crawlers/sub/other")
+        );
+        assert_eq!(pane.sel, 3);
+        assert_eq!(
+            pane.set_browser(&Browser::with_entries(specs(&["ctx"]))),
+            preview("ctx")
+        );
+        assert_eq!(pane.sel, 1);
+    }
+
+    #[test]
+    fn fold_state_survives_a_reload_and_a_new_folder_starts_folded() {
+        let mut pane = focused_pane(specs(&["crawlers/one"]));
+        // Opened for the cursor's file; the operator closes it.
+        assert_eq!(pane.sel, 2);
+        pane.sel = 1;
+        assert_eq!(pane.on(&key(Key::Enter)), None);
+        assert!(shows(&mut pane, "▸ crawlers  1"));
+        // A reload keeps it closed and the cursor on its row; a folder never
+        // seen before is folded too.
+        assert_eq!(
+            pane.set_browser(&Browser::with_entries(specs(&[
+                "crawlers/one",
+                "crawlers/sub/two",
+                "zeta/three"
+            ]))),
+            None
+        );
+        assert_eq!(pane.sel, 1);
+        let screen = text(&mut pane).join("\n");
+        assert!(
+            screen.contains("▸ crawlers  2") && screen.contains("▸ zeta  1"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("one") && !screen.contains("two"),
+            "{screen}"
+        );
+        // Open it: the subfolder stays folded, and another reload keeps both.
+        assert_eq!(pane.on(&key(Key::Enter)), None);
+        assert_eq!(pane.sel, 1, "the row keeps its place");
+        assert_eq!(
+            pane.set_browser(&Browser::with_entries(specs(&[
+                "crawlers/one",
+                "crawlers/sub/two",
+                "crawlers/sub/four",
+                "zeta/three"
+            ]))),
+            None
+        );
+        let screen = text(&mut pane).join("\n");
+        assert!(
+            screen.contains("▾ crawlers") && screen.contains("one"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("▸ sub  2") && screen.contains("▸ zeta  1"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("two") && !screen.contains("four"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn done_tasks_fold_under_a_done_row() {
+        let entries = vec![
+            task_with_slug("a1", "working", "in-progress/implement"),
+            task_with_slug("d1", "finished", "done"),
+            task_with_slug("d2", "shelved", "dropped"),
+        ];
+        let mut pane = focused_pane(entries.clone());
+        // header, a1, ▸ done  2
+        assert_eq!(pane.sel, 1);
+        let (buffer, rows) = drawn(&mut pane, 40, 8);
+        let done = rows
+            .iter()
+            .position(|r| r.contains("▸ done  2"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(!rows.join("\n").contains("finished"), "{rows:#?}");
+        // Muted, like the heading it was.
+        let x = column(&rows[done], "done");
+        assert_eq!(buffer[(x, done as u16)].fg, pane.theme.muted.fg.unwrap());
+        // The cursor stops on it without a preview; Enter shows the tasks.
+        assert_eq!(pane.on(&key(Key::Down)), None);
+        assert_eq!(pane.sel, 2);
+        assert_eq!(pane.on(&key(Key::Enter)), None);
+        assert!(shows(&mut pane, "▾ done"));
+        assert_eq!(
+            pane.on(&key(Key::Down)),
+            Some(Msg::Preview(PathBuf::from("task:d1")))
+        );
+        // A task refresh keeps it open, and the cursor on its task.
+        assert_eq!(pane.set_browser(&Browser::with_entries(entries)), None);
+        assert_eq!(pane.sel, 3);
+        assert!(shows(&mut pane, "● d1 finished"));
+        // Closed again: the cursor on the row, a refresh keeps it closed.
+        assert_eq!(pane.on(&key(Key::Up)), None);
+        assert_eq!(pane.on(&key(Key::Char('l'))), None);
+        assert_eq!(
+            pane.set_browser(&Browser::with_entries(vec![
+                task_with_slug("a1", "working", "in-progress/implement"),
+                task_with_slug("d1", "finished", "done"),
+                task_with_slug("d2", "shelved", "dropped"),
+            ])),
+            None
+        );
+        assert_eq!(pane.sel, 2);
+        assert!(shows(&mut pane, "▸ done  2"));
+        // No finished task left: no row, and the cursor goes back to a1.
+        assert_eq!(
+            pane.set_browser(&Browser::with_entries(vec![task_with_slug(
+                "a1",
+                "working",
+                "in-progress/implement"
+            )])),
+            Some(Msg::Preview(PathBuf::from("task:a1")))
+        );
+        assert_eq!(pane.sel, 1);
+    }
+
+    #[test]
+    fn paging_and_group_jumps_stop_on_fold_rows() {
+        // header, t0..t3, header, ▸ a  1, ▸ b  1, ▸ c  1: a page of four.
+        let mut entries: Vec<_> = (0..4)
+            .map(|i| file(Group::Tracks, &format!("t{i}")))
+            .collect();
+        entries.extend(specs(&["a/one", "b/two", "c/three"]));
+        let mut pane = focused_pane(entries);
+        assert_eq!(pane.sel, 1);
+        drawn(&mut pane, 40, 6);
+        assert_eq!(pane.rows, 4);
+        // ↓ stops on the folder rows, without a preview.
+        for _ in 0..3 {
+            pane.on(&key(Key::Down));
+        }
+        assert_eq!(pane.sel, 4, "t3");
+        assert_eq!(pane.on(&key(Key::Down)), None);
+        assert_eq!(pane.sel, 6, "the specs header is skipped");
+        // PageDown lands on a folder row past a header.
+        pane.sel = 3;
+        assert_eq!(pane.on(&key(Key::PageDown)), None);
+        assert_eq!(pane.sel, 7, "▸ b");
+        // Group jumps land on the first row of the group: a folder here.
+        assert_eq!(pane.jump_to(Group::Specs), None);
+        assert_eq!(pane.sel, 6);
+        assert_eq!(pane.jump_group(-1), preview("t0"));
+        assert_eq!(pane.jump_group(1), None);
+        assert_eq!(pane.sel, 6);
+        // PageUp onto a folder row: specs first, then tracks.
+        let mut entries = specs(&["ctx", "a/one", "b/two", "c/three"]);
+        entries.extend((0..4).map(|i| file(Group::Tracks, &format!("t{i}"))));
+        let mut pane = focused_pane(entries);
+        // header, ctx, ▸ a, ▸ b, ▸ c, header, t0..t3
+        assert_eq!(pane.sel, 1);
+        drawn(&mut pane, 40, 6);
+        for _ in 0..8 {
+            pane.on(&key(Key::Down));
+        }
+        assert_eq!(pane.sel, 9);
+        assert_eq!(pane.on(&key(Key::PageUp)), None);
+        assert_eq!(pane.sel, 4, "▸ c");
+    }
+
+    #[test]
+    fn width_counts_fold_rows_and_indentation() {
+        // A folder row at its widest: the arrow, the name, and the count.
+        let wide = 5 + "▸ a-long-folder-name  1".chars().count() as u16;
+        let mut pane =
+            focused_pane(specs(&["a-long-folder-name/some-file", "ctx"]));
+        assert_eq!(pane.width(200), wide);
+        // Opening it shows the shorter stem, indented: the pane keeps its width.
+        assert_eq!(pane.sel, 1);
+        assert_eq!(pane.on(&key(Key::Down)), None);
+        assert_eq!(pane.on(&key(Key::Enter)), None);
+        assert!(shows(&mut pane, "  some-file"));
+        assert_eq!(pane.width(200), wide);
+        // A deep file counts its indent: the longest row wins.
+        let pane = focused_pane(specs(&["ab/cd/a-very-long-file-name-here"]));
+        assert_eq!(
+            pane.width(200),
+            5 + 4 + "a-very-long-file-name-here".len() as u16
+        );
     }
 
     #[test]

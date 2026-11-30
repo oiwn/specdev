@@ -673,7 +673,7 @@ fn files_are_grouped_as_tracks_then_specs() {
 }
 
 #[test]
-fn nested_specs_show_relative_labels_and_reload_when_a_file_is_added() {
+fn nested_specs_fold_under_folder_rows_and_reload_when_a_file_is_added() {
     let project = Project::new(&[("specs/ctx.md", "# Context\n")]);
     fs::create_dir_all(project.dir.path().join("specs/research")).unwrap();
     fs::create_dir_all(project.dir.path().join("specs/other")).unwrap();
@@ -681,27 +681,47 @@ fn nested_specs_show_relative_labels_and_reload_when_a_file_is_added() {
     project.write("specs/other/latency.md", "# Other latency\n");
     let mut h = Harness::start(project);
 
+    // Top-level files first, then a folded row per folder, by name, with its
+    // count; the files inside go by their own name.
     let screen = h.screen();
-    assert!(screen.contains("research/latency"), "{screen}");
-    assert!(screen.contains("other/latency"), "{screen}");
+    for text in ["── specs", "ctx", "▸ other  1", "▸ research  1"] {
+        assert!(screen.contains(text), "`{text}` missing: {screen}");
+    }
+    assert!(!screen.contains("latency"), "folded away: {screen}");
     assert_eq!(h.pointed(), "ctx");
+    // The cursor stops on the folder rows; the view keeps the file it has.
     h.key(KeyCode::Down);
-    assert_eq!(h.pointed(), "other/latency");
+    assert_eq!(h.pointed(), "▸ other  1");
+    assert!(
+        h.screen().contains("/specs/ctx.md"),
+        "no preview from a fold row"
+    );
     h.key(KeyCode::Down);
-    assert_eq!(h.pointed(), "research/latency");
+    assert_eq!(h.pointed(), "▸ research  1");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.pointed(), "▾ research");
+    h.key(KeyCode::Down);
+    assert_eq!(h.pointed(), "latency");
     assert!(h.screen().contains("/specs/research/latency.md"));
+    // `←` goes up to the folder's row, then closes it; the view keeps the file.
+    h.key(KeyCode::Left);
+    assert_eq!(h.pointed(), "▾ research");
+    h.key(KeyCode::Left);
+    assert_eq!(h.pointed(), "▸ research  1");
+    assert!(h.screen().contains("/specs/research/latency.md"));
+    h.key(KeyCode::Enter);
     assert!(!h.model.browser.stale());
 
+    // A file an agent adds is listed on the next look: the folder stays open
+    // and the cursor keeps its row.
     h.project
         .write("specs/research/throughput.md", "# Throughput\n");
     assert!(h.model.browser.stale(), "the nested directory changed");
     h.model.refresh_browser();
-    assert!(h.screen().contains("research/throughput"));
-    assert_eq!(
-        h.pointed(),
-        "research/latency",
-        "the open file keeps its place"
-    );
+    let screen = h.screen();
+    assert!(screen.contains("throughput"), "{screen}");
+    assert!(screen.contains("▾ research"), "still open: {screen}");
+    assert_eq!(h.pointed(), "▾ research", "the cursor keeps its row");
     assert!(!h.model.browser.stale());
 }
 
@@ -803,11 +823,7 @@ fn tasks_are_ordered_by_status_and_recency_with_done_last() {
         "● d222 blocked",
         "● j222 draft-new",
         "● e222 draft-old",
-        "   done",
-        "● l222 dropped-new",
-        "● k222 done-new",
-        "● m222 dropped-old",
-        "● f222 done-old",
+        "▸ done  4",
     ];
     let positions: Vec<_> = ordered
         .iter()
@@ -821,17 +837,133 @@ fn tasks_are_ordered_by_status_and_recency_with_done_last() {
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "{positions:?}\n{screen}"
     );
+    assert!(!screen.contains("done-old"), "folded away:\n{screen}");
     assert_eq!(h.pointed(), "● g222 verify-new v");
 
-    // The cursor crosses the non-selectable done heading without landing on it.
+    // The done row is a fold the cursor stops on: Enter shows the finished
+    // tasks, newest first.
     for _ in 0..7 {
         h.key(KeyCode::Down);
     }
     assert_eq!(h.pointed(), "● e222 draft-old");
     h.key(KeyCode::Down);
+    assert_eq!(h.pointed(), "▸ done  4");
+    assert!(
+        h.screen().contains("Long title for e222"),
+        "the view keeps the task it last previewed"
+    );
+    h.key(KeyCode::Enter);
+    assert_eq!(h.pointed(), "▾ done");
+    let screen = h.screen();
+    let finished = [
+        "● l222 dropped-new",
+        "● k222 done-new",
+        "● m222 dropped-old",
+        "● f222 done-old",
+    ];
+    let positions: Vec<_> = finished
+        .iter()
+        .map(|text| {
+            screen
+                .find(text)
+                .unwrap_or_else(|| panic!("`{text}` missing:\n{screen}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "{positions:?}\n{screen}"
+    );
+    h.key(KeyCode::Down);
     assert_eq!(h.pointed(), "● l222 dropped-new");
     h.key(KeyCode::Up);
-    assert_eq!(h.pointed(), "● e222 draft-old");
+    assert_eq!(h.pointed(), "▾ done");
+    // `←` on the open row folds it again.
+    h.key(KeyCode::Left);
+    assert_eq!(h.pointed(), "▸ done  4");
+}
+
+#[test]
+fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
+    let project = Project::new(&[("specs/ctx.md", "# Context\n")]);
+    fs::create_dir_all(project.dir.path().join("specs/crawlers")).unwrap();
+    project.write("specs/crawlers/bpjph.md", "# BPJPH\n");
+    project.write("specs/crawlers/cicot.md", "# CICOT\n");
+    let tasks = vec![
+        task_with(
+            "a111",
+            Some("working"),
+            Status::InProgress,
+            Some(Stage::Implement),
+            10,
+        ),
+        task_with("d111", Some("finished"), Status::Done, None, 20),
+        task_with("d222", Some("shelved"), Status::Dropped, None, 30),
+    ];
+    let browser = browser_with_cached_tasks(&project, tasks);
+    let mut h = Harness::start_with_store(project, browser, DownClient);
+
+    // Every folder and the finished tasks start folded, each behind a row
+    // that counts what is inside.
+    let screen = h.screen();
+    for text in [
+        "── tasks (stale)",
+        "● a111 working i",
+        "▸ done  2",
+        "── specs",
+        "ctx",
+        "▸ crawlers  2",
+    ] {
+        assert!(screen.contains(text), "`{text}` missing: {screen}");
+    }
+    assert!(
+        !screen.contains("bpjph") && !screen.contains("finished"),
+        "folded away: {screen}"
+    );
+    assert_eq!(h.pointed(), "● a111 working i");
+
+    // The cursor stops on the done row without a preview; Enter opens it.
+    h.key(KeyCode::Down);
+    assert_eq!(h.pointed(), "▸ done  2");
+    assert!(
+        h.screen().contains("Long title for a111"),
+        "the view keeps its task"
+    );
+    h.key(KeyCode::Enter);
+    assert_eq!(h.pointed(), "▾ done");
+    let screen = h.screen();
+    assert!(
+        screen.contains("● d222 shelved") && screen.contains("● d111 finished"),
+        "{screen}"
+    );
+
+    // `s` lands on the first specs row, a file; the folder below opens the
+    // same way, and its files go by their own name.
+    h.ch('s');
+    assert_eq!(h.pointed(), "ctx");
+    h.key(KeyCode::Down);
+    assert_eq!(h.pointed(), "▸ crawlers  2");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.pointed(), "▾ crawlers");
+    let screen = h.screen();
+    assert!(
+        screen.contains("bpjph") && screen.contains("cicot"),
+        "{screen}"
+    );
+    h.key(KeyCode::Down);
+    assert_eq!(h.pointed(), "bpjph");
+    assert!(h.screen().contains("/specs/crawlers/bpjph.md"));
+    // `←` goes up to the folder's row, then closes it; the view keeps the file.
+    h.key(KeyCode::Left);
+    assert_eq!(h.pointed(), "▾ crawlers");
+    h.key(KeyCode::Left);
+    assert_eq!(h.pointed(), "▸ crawlers  2");
+    assert!(h.screen().contains("/specs/crawlers/bpjph.md"));
+    assert!(!h.screen().contains("cicot"));
+    // A reload finds the folder as the operator left it.
+    h.project.write("specs/crawlers/third.md", "# Third\n");
+    h.model.refresh_browser();
+    assert_eq!(h.pointed(), "▸ crawlers  3");
+    assert!(!h.screen().contains("cicot"));
 }
 
 #[test]
@@ -2029,6 +2161,8 @@ fn help_opens_on_question_and_any_key_closes_it() {
         "  PgUp/PgDn  page the files or the view",
         "  → or l     files → view → list items (> also steps in)",
         "  ← or h     list items → view → files (< also steps out)",
+        "  Enter/→    folder or done row: open or close it (space too)",
+        "  ← or h     closes an open fold row · a file goes up to its folder",
         "  [ / ]      previous / next group (tracks / tasks / specs)",
         "  Enter/g    focus view (files) · Enter acts on the view thread",
         "  Enter/e    reword an open ^^^ · follow up after &&& · add if none",
