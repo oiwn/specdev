@@ -19,8 +19,10 @@ use status::WsStatus;
 
 #[derive(Subcommand, Debug, PartialEq)]
 pub enum WsCommands {
-    /// Build the workspace from .ws.ron (starting the herdr session if it is
-    /// stopped) and attach; attaches only when it is already up
+    /// Build the workspace and attach
+    ///
+    /// Starts the herdr session if it is stopped, builds the workspace from
+    /// .ws.ron, and attaches; when it is already up it only attaches.
     Up {
         /// Build without attaching this terminal to the session
         #[arg(long)]

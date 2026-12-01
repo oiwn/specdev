@@ -560,6 +560,7 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             Key::Char('c') => Some(Msg::ComposeCursor),
             Key::Char('e') => Some(Msg::EditCursor),
             Key::Char('a') => Some(Msg::CommentTask),
+            Key::Char('A') => Some(Msg::ApproveTask),
             // `>` and `<` act on list items in the view.
             Key::Char('>') | Key::Char('<') => None,
             Key::Left | Key::Char('h') => self.leave(),
@@ -661,7 +662,7 @@ mod tests {
     use tuirealm::ratatui::style::Modifier;
 
     /// A file of a group. A label with a `/` is a nested spec
-    /// (`crawlers/bpjph`): its folders, then its own name.
+    /// (`research/latency`): its folders, then its own name.
     fn file(group: Group, label: &str) -> Entry {
         let (folders, name) = label.rsplit_once('/').unwrap_or(("", label));
         Entry {
@@ -1164,9 +1165,9 @@ mod tests {
     fn a_folder_starts_folded_with_its_file_count() {
         let mut pane = focused_pane(vec![
             file(Group::Specs, "ctx"),
-            file(Group::Specs, "crawlers/one"),
-            file(Group::Specs, "crawlers/sub/deep"),
-            file(Group::Specs, "crawlers/two"),
+            file(Group::Specs, "research/one"),
+            file(Group::Specs, "research/sub/deep"),
+            file(Group::Specs, "research/two"),
         ]);
         // header, ctx, the folder row: the cursor starts on the top-level file.
         assert_eq!((pane.sel, pane.preview()), (1, preview("ctx")));
@@ -1174,7 +1175,7 @@ mod tests {
         let screen = rows.join("\n");
         let row = rows
             .iter()
-            .position(|r| r.contains("▸ crawlers  3"))
+            .position(|r| r.contains("▸ research  3"))
             .unwrap_or_else(|| panic!("{rows:#?}"));
         for hidden in ["one", "two", "deep", "sub", "▾"] {
             assert!(!screen.contains(hidden), "`{hidden}` shows: {rows:#?}");
@@ -1189,10 +1190,10 @@ mod tests {
     fn enter_space_and_right_open_a_folder_and_close_it_again() {
         let mut pane = focused_pane(vec![
             file(Group::Specs, "ctx"),
-            file(Group::Specs, "crawlers/one"),
-            file(Group::Specs, "crawlers/two"),
+            file(Group::Specs, "research/one"),
+            file(Group::Specs, "research/two"),
         ]);
-        // header, ctx, ▸ crawlers  2
+        // header, ctx, ▸ research  2
         assert_eq!(pane.sel, 1);
         assert_eq!(pane.on(&key(Key::Char(' '))), None, "space on a file");
         pane.sel = 2;
@@ -1200,14 +1201,14 @@ mod tests {
             assert_eq!(pane.on(&key(code)), None, "{code:?} opens: no message");
             assert_eq!(pane.sel, 2, "the cursor stays on the row");
             let screen = text(&mut pane).join("\n");
-            assert!(screen.contains("▾ crawlers"), "{code:?}: {screen}");
+            assert!(screen.contains("▾ research"), "{code:?}: {screen}");
             assert!(
                 screen.contains("one") && screen.contains("two"),
                 "{code:?}: {screen}"
             );
             assert_eq!(pane.on(&key(code)), None, "{code:?} closes: no message");
             let screen = text(&mut pane).join("\n");
-            assert!(screen.contains("▸ crawlers  2"), "{code:?}: {screen}");
+            assert!(screen.contains("▸ research  2"), "{code:?}: {screen}");
             assert!(!screen.contains("one"), "{code:?}: {screen}");
         }
         // On a file those keys keep their meaning, and `g` still goes to the
@@ -1216,13 +1217,13 @@ mod tests {
         assert_eq!(pane.on(&key(Key::Right)), Some(Msg::FocusView));
         pane.sel = 2;
         assert_eq!(pane.on(&key(Key::Char('g'))), Some(Msg::FocusView));
-        assert!(shows(&mut pane, "▸ crawlers  2"), "`g` opened nothing");
+        assert!(shows(&mut pane, "▸ research  2"), "`g` opened nothing");
     }
 
     #[test]
     fn left_goes_up_to_the_folder_and_closes_an_open_one() {
-        let mut pane = focused_pane(specs(&["crawlers/sub/deep", "crawlers/one"]));
-        // The cursor's file opened its folder on load: header, ▾ crawlers,
+        let mut pane = focused_pane(specs(&["research/sub/deep", "research/one"]));
+        // The cursor's file opened its folder on load: header, ▾ research,
         // one, ▸ sub  1. The subfolder is new: folded.
         assert_eq!(pane.sel, 2);
         // Down to the subfolder, open it, down to its file.
@@ -1233,7 +1234,7 @@ mod tests {
         );
         assert_eq!(pane.sel, 3);
         assert_eq!(pane.on(&key(Key::Enter)), None);
-        assert_eq!(pane.on(&key(Key::Down)), preview("crawlers/sub/deep"));
+        assert_eq!(pane.on(&key(Key::Down)), preview("research/sub/deep"));
         assert_eq!(pane.sel, 4);
         // ← from the nested file: up to its folder's row.
         assert_eq!(pane.on(&key(Key::Left)), None);
@@ -1245,21 +1246,21 @@ mod tests {
         assert_eq!(pane.on(&key(Key::Left)), None);
         assert!(shows(&mut pane, "▸ sub  1"));
         // A file directly in a folder goes up to that folder.
-        assert_eq!(pane.on(&key(Key::Up)), preview("crawlers/one"));
+        assert_eq!(pane.on(&key(Key::Up)), preview("research/one"));
         assert_eq!(pane.on(&key(Key::Left)), None);
         assert_eq!(pane.sel, 1);
         assert_eq!(pane.on(&key(Key::Left)), None);
-        assert!(shows(&mut pane, "▸ crawlers  2"));
+        assert!(shows(&mut pane, "▸ research  2"));
         assert_eq!(pane.sel, 1);
     }
 
     #[test]
     fn the_cursor_opens_the_way_down_to_its_file() {
         // The only file is deep inside: on load, the way down to it opens.
-        let mut pane = focused_pane(specs(&["crawlers/sub/deep"]));
+        let mut pane = focused_pane(specs(&["research/sub/deep"]));
         assert_eq!(
             (pane.sel, pane.preview()),
-            (3, preview("crawlers/sub/deep"))
+            (3, preview("research/sub/deep"))
         );
         // Each level indents two columns, after the border and the pointer.
         let (_, rows) = drawn(&mut pane, 40, 8);
@@ -1275,7 +1276,7 @@ mod tests {
         // they open, and the view is not asked to preview the file again.
         pane.opened.clear();
         assert_eq!(
-            pane.set_browser(&Browser::with_entries(specs(&["crawlers/sub/deep"]))),
+            pane.set_browser(&Browser::with_entries(specs(&["research/sub/deep"]))),
             None
         );
         assert_eq!(pane.sel, 3);
@@ -1284,9 +1285,9 @@ mod tests {
         // here, and previews it.
         assert_eq!(
             pane.set_browser(&Browser::with_entries(specs(&[
-                "crawlers/sub/other"
+                "research/sub/other"
             ]))),
-            preview("crawlers/sub/other")
+            preview("research/sub/other")
         );
         assert_eq!(pane.sel, 3);
         assert_eq!(
@@ -1298,18 +1299,18 @@ mod tests {
 
     #[test]
     fn fold_state_survives_a_reload_and_a_new_folder_starts_folded() {
-        let mut pane = focused_pane(specs(&["crawlers/one"]));
+        let mut pane = focused_pane(specs(&["research/one"]));
         // Opened for the cursor's file; the operator closes it.
         assert_eq!(pane.sel, 2);
         pane.sel = 1;
         assert_eq!(pane.on(&key(Key::Enter)), None);
-        assert!(shows(&mut pane, "▸ crawlers  1"));
+        assert!(shows(&mut pane, "▸ research  1"));
         // A reload keeps it closed and the cursor on its row; a folder never
         // seen before is folded too.
         assert_eq!(
             pane.set_browser(&Browser::with_entries(specs(&[
-                "crawlers/one",
-                "crawlers/sub/two",
+                "research/one",
+                "research/sub/two",
                 "zeta/three"
             ]))),
             None
@@ -1317,7 +1318,7 @@ mod tests {
         assert_eq!(pane.sel, 1);
         let screen = text(&mut pane).join("\n");
         assert!(
-            screen.contains("▸ crawlers  2") && screen.contains("▸ zeta  1"),
+            screen.contains("▸ research  2") && screen.contains("▸ zeta  1"),
             "{screen}"
         );
         assert!(
@@ -1329,16 +1330,16 @@ mod tests {
         assert_eq!(pane.sel, 1, "the row keeps its place");
         assert_eq!(
             pane.set_browser(&Browser::with_entries(specs(&[
-                "crawlers/one",
-                "crawlers/sub/two",
-                "crawlers/sub/four",
+                "research/one",
+                "research/sub/two",
+                "research/sub/four",
                 "zeta/three"
             ]))),
             None
         );
         let screen = text(&mut pane).join("\n");
         assert!(
-            screen.contains("▾ crawlers") && screen.contains("one"),
+            screen.contains("▾ research") && screen.contains("one"),
             "{screen}"
         );
         assert!(

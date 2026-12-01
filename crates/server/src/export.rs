@@ -118,7 +118,8 @@ async fn export_project(
     let sql = concat!(
         "SELECT record::id(id) AS `key`, short AS id, project, slug, title, kind, status, \
          stage, priority, risk, grade, labels, assignee, parent, source, scope, body, \
-         attempts, blocked_reason, approval, approved_scope, baseline, created, updated, version, \
+         attempts, blocked_reason, approved ?? false AS approved, approved_scope, baseline, \
+         created, updated, version, \
          '' AS goal, '' AS plan, '' AS acceptance, '' AS review, '' AS summary \
          FROM task WHERE project = $project ORDER BY id ASC;",
         "SELECT record::id(id) AS id, record::id(task) AS task, at, actor, kind, body, data \
@@ -814,7 +815,7 @@ fn push_task(
             "blocked_reason",
             task.blocked_reason.as_ref(),
         ),
-        option_assignment(vars, prefix, "approval", task.approval.as_ref()),
+        assignment(vars, prefix, "approved", &task.approved),
         assignment(vars, prefix, "approved_scope", &task.approved_scope),
         assignment(vars, prefix, "baseline", &task.baseline),
         assignment(vars, prefix, "created", &task.created),

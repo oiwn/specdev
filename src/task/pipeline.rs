@@ -200,7 +200,7 @@ pub(crate) fn comment_stored<C: StoreClient + ?Sized>(
     }
     if !kind.is_comment() {
         return Err(Error::Usage(format!(
-            "invalid task comment kind '{kind}'; expected one of: comment, report, review, remark, approval"
+            "invalid task comment kind '{kind}'; expected one of: comment, report, review, remark"
         ))
         .to_string());
     }
@@ -212,6 +212,25 @@ pub(crate) fn comment_stored<C: StoreClient + ?Sized>(
         &request,
     )?;
     fetch_stored(client, id)
+}
+
+/// Approve the draft the operator read at `version`. A conflict is not
+/// retried: approval covers the body that was on screen, not a newer one.
+pub(crate) fn approve_stored<C: StoreClient + ?Sized>(
+    client: &C,
+    id: &str,
+    version: u64,
+) -> Result<Task, String> {
+    let request = ApproveRequest { version };
+    client
+        .post::<_, Value>(
+            &specdev_api::routes::TASK_APPROVE.replace("{id}", id),
+            &request,
+        )
+        .map_err(|error| {
+            conflict_error(Error::Service(error), id, version).to_string()
+        })
+        .and_then(|reply| mutation_task(&reply).map_err(|error| error.to_string()))
 }
 
 fn retryable_conflict(message: &str) -> bool {
@@ -276,8 +295,8 @@ fn advance_inner_at<C: StoreClient + ?Sized>(
     let mut at = 0;
     while at < steps.len() {
         let to = steps[at];
-        check_step(id, &task.body, from, to, walking, task.approval.is_some())?;
-        match send_move(client, &task, from, to, project, None, None) {
+        check_step(id, &task.body, from, to, walking, task.approved)?;
+        match send_move(client, &task, from, to, project, None) {
             Ok(moved) => {
                 push_step(lines, &moved);
                 replies.push(moved.reply);
@@ -364,7 +383,7 @@ pub(super) fn parse_target(value: &str) -> Result<Position, Error> {
             "use `specdev task block <id> --reason \"...\"` to block a task".into(),
         )),
         DONE => Err(Error::Usage(
-            "finish an accepted task with `specdev task done <id> --approval \"...\"`".into(),
+            "finish an accepted task with `specdev task done <id>`".into(),
         )),
         DROPPED => Err(Error::Usage(
             "close a task that won't be done with `specdev task drop <id> --reason \"...\"`".into(),
@@ -419,8 +438,7 @@ pub(super) fn block(
     let task = fetch_task(client, id)?;
     let from = position(&task);
     let project = project()?;
-    let moved =
-        send_move(client, &task, from, BLOCKED, &project, Some(reason), None)?;
+    let moved = send_move(client, &task, from, BLOCKED, &project, Some(reason))?;
     let line = step_line(&moved);
     output::emit(&ActionReport::new(moved.reply, line)?, format)
 }
@@ -428,14 +446,11 @@ pub(super) fn block(
 pub(super) fn approve(
     client: &Client,
     id: &str,
-    note: &str,
     format: Format,
 ) -> Result<(), Error> {
-    let note = required_line("--note", note)?;
     let task = fetch_task(client, id)?;
     let request = ApproveRequest {
         version: task.version,
-        note: note.to_string(),
     };
     let reply: Value = client
         .post(
@@ -557,7 +572,7 @@ fn drop_inner(
     for task in prepared {
         let from = position(&task);
         let moved =
-            send_move(client, &task, from, DROPPED, &project, Some(reason), None)?;
+            send_move(client, &task, from, DROPPED, &project, Some(reason))?;
         push_step(lines, &moved);
         replies.push(moved.reply);
         tasks.push(moved.task);
@@ -574,13 +589,11 @@ fn drop_inner(
 pub(super) fn done(
     client: &Client,
     ids: &[String],
-    approval: &str,
     dry_run: bool,
     format: Format,
 ) -> Result<(), Error> {
-    let approval = required_line("--approval", approval)?;
     let mut lines = Vec::new();
-    let result = done_inner(client, ids, approval, dry_run, &mut lines);
+    let result = done_inner(client, ids, dry_run, &mut lines);
     match result {
         Ok(report) => output::emit(&report, format),
         Err(error) => {
@@ -601,7 +614,6 @@ struct Closing {
 fn done_inner(
     client: &Client,
     ids: &[String],
-    approval: &str,
     dry_run: bool,
     lines: &mut Vec<String>,
 ) -> Result<BatchReport, Error> {
@@ -663,15 +675,8 @@ fn done_inner(
         let mut from = item.from;
         let walking = item.steps.len() > 1;
         for to in item.steps {
-            check_step(
-                &task.id,
-                &task.body,
-                from,
-                to,
-                walking,
-                task.approval.is_some(),
-            )?;
-            let moved = send_move(client, &task, from, to, &project, None, None)?;
+            check_step(&task.id, &task.body, from, to, walking, task.approved)?;
+            let moved = send_move(client, &task, from, to, &project, None)?;
             push_step(lines, &moved);
             replies.push(moved.reply);
             task = moved.task;
@@ -681,15 +686,7 @@ fn done_inner(
             gate::check_done(&task.body).map_err(|error| {
                 Error::Usage(format!("{}: {}", task.id, error.message))
             })?;
-            let moved = send_move(
-                client,
-                &task,
-                from,
-                DONE,
-                &project,
-                None,
-                Some(approval),
-            )?;
+            let moved = send_move(client, &task, from, DONE, &project, None)?;
             push_step(lines, &moved);
             replies.push(moved.reply);
             task = moved.task;
@@ -743,7 +740,7 @@ fn prepare_close(client: &Client, id: &str) -> Result<Closing, Error> {
             if index == 0 { from } else { steps[index - 1] },
             to,
             steps.len() > 1,
-            task.approval.is_some(),
+            task.approved,
         )?;
     }
     gate::check_done(&task.body)
@@ -800,7 +797,6 @@ fn send_move<C: StoreClient + ?Sized>(
     to: Position,
     project: &ProjectContext,
     reason: Option<&str>,
-    accept: Option<&str>,
 ) -> Result<Moved, Error> {
     let baseline =
         if from.status == Status::Ready && to.status == Status::InProgress {
@@ -827,7 +823,6 @@ fn send_move<C: StoreClient + ?Sized>(
         reason: reason.map(str::to_string),
         max_attempts,
         baseline,
-        accept: accept.map(str::to_string),
     };
     let reply: Value = client
         .post(
@@ -1081,7 +1076,7 @@ mod tests {
             summary: String::new(),
             attempts: 0,
             blocked_reason: None,
-            approval: None,
+            approved: false,
             approved_scope: Vec::new(),
             baseline: Vec::new(),
             created: 1,
@@ -1215,11 +1210,11 @@ mod tests {
     }
 
     #[test]
-    fn reasons_and_notes_are_nonempty_single_lines_within_the_comment_limit() {
+    fn reasons_are_nonempty_single_lines_within_the_comment_limit() {
         assert_eq!(required_line("--reason", "  waiting  ").unwrap(), "waiting");
         assert!(required_line("--reason", " \n").is_err());
         assert!(required_line("--reason", "one\ntwo").is_err());
-        let error = required_line("--note", &"é".repeat(MAX_COMMENT + 1))
+        let error = required_line("--reason", &"é".repeat(MAX_COMMENT + 1))
             .unwrap_err()
             .to_string();
         assert!(

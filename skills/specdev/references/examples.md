@@ -23,10 +23,10 @@ specdev task edit k7f3 --version 1 \
 - [ ] `cargo test caption`'
 ```
 
-The edit returns version 2. Present the draft and end with: "To approve, confirm: `Approved k7f3: fix empty captions; scope src/caption.rs, tests/caption.rs.`" After the user confirms, record their exact string, move to ready, then start implementation before touching code.
+The edit returns version 2. Present the draft and ask the user to approve it. They press `A` on it in `specdev tui`, or say "approved" in chat; only in the chat case run `task approve`. Then move to ready and start implementation before touching code.
 
 ```sh
-specdev task approve k7f3 --note "Approved k7f3: fix empty captions; scope src/caption.rs, tests/caption.rs."
+specdev task approve k7f3
 specdev task advance k7f3
 specdev task advance k7f3
 ```
@@ -69,12 +69,12 @@ specdev task edit k7f3 --version 10 \
 Empty captions now show their text.'
 ```
 
-One advance walks verify → review → approval and checks both gates. Present the result and end with: "To accept, confirm: `Accepted k7f3: empty captions now show their text.`" After confirmation, preview the close, close it, and reconcile `ctx.md`.
+One advance walks verify → review → approval and checks both gates. Present the result and ask the user to accept it. After a clear yes, preview the close, close it, and reconcile `ctx.md`.
 
 ```sh
 specdev task advance k7f3 --to approval
-specdev task done k7f3 --approval "Accepted k7f3: empty captions now show their text." --dry-run
-specdev task done k7f3 --approval "Accepted k7f3: empty captions now show their text."
+specdev task done k7f3 --dry-run
+specdev task done k7f3
 specdev check
 ```
 
@@ -123,7 +123,7 @@ specdev task advance k7f3 --to review
 
 If the command fails, do not tick it. Move to fix with `specdev task advance k7f3 --to fix`, repair the failure, and verify again. The same pattern applies to unticked Plan items before verify, missing Review prose before approval, and unticked Manual checks or a missing Summary before done.
 
-A draft → ready refusal names its own remedy: resolve open `^^^` remarks with `task edit`, record the user's confirmed draft string with `task approve --note`, compress resolved dialogue, then advance. Never bypass a gate by changing state some other way.
+A draft → ready refusal names its own remedy: resolve open `^^^` remarks with `task edit`, get the user's approval (TUI `A`, or their yes and `task approve`), compress resolved dialogue, then advance. Never bypass a gate by changing state some other way.
 
 ## Example 4: A remark in a spec file
 
@@ -188,19 +188,19 @@ Task `k7f3` is in approval. The user says, "headings look good, but translate th
 
 ## Example 10: Batch acceptance before the PR commit
 
-Tasks `k7f3`, `a2b3`, and `c4d5` are in approval. Present one string naming all three: `Accepted k7f3, a2b3, c4d5: new app icon; counter links open the filtered list; abbreviations expand on hover.` A clear yes confirms that exact batch.
+Tasks `k7f3`, `a2b3`, and `c4d5` are in approval. Present them together, one line each (new app icon; counter links open the filtered list; abbreviations expand on hover), and ask the user to accept all three. A clear yes accepts exactly that batch.
 
 Preview every task before closing any:
 
 ```sh
-specdev task done k7f3 a2b3 c4d5 --approval "Accepted k7f3, a2b3, c4d5: new app icon; counter links open the filtered list; abbreviations expand on hover." --dry-run
+specdev task done k7f3 a2b3 c4d5 --dry-run
 ```
 
 The preview reports that `a2b3` still has its `zh-CN mobile layout` Manual check. Ask once: "Did you check the zh-CN mobile layout, or waive it?" If the user says "skip it", add `— waived by user: "skip it"` with `task edit`, tick that Manual check, then close the batch.
 
 ```sh
 specdev task tick a2b3 "Manual checks" 1
-specdev task done k7f3 a2b3 c4d5 --approval "Accepted k7f3, a2b3, c4d5: new app icon; counter links open the filtered list; abbreviations expand on hover."
+specdev task done k7f3 a2b3 c4d5
 specdev check
 ```
 

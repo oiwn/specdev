@@ -338,7 +338,7 @@ pub(crate) fn task_set(
     })
 }
 
-/// The `data` of a `task.approve` event. The note itself is not logged.
+/// The `data` of a `task.approve` event.
 pub(crate) fn task_approve(
     id: &str,
     request: &ApproveRequest,
@@ -352,7 +352,6 @@ pub(crate) fn task_approve(
     Data::TaskApprove(event::TaskApprove {
         task: task_id(id),
         version,
-        note_chars: request.note.chars().count(),
     })
 }
 
@@ -399,12 +398,6 @@ pub(crate) fn task_transition(
             task,
             version,
             from,
-            accept_chars: request
-                .accept
-                .as_deref()
-                .unwrap_or_default()
-                .chars()
-                .count(),
         })
     } else {
         Data::TaskTransition(event::TaskTransition {
@@ -575,11 +568,7 @@ fn head(actor: &str, data: &Data) -> String {
             } else {
                 d.task.clone()
             };
-            return format!(
-                "{actor} approves {made} to v{} ({})",
-                d.version,
-                chars_of(d.note_chars)
-            );
+            return format!("{actor} approves {made} to v{}", d.version);
         }
         Data::TaskScope(d) => {
             let made = if d.task.is_empty() {
@@ -618,9 +607,8 @@ fn head(actor: &str, data: &Data) -> String {
                 &d.from
             };
             return format!(
-                "{actor} completes {made} from {from} (v{}, {})",
-                d.version,
-                chars_of(d.accept_chars)
+                "{actor} completes {made} from {from} (v{})",
+                d.version
             );
         }
         Data::TaskComment(d) => {
@@ -828,7 +816,7 @@ mod tests {
             summary: String::new(),
             attempts: 0,
             blocked_reason: None,
-            approval: None,
+            approved: false,
             approved_scope: Vec::new(),
             baseline: Vec::new(),
             created: 1,
@@ -884,16 +872,10 @@ mod tests {
             json!({"task": "", "version": 3, "fields": ["title", "labels"]})
         );
 
-        let approve = ApproveRequest {
-            version: 3,
-            note: "a private note".into(),
-        };
+        let approve = ApproveRequest { version: 3 };
         let approved = task_approve("a234", &approve, &Ok(task.clone()));
         assert_eq!(approved.kind(), Kind::TaskApprove);
-        assert_eq!(
-            shape(&approved),
-            json!({"task": "a234", "version": 3, "note_chars": 14})
-        );
+        assert_eq!(shape(&approved), json!({"task": "a234", "version": 3}));
         let scope = ScopeRequest {
             version: 3,
             add: vec!["private/path".into()],
@@ -917,7 +899,6 @@ mod tests {
             reason: None,
             max_attempts: None,
             baseline: None,
-            accept: None,
         };
         assert_eq!(
             shape(&task_transition(
@@ -937,7 +918,6 @@ mod tests {
         let done_request = MoveRequest {
             status: specdev_api::task::Status::Done,
             stage: None,
-            accept: Some("a private acceptance".into()),
             ..move_request
         };
         let done = task_transition(
@@ -953,8 +933,7 @@ mod tests {
         assert_eq!(
             shape(&done),
             json!({
-                "task": "a234", "version": 4,
-                "from": "in-progress/implement", "accept_chars": 20
+                "task": "a234", "version": 4, "from": "in-progress/implement"
             })
         );
         let comment = CommentRequest {
@@ -1023,13 +1002,10 @@ mod tests {
             head("orch", &task_set("a234", &request, &Ok(task.clone()))),
             "orch sets a234 to v3 (title)"
         );
-        let approve = ApproveRequest {
-            version: 3,
-            note: "a private note".into(),
-        };
+        let approve = ApproveRequest { version: 3 };
         assert_eq!(
             head("orch", &task_approve("a234", &approve, &Ok(task.clone()))),
-            "orch approves a234 to v3 (14 chars)"
+            "orch approves a234 to v3"
         );
         let scope = ScopeRequest {
             version: 3,
@@ -1048,7 +1024,6 @@ mod tests {
             reason: None,
             max_attempts: None,
             baseline: None,
-            accept: None,
         };
         assert_eq!(
             head(
@@ -1065,7 +1040,6 @@ mod tests {
         let done_request = MoveRequest {
             status: specdev_api::task::Status::Done,
             stage: None,
-            accept: Some("a private acceptance".into()),
             ..move_request
         };
         assert_eq!(
@@ -1078,7 +1052,7 @@ mod tests {
                     &Ok(task.clone())
                 )
             ),
-            "orch completes a234 from in-progress/implement (v3, 20 chars)"
+            "orch completes a234 from in-progress/implement (v3)"
         );
         let comment = CommentRequest {
             kind: specdev_api::task::EventKind::Report,

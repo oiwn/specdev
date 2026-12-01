@@ -1170,8 +1170,8 @@ async fn task_set(
     Ok(Json(set_fields(&app, &trace, caller, &id, request).await?))
 }
 
-/// `POST /tasks/{id}/approve`: record a draft approval note at the
-/// supplied version.
+/// `POST /tasks/{id}/approve`: mark a draft approved at the supplied
+/// version.
 async fn task_approve(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -1355,7 +1355,7 @@ async fn approve_task(
     Ok(trace
         .recorded(
             async {
-                check_approve(caller.actor, &request)?;
+                check_approve(caller.actor)?;
                 app.ensure_project(caller.project).await?;
                 app.tasks
                     .approve(caller.project, caller.actor, id, request.clone())
@@ -2231,8 +2231,8 @@ mod tests {
                 stale.message
             );
 
-            db.query("UPDATE task SET approval = $approval WHERE short = $short")
-                .bind(json!({"approval": "approved", "short": created.id}))
+            db.query("UPDATE task SET approved = true WHERE short = $short")
+                .bind(json!({"short": created.id}))
                 .await
                 .unwrap()
                 .check()
@@ -2249,7 +2249,6 @@ mod tests {
                     reason: None,
                     max_attempts: None,
                     baseline: None,
-                    accept: None,
                 },
             )
             .await
@@ -2267,7 +2266,6 @@ mod tests {
                     reason: None,
                     max_attempts: None,
                     baseline: Some(vec!["dirty.rs".into()]),
-                    accept: None,
                 },
             )
             .await
@@ -2422,22 +2420,6 @@ mod tests {
                 create_task(&app, &quiet(), caller, task_new("Human steps", "api"))
                     .await
                     .unwrap();
-            let invalid = approve_task(
-                &app,
-                &quiet(),
-                caller,
-                &created.id,
-                ApproveRequest {
-                    version: created.version,
-                    note: " \n".into(),
-                },
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                (invalid.status, invalid.code),
-                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
-            );
             let approved = approve_task(
                 &app,
                 &quiet(),
@@ -2445,13 +2427,12 @@ mod tests {
                 &created.id,
                 ApproveRequest {
                     version: created.version,
-                    note: "ready to implement".into(),
                 },
             )
             .await
             .unwrap();
             assert_eq!(approved.version, 2);
-            assert_eq!(approved.approval.as_deref(), Some("ready to implement"));
+            assert!(approved.approved);
             let stale = approve_task(
                 &app,
                 &quiet(),
@@ -2459,7 +2440,6 @@ mod tests {
                 &created.id,
                 ApproveRequest {
                     version: created.version,
-                    note: "stale".into(),
                 },
             )
             .await
@@ -2514,27 +2494,6 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-            let missing_quote = transition(
-                &app,
-                &quiet(),
-                caller,
-                &created.id,
-                MoveRequest {
-                    version: scoped.version,
-                    status: Status::Done,
-                    stage: None,
-                    reason: None,
-                    max_attempts: None,
-                    baseline: None,
-                    accept: None,
-                },
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                (missing_quote.status, missing_quote.code),
-                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
-            );
             let done = transition(
                 &app,
                 &quiet(),
@@ -2547,7 +2506,6 @@ mod tests {
                     reason: None,
                     max_attempts: None,
                     baseline: None,
-                    accept: Some("every acceptance criterion passes".into()),
                 },
             )
             .await
@@ -2567,13 +2525,13 @@ mod tests {
                     EventKind::Accepted,
                 ]
             );
-            assert_eq!(events[1].body, "ready to implement");
+            assert!(events[1].body.is_empty());
             assert_eq!(events[2].body, "the contract is shared");
             assert_eq!(
                 events[2].data,
                 json!({"add": ["crates/api", "crates/api"], "remove": ["crates/server"]})
             );
-            assert_eq!(events[3].body, "every acceptance criterion passes");
+            assert!(events[3].body.is_empty());
             assert_eq!(events[3].data, json!({"from": "approval"}));
         });
     }
@@ -2637,10 +2595,7 @@ mod tests {
                     &trace,
                     caller,
                     "a234",
-                    ApproveRequest {
-                        version: 1,
-                        note: "approved".into(),
-                    },
+                    ApproveRequest { version: 1 },
                 )
                 .await
                 .unwrap_err(),
@@ -2674,7 +2629,6 @@ mod tests {
                         reason: None,
                         max_attempts: None,
                         baseline: None,
-                        accept: None,
                     },
                 )
                 .await

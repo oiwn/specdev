@@ -361,9 +361,9 @@ mod tests {
         scenario(async {
             let (repo, db) = projects().await;
             let created =
-                repo.ensure("asean-package", "asean-package").await.unwrap();
-            assert_eq!(created.slug, "asean-package");
-            assert_eq!(repo.ensure("asean-package", "x").await.unwrap(), created);
+                repo.ensure("alpha-project", "alpha-project").await.unwrap();
+            assert_eq!(created.slug, "alpha-project");
+            assert_eq!(repo.ensure("alpha-project", "x").await.unwrap(), created);
             assert_eq!(count(&db).await, 1);
         });
     }

@@ -129,7 +129,7 @@ pub enum Kind {
     /// Fields of a task changed ([`TaskSet`]).
     #[serde(rename = "task.set")]
     TaskSet,
-    /// A draft approval note recorded or replaced ([`TaskApprove`]).
+    /// A draft approved ([`TaskApprove`]).
     #[serde(rename = "task.approve")]
     TaskApprove,
     /// An implementation scope changed with a reason ([`TaskScope`]).
@@ -138,11 +138,10 @@ pub enum Kind {
     /// A task's status moved ([`TaskTransition`]).
     #[serde(rename = "task.transition")]
     TaskTransition,
-    /// A task accepted with its acceptance quote ([`TaskDone`]).
+    /// A task accepted ([`TaskDone`]).
     #[serde(rename = "task.done")]
     TaskDone,
-    /// A comment, report, review, remark, or approval appended
-    /// ([`TaskComment`]).
+    /// A comment, report, review, or remark appended ([`TaskComment`]).
     #[serde(rename = "task.comment")]
     TaskComment,
     /// A link added or removed ([`TaskLink`]).
@@ -264,12 +263,13 @@ pub enum Data {
     MailClose(MailClose),
     TaskCreate(TaskCreate),
     TaskSet(TaskSet),
-    TaskApprove(TaskApprove),
     TaskScope(TaskScope),
     TaskTransition(TaskTransition),
     TaskDone(TaskDone),
     TaskComment(TaskComment),
     TaskLink(TaskLink),
+    // Last: `task` and `version` are in every versioned task kind's data.
+    TaskApprove(TaskApprove),
 }
 
 impl Data {
@@ -382,9 +382,9 @@ pub struct MailClose {
 }
 
 // The task kinds carry no `thread`, so none of them reads back as a mail
-// kind; each has a field the others lack (`title_chars`, `fields`,
-// `note_chars`, `add`, `from`, `accept_chars`, `comment`, `link`), so none
-// reads back as another.
+// kind. Each but `task.approve` has a field the kinds after it lack
+// (`title_chars`, `fields`, `add`, `to`, `from`, `comment`, `link`), and
+// `task.approve` comes last, so none reads back as another.
 
 /// `data` of a `task.create` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,14 +405,12 @@ pub struct TaskSet {
     pub fields: Vec<String>,
 }
 
-/// `data` of a `task.approve` event. The note itself is not logged.
+/// `data` of a `task.approve` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskApprove {
     pub task: String,
     /// The version after the write.
     pub version: u64,
-    /// Characters in the approval note.
-    pub note_chars: usize,
 }
 
 /// `data` of a `task.scope` event. Paths and the reason are not logged.
@@ -438,7 +436,7 @@ pub struct TaskTransition {
     pub to: String,
 }
 
-/// `data` of a `task.done` event. The acceptance quote is not logged.
+/// `data` of a `task.done` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskDone {
     pub task: String,
@@ -446,8 +444,6 @@ pub struct TaskDone {
     pub version: u64,
     /// The position before acceptance, normally `approval`.
     pub from: String,
-    /// Characters in the acceptance quote.
-    pub accept_chars: usize,
 }
 
 /// `data` of a `task.comment` event. The body is not logged.
@@ -654,7 +650,6 @@ mod tests {
             Kind::TaskApprove => Data::TaskApprove(TaskApprove {
                 task: "k7f3".into(),
                 version: 2,
-                note_chars: 12,
             }),
             Kind::TaskScope => Data::TaskScope(TaskScope {
                 task: "k7f3".into(),
@@ -673,7 +668,6 @@ mod tests {
                 task: "k7f3".into(),
                 version: 4,
                 from: "approval".into(),
-                accept_chars: 24,
             }),
             Kind::TaskComment => Data::TaskComment(TaskComment {
                 task: "k7f3".into(),

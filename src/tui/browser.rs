@@ -60,7 +60,7 @@ pub struct Browser {
 /// the finished tasks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fold {
-    /// What the pane keeps the row's state under: `spec:crawlers/sub`,
+    /// What the pane keeps the row's state under: `spec:research/sub`,
     /// `tasks:done`.
     pub key: String,
     /// The folder's name, or `done`.
@@ -537,12 +537,12 @@ mod tests {
         // Out of order, as a directory walk may list them.
         let browser = Browser::with_entries(vec![
             spec("zeta/c"),
-            spec("crawlers/sub/x"),
-            spec("crawlers/a"),
+            spec("research/sub/x"),
+            spec("research/a"),
             spec("b"),
-            spec("crawlers/sub/y"),
+            spec("research/sub/y"),
             spec("a"),
-            spec("crawlers/b"),
+            spec("research/b"),
         ]);
         assert_eq!(
             shape(&browser.flat()),
@@ -550,7 +550,7 @@ mod tests {
                 "── specs",
                 "a",
                 "b",
-                "crawlers (4)",
+                "research (4)",
                 "  a",
                 "  b",
                 "  sub (2)",
@@ -583,7 +583,7 @@ mod tests {
     fn every_row_knows_the_fold_it_sits_under() {
         let browser = Browser::with_entries(vec![
             spec("ctx"),
-            spec("crawlers/sub/x"),
+            spec("research/sub/x"),
             task("a1", Status::Ready),
             task("d1", Status::Done),
         ]);
@@ -599,15 +599,15 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("no row for {name}"))
         };
-        let folder = row("crawlers").fold().unwrap();
+        let folder = row("research").fold().unwrap();
         assert_eq!(
             (
                 folder.key.as_str(),
                 folder.count,
-                row("crawlers").inside.as_deref(),
-                row("crawlers").depth
+                row("research").inside.as_deref(),
+                row("research").depth
             ),
-            ("spec:crawlers", 1, None, 0)
+            ("spec:research", 1, None, 0)
         );
         let sub = row("sub").fold().unwrap();
         assert_eq!(
@@ -616,11 +616,11 @@ mod tests {
                 row("sub").inside.as_deref(),
                 row("sub").depth
             ),
-            ("spec:crawlers/sub", Some("spec:crawlers"), 1)
+            ("spec:research/sub", Some("spec:research"), 1)
         );
         assert_eq!(
             (row("x").inside.as_deref(), row("x").depth),
-            (Some("spec:crawlers/sub"), 2)
+            (Some("spec:research/sub"), 2)
         );
         assert_eq!((row("ctx").inside.as_deref(), row("ctx").depth), (None, 0));
         assert_eq!(

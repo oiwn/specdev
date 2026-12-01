@@ -52,6 +52,12 @@ pub enum Pending {
         line: usize,
         original: String,
     },
+    /// Approve the stored draft the operator is reading, at that version.
+    Approve {
+        id: String,
+        version: u64,
+        title: String,
+    },
     Quit,
 }
 

@@ -180,13 +180,10 @@ pub enum TaskCommands {
         #[arg(long)]
         reason: String,
     },
-    /// Record the human's approval of a draft
+    /// Record that the human approved a draft
     Approve {
         /// The task id or slug
         id: String,
-        /// The human's words, quoted
-        #[arg(long)]
-        note: String,
     },
     /// Change the implementation scope with a recorded reason
     Scope {
@@ -200,9 +197,6 @@ pub enum TaskCommands {
         /// Task ids or slugs; every task is checked before any is closed
         #[arg(required = true)]
         ids: Vec<String>,
-        /// The user's acceptance in their words
-        #[arg(long)]
-        approval: String,
         /// Show what would close without moving tasks or writing files
         #[arg(long)]
         dry_run: bool,
@@ -506,17 +500,13 @@ pub fn run(
         TaskCommands::Block { id, reason } => {
             pipeline::block(&client, &id, &reason, format)
         }
-        TaskCommands::Approve { id, note } => {
-            pipeline::approve(&client, &id, &note, format)
-        }
+        TaskCommands::Approve { id } => pipeline::approve(&client, &id, format),
         TaskCommands::Scope { id, action } => {
             pipeline::scope(&client, &id, action, format)
         }
-        TaskCommands::Done {
-            ids,
-            approval,
-            dry_run,
-        } => pipeline::done(&client, &ids, &approval, dry_run, format),
+        TaskCommands::Done { ids, dry_run } => {
+            pipeline::done(&client, &ids, dry_run, format)
+        }
         TaskCommands::Drop {
             ids,
             reason,
@@ -1357,7 +1347,7 @@ mod tests {
             summary: "Done.".into(),
             attempts: 0,
             blocked_reason: None,
-            approval: None,
+            approved: false,
             approved_scope: Vec::new(),
             baseline: Vec::new(),
             created: 1,

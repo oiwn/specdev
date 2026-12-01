@@ -105,7 +105,7 @@ Unproven candidates worth trying as they come up naturally. Any of them may
 become a real check in specdev if the logs prove it — until then they are
 just things to try and record:
 
-- reading an approval quote: accept / conditional / reject / not_an_approval
+- reading the user's reply to a draft or result: accept / conditional / reject / not_an_approval
 - acceptance items: runnable_command / observable_behavior / vague
 - content routing: does this bullet belong in ctx, overview, roadmap,
   ideas, or changelog?

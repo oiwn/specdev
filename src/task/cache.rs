@@ -11,7 +11,8 @@ use specdev_api::paths;
 use specdev_api::task::{ListQuery, Task, TaskList};
 
 pub(crate) use super::pipeline::{
-    StoreClient, comment_stored, fetch_stored, remark_stored, tick_stored,
+    StoreClient, approve_stored, comment_stored, fetch_stored, remark_stored,
+    tick_stored,
 };
 use crate::lock::write_atomic;
 use crate::service::Client;
@@ -328,7 +329,7 @@ mod tests {
             summary: String::new(),
             attempts: 0,
             blocked_reason: None,
-            approval: None,
+            approved: false,
             approved_scope: Vec::new(),
             baseline: Vec::new(),
             created: updated,

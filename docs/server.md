@@ -46,13 +46,13 @@ surrealkit sync --dry-run   # what would change
 surrealkit sync             # apply database/schema/*.surql
 ```
 
-Sync makes the database match the files and deletes every definition that is missing from them, so the namespace and database must be specdev's alone; check with `--dry-run` first. Run `surrealkit sync` after the schema changes that add the `project` table, the task body and pipeline fields, and qualified mail names; the server never applies or migrates schema itself. It does not need a restart afterwards: it only sends queries.
+Sync makes the database match the files and deletes every definition that is missing from them, so the namespace and database must be specdev's alone; check with `--dry-run` first. Run `surrealkit sync` after the schema changes that add the `project` table, the task body and pipeline fields, qualified mail names, and the task `approved` flag (drafts approved before it was added must be approved again); the server never applies or migrates schema itself. It does not need a restart afterwards: it only sends queries.
 
 `GET /health` performs a real health and version round trip. `specdev service health` names the server, the store's endpoint, namespace, and database, and the decider:
 
 ```text
 server: up (specdev-server 0.3.0, uptime 13s)
-store: connected to ws://agentpi.example.ts.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 170 ms)
+store: connected to ws://db.example.net:8000, namespace specdev, database tasks (SurrealDB 4.0.1, 170 ms)
 decider: typesafe/jev-1.14 (ready)
 ```
 
@@ -85,7 +85,7 @@ specdev service import store-export.json
 
 ## Tasks
 
-Tasks live only in the store (`database/schema/task.surql`); there are no Markdown task files. The `task` table holds a project-scoped four-character base32 `short` id, title, kind, status, optional stage, priority, risk, labels, assignee, parent, source, scope, Markdown `body`, free-text grade, attempts, blocked reason, draft approval, approved scope, start baseline, timestamps, and `version`. The `task_event` table is the append-only timeline (created, set, transition, draft approval, scope, blocked, dropped, accepted, and comment-like events). The `task_link` relation holds directed `blocks`, `depends`, `relates`, and `duplicates` links between tasks of one project.
+Tasks live only in the store (`database/schema/task.surql`); there are no Markdown task files. The `task` table holds a project-scoped four-character base32 `short` id, title, kind, status, optional stage, priority, risk, labels, assignee, parent, source, scope, Markdown `body`, free-text grade, attempts, blocked reason, whether the draft is approved, approved scope, start baseline, timestamps, and `version`. The `task_event` table is the append-only timeline (created, set, transition, draft approval, scope, blocked, dropped, accepted, and comment-like events). The `task_link` relation holds directed `blocks`, `depends`, `relates`, and `duplicates` links between tasks of one project.
 
 Every write goes through one repository (`crates/server/src/task.rs`). A change names the version it read; a stale one gets 409 `conflict` with the current version, so two agents never overwrite each other silently. The server refuses illegal status/stage moves, a second in-progress task in one project, and draft → ready without recorded approval. A verify → fix move increments `attempts`; when the supplied `max_attempts` cap is exceeded, the server blocks the task with `repair budget exhausted` instead. The CLI checks Markdown body gates before sending each move. Each write also logs a `task.*` telemetry event with ids, versions, and sizes, never body text. The CLI side is `specdev task` (see [CLI reference](../skills/specdev/references/cli.md#tasks)).
 
@@ -174,9 +174,9 @@ Routes:
 - `POST /tasks` (a new draft: `title`, `kind`, optional `priority`, `risk`, `labels`, `parent`, `source`, `scope`, `body`) returns the task; `GET /tasks?status=&kind=&priority=&label=&assignee=&updated_since=` returns `{"tasks"}`, newest change first. Every task route needs the root header; the agent header names the actor (`operator` without it).
 - `GET /tasks/{id}[?fields=a,b]`: `{"task", "links"}`, the task limited to the named fields when given.
 - `POST /tasks/{id}/set` `{"version", "patch"}`: patches task fields, including the complete Markdown `body`, and returns the task at its new version.
-- `POST /tasks/{id}/approve` `{"version", "note"}`: records a draft approval note and returns the updated task.
+- `POST /tasks/{id}/approve` `{"version"}`: marks a draft approved and returns the updated task.
 - `POST /tasks/{id}/scope` `{"version", "add", "remove", "reason"}`: changes implementation scope with a recorded reason and returns the updated task.
-- `POST /tasks/{id}/move` `{"version", "status", "stage"?, "reason"?, "max_attempts"?, "baseline"?, "accept"?}`: makes one legal move and returns the task plus its `from` position. `reason` is required for blocked or dropped, `accept` for done, `max_attempts` caps a verify → fix repair, and `baseline` records files already changed when ready work starts.
+- `POST /tasks/{id}/move` `{"version", "status", "stage"?, "reason"?, "max_attempts"?, "baseline"?}`: makes one legal move and returns the task plus its `from` position. `reason` is required for blocked or dropped, `max_attempts` caps a verify → fix repair, and `baseline` records files already changed when ready work starts.
 - `POST /tasks/{id}/link` `{"version", "to", "kind", "remove"?}`: adds or removes a directed link and returns the source task at its new version. Versioned task writes return 409 `conflict` with the current version on a stale write.
 - `POST /tasks/{id}/comment` `{"kind", "body"}` returns the timeline event; `GET /tasks/{id}/events` returns `{"events"}`, oldest first.
 - `POST /events/reindex`: rebuilds the `event` table from the JSONL files and returns the counts loaded, skipped and failed.

@@ -802,7 +802,7 @@ mod tests {
     fn health_renders_one_line_per_component() {
         let palette = Palette { color: false };
         let connected = health_report(StoreHealth::Connected {
-            endpoint: "ws://agentpi.example.ts.net:8000".into(),
+            endpoint: "ws://db.example.net:8000".into(),
             namespace: "specdev".into(),
             database: "tasks".into(),
             auth_level: specdev_api::routes::StoreAuthLevel::Root,
@@ -811,7 +811,7 @@ mod tests {
         });
         assert_eq!(
             connected.render_text(&palette),
-            "specdev-server 0.3.0 · up · uptime 12 s\nstore    connected · SurrealDB 4.0.1 · 42 ms · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks\ndecider  typesafe/jev-1.14 · ready"
+            "specdev-server 0.3.0 · up · uptime 12 s\nstore    connected · SurrealDB 4.0.1 · 42 ms · ws://db.example.net:8000 · namespace specdev · database tasks\ndecider  typesafe/jev-1.14 · ready"
         );
         assert!(connected.healthy());
 
@@ -833,7 +833,7 @@ mod tests {
 
         let no_decider = health_report_with_decider(
             StoreHealth::Connected {
-                endpoint: "ws://agentpi.example.ts.net:8000".into(),
+                endpoint: "ws://db.example.net:8000".into(),
                 namespace: "specdev".into(),
                 database: "tasks".into(),
                 auth_level: specdev_api::routes::StoreAuthLevel::Root,
@@ -899,13 +899,13 @@ mod tests {
                     parses: 0,
                 }),
                 store: Some(routes::StoreIdentity {
-                    endpoint: "ws://agentpi.example.ts.net:8000".into(),
+                    endpoint: "ws://db.example.net:8000".into(),
                     namespace: "specdev".into(),
                     database: "tasks".into(),
                     auth_level: routes::StoreAuthLevel::Root,
                 }),
                 store_health: Some(StoreHealth::Connected {
-                    endpoint: "ws://agentpi.example.ts.net:8000".into(),
+                    endpoint: "ws://db.example.net:8000".into(),
                     namespace: "specdev".into(),
                     database: "tasks".into(),
                     auth_level: routes::StoreAuthLevel::Root,
@@ -921,7 +921,7 @@ mod tests {
         let report = status_report();
         assert_eq!(
             report.render_text(&Palette { color: false }),
-            "specdev-server 0.3.0 · /tmp/specdev-server.sock\ndecider  typesafe/jev-1.14 · ready · 2 calls · last 812 ms · avg 640 ms · $0.001 total\nstore    connected · SurrealDB 4.0.1 · 12 ms · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks\nqueue    0 waiting of 8 · deadline 30 s\nproject  proj · /x/proj · id proj\ncache    1 project · 2 files · 3 functions"
+            "specdev-server 0.3.0 · /tmp/specdev-server.sock\ndecider  typesafe/jev-1.14 · ready · 2 calls · last 812 ms · avg 640 ms · $0.001 total\nstore    connected · SurrealDB 4.0.1 · 12 ms · ws://db.example.net:8000 · namespace specdev · database tasks\nqueue    0 waiting of 8 · deadline 30 s\nproject  proj · /x/proj · id proj\ncache    1 project · 2 files · 3 functions"
         );
         let json = serde_json::to_value(report).unwrap();
         assert_eq!(json["decider"]["avg_ms"], 640.0);

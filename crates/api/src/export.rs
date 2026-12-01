@@ -185,7 +185,7 @@ mod tests {
             summary: String::new(),
             attempts: 0,
             blocked_reason: None,
-            approval: None,
+            approved: false,
             approved_scope: Vec::new(),
             baseline: Vec::new(),
             created: 1,

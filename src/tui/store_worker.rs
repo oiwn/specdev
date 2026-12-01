@@ -9,7 +9,8 @@ use specdev_api::task::{EventKind, Task, TaskEvents};
 
 use crate::config::Config;
 use crate::task::cache::{
-    Cache, StoreClient, comment_stored, fetch_stored, remark_stored, tick_stored,
+    Cache, StoreClient, approve_stored, comment_stored, fetch_stored,
+    remark_stored, tick_stored,
 };
 
 /// The open task's last fetched history. A refresh with a matching version
@@ -71,6 +72,11 @@ pub(super) enum Request {
         kind: EventKind,
         text: String,
     },
+    /// The operator approved the draft they read at `version`.
+    Approve {
+        id: String,
+        version: u64,
+    },
 }
 
 impl Request {
@@ -81,7 +87,8 @@ impl Request {
             | Self::Remark { id, .. }
             | Self::ReplaceRemark { id, .. }
             | Self::DeleteRemark { id, .. }
-            | Self::Comment { id, .. } => Some(id),
+            | Self::Comment { id, .. }
+            | Self::Approve { id, .. } => Some(id),
         }
     }
 
@@ -92,7 +99,8 @@ impl Request {
             | Self::Remark { version, .. }
             | Self::ReplaceRemark { version, .. }
             | Self::DeleteRemark { version, .. }
-            | Self::Comment { version, .. } => *version,
+            | Self::Comment { version, .. }
+            | Self::Approve { version, .. } => *version,
         }
     }
 
@@ -103,7 +111,8 @@ impl Request {
             | Self::Remark { version: at, .. }
             | Self::ReplaceRemark { version: at, .. }
             | Self::DeleteRemark { version: at, .. }
-            | Self::Comment { version: at, .. } => *at = version,
+            | Self::Comment { version: at, .. }
+            | Self::Approve { version: at, .. } => *at = version,
         }
     }
 
@@ -161,6 +170,7 @@ impl Request {
             }
             // Timeline comments do not advance the task version.
             Self::Comment { .. } => return Ok(task),
+            Self::Approve { .. } => task.approved = true,
         }
         task.version = task.version.saturating_add(1);
         task.updated = task.updated.saturating_add(1);
@@ -682,6 +692,7 @@ fn write<C: StoreClient + ?Sized>(
             kind,
             text,
         } => comment_stored(client, &id, version, kind, &text),
+        Request::Approve { id, version } => approve_stored(client, &id, version),
         Request::Refresh { .. } => unreachable!("refresh is handled before writes"),
     }
 }
@@ -895,7 +906,7 @@ mod tests {
             summary: String::new(),
             attempts: 0,
             blocked_reason: None,
-            approval: None,
+            approved: false,
             approved_scope: Vec::new(),
             baseline: Vec::new(),
             created: 1,

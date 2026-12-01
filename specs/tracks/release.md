@@ -10,7 +10,7 @@ Sibling tracks: `ui.md` (TUI and CLI output, spec `specs/tui.md`) and `workflow.
 
 - Built and in daily use (2026-11-22 to 2026-11-30, details in `CHANGELOG.md`):
   - hosted Jev through the server instead of local TinyJev (no candle; key in `.env`);
-  - tasks in SurrealDB, on the operator's Raspberry Pi (`ws://agentpi:8000`, about 9 ms per call; moved from SurrealDB Cloud by `specdev service export|import`);
+  - tasks in SurrealDB, on the operator's Raspberry Pi (LAN endpoint, about 9 ms per call; moved from SurrealDB Cloud by `specdev service export|import`);
   - projects by slug, task slugs, cross-project mail, no API versioning (`specdev_api::routes`);
   - the TUI on stored tasks: remark threads, instant writes with a queue, scroll margin, `● <id> <slug>` rows with status colors, done tasks apart;
   - `service health` names the store and the decider; skill install and update reports; `ws up|down|status`.
@@ -33,7 +33,7 @@ Sibling tracks: `ui.md` (TUI and CLI output, spec `specs/tui.md`) and `workflow.
 
 ### 1. Polish window (current)
 
-The operator uses the TUI and CLI for real (halalyx, specdev). Friction goes into `ui.md` or `workflow.md` as units (or a line under `ctx.md` `## Inbox`); the crew builds them in small packages; each round ends with full checks, reinstall, and a checkpoint. Ends when the operator freezes the release.
+The operator uses the TUI and CLI for real (specdev and other projects). Friction goes into `ui.md` or `workflow.md` as units (or a line under `ctx.md` `## Inbox`); the crew builds them in small packages; each round ends with full checks, reinstall, and a checkpoint. Ends when the operator freezes the release.
 
 ### 2. Nix flake (from task 0011)
 

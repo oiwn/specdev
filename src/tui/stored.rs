@@ -295,6 +295,7 @@ impl AppComponent<Msg, NoUserEvent> for StoredTaskView {
             match key.code {
                 Key::Char(' ') => return Some(Msg::TickCursor),
                 Key::Char('a') => return Some(Msg::CommentTask),
+                Key::Char('A') => return Some(Msg::ApproveTask),
                 _ => {}
             }
         }
@@ -366,7 +367,10 @@ fn header_lines(
 
 fn wait_line(task: &Task) -> Option<String> {
     match task.status {
-        Status::Draft => Some("waits for approval".to_string()),
+        Status::Draft if task.approved => {
+            Some("approved: waits for the agent".to_string())
+        }
+        Status::Draft => Some("waits for your approval (A)".to_string()),
         Status::Ready => Some("waits to start".to_string()),
         Status::InProgress => Some(task.stage.map_or_else(
             || "in progress".to_string(),
@@ -513,7 +517,7 @@ A paragraph.
             summary: String::new(),
             attempts: 2,
             blocked_reason: None,
-            approval: None,
+            approved: false,
             approved_scope: Vec::new(),
             baseline: Vec::new(),
             created: 1,

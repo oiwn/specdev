@@ -54,6 +54,7 @@ impl HelpPopup {
             Line::raw("  d          delete the newest unanswered ^^^ (confirms)"),
             Line::raw("  space      stored task: tick / untick a checkbox"),
             Line::raw("  a          stored task: add a timeline comment"),
+            Line::raw("  A          stored draft: approve it (confirms)"),
             Line::raw("  r / s      jump to tracks / specs"),
             Line::raw(
                 "  Esc        keep draft · leave list · back to files · quit",
@@ -196,6 +197,7 @@ mod tests {
             "d          delete the newest unanswered ^^^ (confirms)",
             "space      stored task: tick / untick a checkbox",
             "a          stored task: add a timeline comment",
+            "A          stored draft: approve it (confirms)",
             "r / s      jump to tracks / specs",
             "Esc        keep draft · leave list · back to files · quit",
             "q          quit: asks y / n (Ctrl-C quits at once)",

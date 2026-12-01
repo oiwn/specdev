@@ -107,7 +107,8 @@ pub trait TaskRepo: Send + Sync {
         request: SetRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>>;
 
-    /// Record or replace a draft's approval note, if `version` is current.
+    /// Mark a draft approved, if `version` is current. Approving again is a
+    /// no-op write that still bumps the version.
     fn approve<'a>(
         &'a self,
         project: &'a str,
@@ -188,7 +189,7 @@ pub(crate) const TASK_FIELDS: &[&str] = &[
     "summary",
     "attempts",
     "blocked_reason",
-    "approval",
+    "approved",
     "approved_scope",
     "baseline",
     "created",
@@ -359,15 +360,8 @@ pub(crate) fn check_set(
 }
 
 /// Validate a draft approval before connecting to the store.
-pub(crate) fn check_approve(
-    actor: &str,
-    request: &ApproveRequest,
-) -> Result<(), TaskError> {
-    check_name(actor, "the caller")?;
-    if request.note.trim().is_empty() {
-        return Err(TaskError::Invalid("the approval note is empty".into()));
-    }
-    check_text(&request.note, "the approval note", MAX_COMMENT)
+pub(crate) fn check_approve(actor: &str) -> Result<(), TaskError> {
+    check_name(actor, "the caller")
 }
 
 fn check_scope_path(path: &str) -> Result<(), TaskError> {
@@ -421,15 +415,6 @@ pub(crate) fn check_move(
             )));
         }
         check_text(reason, "the move reason", MAX_COMMENT)?;
-    }
-    if request.status == Status::Done {
-        let accept = request.accept.as_deref().unwrap_or_default();
-        if accept.trim().is_empty() {
-            return Err(TaskError::Invalid(
-                "moving a task to done needs a non-empty acceptance quote".into(),
-            ));
-        }
-        check_text(accept, "the acceptance quote", MAX_COMMENT)?;
     }
     Ok(())
 }
@@ -514,10 +499,10 @@ pub(crate) fn check_transition(
     }
     if from.status == Status::Draft
         && to.status == Status::Ready
-        && current.approval.is_none()
+        && !current.approved
     {
         return Err(TaskError::Invalid(
-            "a draft needs recorded approval before it can move to ready".into(),
+            "a draft needs approval before it can move to ready".into(),
         ));
     }
     Ok(())
@@ -610,7 +595,7 @@ pub(crate) fn task_record(
         summary: String::new(),
         attempts: 0,
         blocked_reason: None,
-        approval: None,
+        approved: false,
         approved_scope: Vec::new(),
         baseline: Vec::new(),
         created: now,
@@ -886,7 +871,6 @@ mod tests {
                 reason: None,
                 max_attempts: None,
                 baseline: None,
-                accept: None,
             },
         )
         .unwrap();
@@ -900,7 +884,6 @@ mod tests {
                     reason: None,
                     max_attempts: None,
                     baseline: None,
-                    accept: None,
                 },
             ),
             Err(TaskError::Invalid(_))
@@ -961,7 +944,7 @@ mod tests {
         assert_eq!(selected["id"], "a234");
         assert_eq!(selected["title"], "Store tasks");
         assert_eq!(project_task(full.clone(), Some(&[])), Map::new());
-        assert_eq!(project_task(full, None).len(), 23);
+        assert_eq!(project_task(full, None).len(), 24);
         assert!(matches!(
             check_fields(&["short".into()]),
             Err(TaskError::Invalid(_))

@@ -18,6 +18,8 @@ Tasks live in the store on the Pi (list them with the CLI or the TUI); `specs/ta
 - Remove the stale `specdev` MCP server entry from the operator's Claude Code config (it fails to connect).
 - Run `cargo agents sync` to review agent plugins after the dependency changes.
 - Review the track e2e test appended to `tests/cli.rs` (added with a shell heredoc, not the edit tool).
+- Approval strings removed (2026-12-01): approval is the boolean `approved` on a stored task, set by `A` in the TUI or `specdev task approve <id>`; closing takes no `--approval` either. Before using it on the Pi: `surrealkit sync` (adds `task.approved`), restart the server, `cargo install --path .` and `specdev skill update`. Drafts approved under the old string field need approving again.
+- Follow-up migration: drop the legacy `task.approval` field and the `approval` task-event kind (`database/schema/task.surql`, `EventKind::Approval` in `crates/api/src/task.rs`), after removing or rewriting old rows.
 
 ## Inbox
 

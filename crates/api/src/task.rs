@@ -224,6 +224,8 @@ pub enum EventKind {
     Comment,
     Report,
     Review,
+    /// Legacy: an approval quote from before approvals became a state. No
+    /// longer written; kept so old timelines still read.
     Approval,
     Remark,
 }
@@ -250,11 +252,7 @@ impl EventKind {
     pub fn is_comment(&self) -> bool {
         matches!(
             self,
-            Self::Comment
-                | Self::Report
-                | Self::Review
-                | Self::Approval
-                | Self::Remark
+            Self::Comment | Self::Report | Self::Review | Self::Remark
         )
     }
 }
@@ -312,9 +310,9 @@ pub struct Task {
     /// Why the task is blocked; absent unless it is blocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
-    /// The recorded draft approval note.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval: Option<String>,
+    /// Whether the human approved the draft.
+    #[serde(default)]
+    pub approved: bool,
     /// Project-relative paths in the approved implementation scope.
     #[serde(default)]
     pub approved_scope: Vec<String>,
@@ -460,13 +458,11 @@ pub struct SetRequest {
     pub patch: TaskPatch,
 }
 
-/// `POST /tasks/{id}/approve`: record the draft approval note if `version`
-/// is current.
+/// `POST /tasks/{id}/approve`: mark the draft approved if `version` is
+/// current.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApproveRequest {
     pub version: u64,
-    /// At most [`MAX_COMMENT`] characters.
-    pub note: String,
 }
 
 /// `POST /tasks/{id}/scope`: add and remove project-relative paths if
@@ -498,9 +494,6 @@ pub struct MoveRequest {
     /// Project-relative paths already changed when ready work starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<Vec<String>>,
-    /// The acceptance quote required for a move to done.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accept: Option<String>,
 }
 
 /// `POST /tasks/{id}/comment`: append a human-readable event. Only
@@ -576,7 +569,7 @@ mod tests {
             summary: "Done.".into(),
             attempts: 1,
             blocked_reason: None,
-            approval: Some("Go ahead.".into()),
+            approved: true,
             approved_scope: vec!["crates/api".into()],
             baseline: vec!["Cargo.lock".into()],
             created: 1_700_000_000_000,
@@ -665,7 +658,6 @@ mod tests {
         bare.source = None;
         bare.grade = None;
         bare.blocked_reason = None;
-        bare.approval = None;
         bare.slug = None;
         let json = serde_json::to_value(&bare).unwrap();
         for field in [
@@ -677,7 +669,6 @@ mod tests {
             "source",
             "grade",
             "blocked_reason",
-            "approval",
         ] {
             assert!(json.get(field).is_none(), "{json}");
         }
@@ -693,19 +684,22 @@ mod tests {
             "grade",
             "attempts",
             "blocked_reason",
-            "approval",
+            "approved",
             "approved_scope",
             "baseline",
         ] {
             json.as_object_mut().unwrap().remove(field);
         }
+        // A row from before approvals became a state still reads; the old
+        // quote is ignored and the draft counts as unapproved.
+        json["approval"] = serde_json::json!("Go ahead.");
         let old: Task = serde_json::from_value(json).unwrap();
         assert!(old.body.is_empty());
         assert!(old.slug.is_none());
         assert!(old.grade.is_none());
         assert_eq!(old.attempts, 0);
         assert!(old.blocked_reason.is_none());
-        assert!(old.approval.is_none());
+        assert!(!old.approved);
         assert!(old.approved_scope.is_empty());
         assert!(old.baseline.is_empty());
     }
@@ -761,10 +755,7 @@ mod tests {
                 ..empty_patch()
             },
         });
-        round_trip(&ApproveRequest {
-            version: 3,
-            note: "The draft is ready.".into(),
-        });
+        round_trip(&ApproveRequest { version: 3 });
         round_trip(&ScopeRequest {
             version: 3,
             add: vec!["crates/api".into()],
@@ -778,7 +769,6 @@ mod tests {
             reason: None,
             max_attempts: Some(2),
             baseline: Some(vec!["Cargo.lock".into()]),
-            accept: Some("All acceptance criteria pass.".into()),
         });
         round_trip(&CommentRequest {
             kind: EventKind::Report,
@@ -931,8 +921,8 @@ mod tests {
         assert!(patch.grade.is_none());
         assert_eq!(serde_json::to_value(patch).unwrap(), serde_json::json!({}));
         let approve: ApproveRequest =
-            serde_json::from_str(r#"{"version":1,"note":"Go ahead."}"#).unwrap();
-        assert_eq!(approve.note, "Go ahead.");
+            serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(approve.version, 1);
         let scope: ScopeRequest =
             serde_json::from_str(r#"{"version":1,"reason":"A new boundary."}"#)
                 .unwrap();
@@ -944,7 +934,6 @@ mod tests {
         assert!(move_request.reason.is_none());
         assert!(move_request.max_attempts.is_none());
         assert!(move_request.baseline.is_none());
-        assert!(move_request.accept.is_none());
         let link: LinkRequest =
             serde_json::from_str(r#"{"version":1,"to":"a2b3","kind":"blocks"}"#)
                 .unwrap();
@@ -970,12 +959,12 @@ mod tests {
             EventKind::Comment,
             EventKind::Report,
             EventKind::Review,
-            EventKind::Approval,
             EventKind::Remark,
         ] {
             assert!(kind.is_comment(), "{kind}");
         }
         for kind in [
+            EventKind::Approval,
             EventKind::Created,
             EventKind::Set,
             EventKind::Transition,

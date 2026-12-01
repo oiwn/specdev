@@ -1729,6 +1729,7 @@ fn transfer_task(key: &str, id: &str, title: &str) -> serde_json::Value {
         "acceptance": "",
         "review": "",
         "attempts": 0,
+        "approved": false,
         "approved_scope": [],
         "baseline": [],
         "created": 1,
@@ -1988,7 +1989,7 @@ fn service_import_refusal_exits_nonzero_with_the_existing_key() {
     server.join().unwrap();
 }
 
-const STATUS_BODY: &str = r#"{"version":"0.1.0","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"proj","name":"proj","root":"/x/proj"},"project_error":null,"store":{"endpoint":"ws://agentpi.example.ts.net:8000","namespace":"specdev","database":"tasks","auth_level":"root"},"cache":{"projects":2,"files":1,"functions":0}}"#;
+const STATUS_BODY: &str = r#"{"version":"0.1.0","model":{"state":"ready","device":"metal","active":false,"loads":1,"load_ms":911.0,"queue_wait_ms":0.0,"inference_ms":68.8,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":{"id":"proj","name":"proj","root":"/x/proj"},"project_error":null,"store":{"endpoint":"ws://db.example.net:8000","namespace":"specdev","database":"tasks","auth_level":"root"},"cache":{"projects":2,"files":1,"functions":0}}"#;
 
 #[test]
 fn service_status_sends_the_root_header_and_renders() {
@@ -2017,7 +2018,7 @@ fn service_status_sends_the_root_header_and_renders() {
     assert!(out.contains("project  proj · /x/proj · id proj"), "{out}");
     assert!(
         out.contains(
-            "store    configured · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks"
+            "store    configured · ws://db.example.net:8000 · namespace specdev · database tasks"
         ),
         "{out}"
     );
@@ -2035,10 +2036,7 @@ fn service_status_sends_the_root_header_and_renders() {
     let json: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(json["model"]["state"], "ready");
     assert_eq!(json["socket"], socket.display().to_string());
-    assert_eq!(
-        json["store"]["endpoint"],
-        "ws://agentpi.example.ts.net:8000"
-    );
+    assert_eq!(json["store"]["endpoint"], "ws://db.example.net:8000");
     assert_eq!(json["store"]["namespace"], "specdev");
     assert_eq!(json["store"]["database"], "tasks");
     assert_eq!(json["store"]["auth_level"], "root");
@@ -2098,7 +2096,7 @@ fn service_status_renders_untrusted_and_non_project_rows() {
 fn service_health_reports_components_and_exit_status() {
     let connected = serde_json::json!({
         "state": "connected",
-        "endpoint": "ws://agentpi.example.ts.net:8000",
+        "endpoint": "ws://db.example.net:8000",
         "namespace": "specdev",
         "database": "tasks",
         "auth_level": "root",
@@ -2110,13 +2108,13 @@ fn service_health_reports_components_and_exit_status() {
             connected.clone(),
             true,
             0,
-            "store    connected · SurrealDB 4.0.1 · 12 ms · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks",
+            "store    connected · SurrealDB 4.0.1 · 12 ms · ws://db.example.net:8000 · namespace specdev · database tasks",
         ),
         (
             connected.clone(),
             false,
             0,
-            "store    connected · SurrealDB 4.0.1 · 12 ms · ws://agentpi.example.ts.net:8000 · namespace specdev · database tasks",
+            "store    connected · SurrealDB 4.0.1 · 12 ms · ws://db.example.net:8000 · namespace specdev · database tasks",
         ),
         (
             serde_json::json!({"state": "unconfigured"}),
@@ -2200,10 +2198,7 @@ fn service_health_reports_components_and_exit_status() {
     assert_eq!(json["server"]["uptime_s"], 7);
     assert_eq!(json["store"]["state"], "connected");
     assert_eq!(json["store"]["version"], "4.0.1");
-    assert_eq!(
-        json["store"]["endpoint"],
-        "ws://agentpi.example.ts.net:8000"
-    );
+    assert_eq!(json["store"]["endpoint"], "ws://db.example.net:8000");
     assert_eq!(json["store"]["namespace"], "specdev");
     assert_eq!(json["store"]["database"], "tasks");
     assert_eq!(json["store"]["auth_level"], "root");
@@ -3433,6 +3428,7 @@ fn task_fixture() -> serde_json::Value {
         "review": "Pending.",
         "summary": "Done.",
         "attempts": 0,
+        "approved": false,
         "approved_scope": [],
         "baseline": [],
         "created": 1,
@@ -4162,7 +4158,7 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
     let acceptance_done = plan_done.replace("- [ ] cargo test", "- [x] cargo test");
     let draft = task_at("draft", None, 1, body);
     let mut approved = draft.clone();
-    approved["approval"] = serde_json::json!("go ahead");
+    approved["approved"] = serde_json::json!(true);
     approved["version"] = serde_json::json!(2);
     let ready = task_at("ready", None, 3, body);
     let implement = task_at("in-progress", Some("implement"), 4, body);
@@ -4223,7 +4219,7 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
         (code, out.trim(), err.as_str()),
         (0, "k7f3 created: Ship task commands", "")
     );
-    let (out, err, code) = run(&["task", "approve", "k7f3", "--note", "go ahead"]);
+    let (out, err, code) = run(&["task", "approve", "k7f3"]);
     assert_eq!(
         (code, out.trim(), err.as_str()),
         (0, "k7f3 v2: draft approved", "")
@@ -4269,7 +4265,7 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
         (code, out.trim(), err.as_str()),
         (0, "k7f3 v7: set body", "")
     );
-    let (out, err, code) = run(&["task", "done", "k7f3", "--approval", "ship it"]);
+    let (out, err, code) = run(&["task", "done", "k7f3"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
@@ -4293,10 +4289,7 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
     assert_eq!(request(0).0, "POST /tasks HTTP/1.1");
     assert_eq!(request(1).0, "GET /tasks/k7f3 HTTP/1.1");
     assert_eq!(request(2).0, "POST /tasks/k7f3/approve HTTP/1.1");
-    assert_eq!(
-        request(2).1,
-        serde_json::json!({"version": 1, "note": "go ahead"})
-    );
+    assert_eq!(request(2).1, serde_json::json!({"version": 1}));
     assert_eq!(
         request(4).1,
         serde_json::json!({"version": 2, "status": "ready"})
@@ -4319,7 +4312,7 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
     );
     assert_eq!(
         request(16).1,
-        serde_json::json!({"version": 9, "status": "done", "accept": "ship it"})
+        serde_json::json!({"version": 9, "status": "done"})
     );
 }
 
@@ -4329,7 +4322,7 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
     let body = "## Plan\n\n- [x] work\n\n## Acceptance\n\n- [x] test\n";
     let draft = task_at("draft", None, 3, body);
     let mut approved = draft.clone();
-    approved["approval"] = serde_json::json!("go ahead");
+    approved["approved"] = serde_json::json!(true);
     approved["version"] = serde_json::json!(4);
     let mut added = approved.clone();
     added["scope"] = serde_json::json!(["src", "tests"]);
@@ -4363,7 +4356,7 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
     );
     let run = |args: &[&str]| run_with_socket(tmp.path(), &socket, args, "");
 
-    let (out, err, code) = run(&["task", "approve", "k7f3", "--note", "go ahead"]);
+    let (out, err, code) = run(&["task", "approve", "k7f3"]);
     assert_eq!(
         (code, out.trim(), err.as_str()),
         (0, "k7f3 v4: draft approved", "")
@@ -4427,10 +4420,7 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
     let request = |index: usize| task_request_parts(&requests[index]);
     assert_eq!(request(0).0, "GET /tasks/k7f3 HTTP/1.1");
     assert_eq!(request(1).0, "POST /tasks/k7f3/approve HTTP/1.1");
-    assert_eq!(
-        request(1).1,
-        serde_json::json!({"version": 3, "note": "go ahead"})
-    );
+    assert_eq!(request(1).1, serde_json::json!({"version": 3}));
     assert_eq!(request(3).0, "POST /tasks/k7f3/scope HTTP/1.1");
     assert_eq!(
         request(3).1,
@@ -4483,12 +4473,8 @@ fn task_approve_prints_the_server_refusal_for_a_non_draft() {
             ("422 Unprocessable Entity", refusal.into()),
         ],
     );
-    let (out, err, code) = run_with_socket(
-        tmp.path(),
-        &socket,
-        &["task", "approve", "k7f3", "--note", "go ahead"],
-        "",
-    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["task", "approve", "k7f3"], "");
     assert_eq!((code, out.as_str()), (1, ""));
     assert_eq!(
         err,
@@ -4599,12 +4585,8 @@ fn task_done_preflights_the_whole_batch_and_dry_run_writes_nothing() {
             ("200 OK", task_view(ready)),
         ],
     );
-    let (out, err, code) = run_with_socket(
-        tmp.path(),
-        &socket,
-        &["task", "done", "k7f3", "a2b3", "--approval", "ship it"],
-        "",
-    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["task", "done", "k7f3", "a2b3"], "");
     assert_eq!((code, out.as_str()), (1, ""));
     assert!(err.contains("nothing closed; fix these first:"), "{err}");
     assert!(
@@ -4627,7 +4609,7 @@ fn task_done_preflights_the_whole_batch_and_dry_run_writes_nothing() {
     let (out, err, code) = run_with_socket(
         tmp.path(),
         &socket,
-        &["task", "done", "k7f3", "--approval", "ship it", "--dry-run"],
+        &["task", "done", "k7f3", "--dry-run"],
         "",
     );
     assert_eq!(code, 0, "{err}");
@@ -4889,7 +4871,7 @@ fn task_brief_prints_the_working_fields_and_last_comments() {
             task_event("e2", at + 60_000, "worker-1", "report", "Old report."),
             task_event("e3", at + 120_000, "worker-1", "review", "Looks good.\nOne concern."),
             task_event("e4", at + 180_000, "worker-2", "remark", "Use the API types."),
-            task_event("e5", at + 240_000, "orch", "approval", "Approved."),
+            task_event("e5", at + 240_000, "orch", "comment", "Approved."),
         ],
     });
     let (socket, server) = fake_server(
@@ -4918,7 +4900,7 @@ fn task_brief_prints_the_working_fields_and_last_comments() {
              scope: src, crates/api\n\n\
              ## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n\n\
              relates a2b3\nblocks c4d5\n\n\
-             ## comments\n{} worker-2 remark\nUse the API types.\n\n{} orch approval\nApproved.",
+             ## comments\n{} worker-2 remark\nUse the API types.\n\n{} orch comment\nApproved.",
             task_clock(at + 180_000),
             task_clock(at + 240_000),
         )

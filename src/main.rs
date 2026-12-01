@@ -77,8 +77,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Commands {
-    /// Scaffold specs/ directory with core spec files, then offer to trust
-    /// this git root for specdev-server (~/.specdev/trusted.toml)
+    /// Set up specs/ and trust the project
+    ///
+    /// Scaffolds the specs/ directory with the core spec files, then offers to
+    /// trust this git root for specdev-server (recorded in
+    /// ~/.specdev/trusted.toml) so the store accepts its tasks.
     Init {
         /// Trust this directory for specdev-server without asking
         #[arg(short = 'y', long)]
@@ -87,11 +90,15 @@ enum Commands {
         #[arg(long, value_name = "SLUG")]
         slug: Option<String>,
     },
-    /// Scan specs/ for unresolved ^^^ markers
+    /// List unresolved ^^^ remarks in specs/
     Scan,
-    /// Show spec directory health and status
+    /// Spec directory health at a glance
     Status,
-    /// Normalize spec Markdown: unwrap paragraphs, `-` bullets, blank lines around headings
+    /// Normalize spec Markdown
+    ///
+    /// Unwraps hard-wrapped paragraphs, uses `-` for bullets, and puts blank
+    /// lines around headings. Without files it formats every Markdown file
+    /// under specs/ and the open tracks.
     Fmt {
         /// Files to format; must be inside the default set (Markdown under specs/ and open tracks)
         files: Vec<PathBuf>,
@@ -99,7 +106,11 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Validate spec, track, quality, and formatting rules
+    /// Validate specs, tracks, and formatting
+    ///
+    /// Checks spec and track structure, quality rules, Markdown formatting,
+    /// and whether the installed skill is current. Errors exit non-zero;
+    /// warnings don't.
     Check {
         /// List every size warning instead of summarizing those for unchanged files
         #[arg(long)]
@@ -108,17 +119,22 @@ enum Commands {
         #[arg(long)]
         staged: bool,
     },
-    /// List spec files; use --stats for a structural breakdown
+    /// List spec files
     List {
         /// Show per-file heading/checkbox/word stats instead of the simple list
         #[arg(long)]
         stats: bool,
     },
-    /// Interactive spec viewer: browse specs, stored tasks, and tracks, and add
-    /// one-line ^^^ remarks on a block
+    /// Interactive viewer for the operator
+    ///
+    /// Browse specs, tracks, and stored tasks; add one-line ^^^ remarks on a
+    /// block, tick checkboxes, and approve drafts. Meant for the human, not
+    /// for agents.
     Tui,
-    /// Per-function code stats for Rust sources (complexity, nesting, length),
-    /// parsed and cached by specdev-server
+    /// Per-function code stats for Rust sources
+    ///
+    /// Complexity, nesting, and length for each function, parsed and cached
+    /// by specdev-server.
     Stats {
         /// Files or directories inside the project, relative to the current
         /// directory (default: the current directory); directories are
@@ -130,7 +146,10 @@ enum Commands {
         #[command(subcommand)]
         command: SkillCommands,
     },
-    /// Manage tasks stored by specdev-server
+    /// Manage stored tasks
+    ///
+    /// Tasks live in specdev-server's store: create, read, edit, tick, and move
+    /// them through the pipeline (draft, ready, in progress, approval, done).
     #[command(name = "task", alias = "issue")]
     Task {
         #[command(flatten)]
@@ -138,37 +157,48 @@ enum Commands {
         #[command(subcommand)]
         command: task::TaskCommands,
     },
-    /// Inspect and update projects stored by specdev-server
+    /// Inspect and update stored projects
     Project {
         #[command(subcommand)]
         command: project::ProjectCommands,
     },
-    /// Manage tracks (continuous tasks) in specs/tracks/
+    /// Manage tracks in specs/tracks/
+    ///
+    /// A track is a continuous task: a goal worked unit by unit, with dated
+    /// checkpoints.
     Track {
         #[command(subcommand)]
         command: TrackCommands,
     },
-    /// Talk to the local specdev-server
+    /// Run and check the local specdev-server
     Service {
         #[command(subcommand)]
         command: ServiceCommands,
     },
-    /// Advisory decision from hosted Jev via specdev-server: a JSON request on stdin
-    /// ({"state": "...", "questions": {...}}), probabilities on stdout
+    /// Ask the decision model for probabilities
+    ///
+    /// Reads a JSON request on stdin, {"state": "...", "questions": {...}},
+    /// sends it through specdev-server to hosted Jev, and prints the
+    /// probabilities per option. Advisory only.
     Decide,
-    /// Exchange messages with other agents through the task store; threads are the mailboxes
+    /// Messages between agents
+    ///
+    /// Messages go through the task store; each thread is a mailbox.
     Msg {
         #[command(flatten)]
         agent: msg::As,
         #[command(subcommand)]
         command: msg::MsgCommands,
     },
-    /// Telemetry events in the task store; the JSONL logs in ~/.specdev/ are the source
+    /// Telemetry events
+    ///
+    /// Events are kept in the task store; the JSONL logs in ~/.specdev/ are
+    /// their source.
     Events {
         #[command(subcommand)]
         command: events::EventsCommands,
     },
-    /// The herdr workspace described by .ws.ron
+    /// The herdr workspace from .ws.ron
     #[cfg(feature = "herdr")]
     Ws {
         #[command(subcommand)]
@@ -178,15 +208,21 @@ enum Commands {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum ServiceCommands {
-    /// Start specdev-server in the background; logs go to ~/.specdev/logs/server.log
+    /// Start specdev-server in the background
+    ///
+    /// Logs go to ~/.specdev/logs/server.log.
     Start,
     /// Stop the running specdev-server
     Stop,
     /// Server version, decider state, queue, and this directory's project
     Status,
-    /// Check the server and its remote store; exits non-zero if either is down
+    /// Check the server and its remote store
+    ///
+    /// Exits non-zero if either is down.
     Health,
-    /// Export the caller's project, or every project, as a portable JSON backup
+    /// Back up projects as portable JSON
+    ///
+    /// Exports the caller's project, or every project with --all.
     Export {
         /// Include every stored project instead of only the caller's
         #[arg(long)]
@@ -217,12 +253,17 @@ enum TrackCommands {
     },
     /// List open tracks with their current unit and last checkpoint
     List,
-    /// Show a track: goal, current unit, acceptance, and recent checkpoints
+    /// Show a track
+    ///
+    /// Prints the goal, the current unit, its acceptance, and the recent
+    /// checkpoints.
     Show {
         /// Track slug (the file name without .md)
         slug: String,
     },
-    /// Record a checkpoint: a dated line in the track and a CHANGELOG entry
+    /// Record a track checkpoint
+    ///
+    /// Adds a dated line to the track and an entry to CHANGELOG.md.
     Checkpoint {
         /// Track slug (the file name without .md)
         slug: String,
@@ -241,8 +282,10 @@ enum SkillCommands {
     },
     /// Check whether the installed skill is up to date, stale, or modified
     Check,
-    /// Update the bundled skills in every scope where any is installed; skip
-    /// the other scopes
+    /// Update the installed skills
+    ///
+    /// Updates the bundled skills in every scope where any is installed and
+    /// skips the other scopes.
     Update,
 }
 

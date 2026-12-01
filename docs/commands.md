@@ -85,7 +85,7 @@ specdev issue brief k7f3 [--last 5]
 - `new` takes `--kind` (bug, feature, chore, research, maintenance), `--priority` (p0 to p3, default p2), `--risk` (safe, needs-approval, destructive), repeated `--label` and `--scope`, `--parent`, `--source`, and the text fields `--goal`, `--plan`, `--acceptance`. A task starts as `draft` at version 1.
 - `set`, `move` and `link` name the version they read. A stale version is refused with one line, `k7f3: stale version 3, current is 5; re-read with issue show`, and a non-zero exit. `set` changes only the fields given; a repeated `--label` or `--scope` replaces the whole list.
 - `move` goes to any status (`draft`, `ready`, `in-progress`, `approval`, `done`, `blocked`, `dropped`); a stage (`implement`, `verify`, `review`, `fix`) only with `in-progress`.
-- `comment` appends to the task's timeline without a version: `--kind` comment (default), report, review, remark, or approval; the body comes from `--body` or stdin, at most 4,000 characters.
+- `comment` appends to the task's timeline without a version: `--kind` comment (default), report, review, or remark; the body comes from `--body` or stdin, at most 4,000 characters.
 - `log` prints the timeline, one line per event (what a `set` or `move` changed included). `brief` prints what a worker needs: the header, goal, plan, acceptance, scope, links, and the last comments.
 - Text values may start with `-` (a Markdown checklist). Output is one line per item and one line on success; `--format json|toon` prints the server's records.
 
@@ -140,12 +140,12 @@ It requires the `herdr` cargo feature (on by default) and herdr itself. The core
 The happy path is `draft -> ready -> implement -> verify -> review -> approval -> done`.
 
 1. Create a draft with `specdev task new <slug>`. Declare scope, write the plan and acceptance checks, and review it with the human.
-2. The agent proposes a formal approval string (for example `Approved 0007: add search filters; scope src/search.rs.`). Once the human confirms it, record it with `specdev task approve <id> --note "<confirmed string>"`, then advance to ready. Open human remarks prevent this transition.
+2. The human approves the draft: `A` on it in `specdev tui`, or a yes in chat, after which the agent runs `specdev task approve <id>`. Then advance to ready. Open human remarks prevent this transition. Approval is a state; the task body is the record of what was approved.
 3. Advance again to implement. One task may be in progress at a time; tasks awaiting final approval do not prevent another from starting.
 4. Implement within scope and tick completed Plan items. Add newly needed paths with `task scope` before editing them.
 5. Run the Acceptance commands and tick only checks that passed. The agent runs commands; specdev checks the recorded results.
-6. Review the diff and write `## Review`. Show the result to the human with a proposed acceptance string (for example `Accepted 0007: search filters by tag and date; excluded: saved searches.`).
-7. Resolve any required Manual checks with evidence, then close the task with `specdev task done <id> --approval "<confirmed string>"`. The log records the formal string the human agreed to, not casual chat.
+6. Review the diff and write `## Review`. Show the result to the human and ask them to accept it.
+7. Resolve any required Manual checks with evidence, then, once the human accepts, close the task with `specdev task done <id>`.
 
 State commands own frontmatter and `## Log`; task prose is preserved. They refuse changes that would introduce task validation errors. Files already changed when implementation begins form a scope baseline; editing them again makes them subject to scope checks.
 
@@ -154,7 +154,7 @@ specdev task new improve-search
 specdev task scope improve-search add src/search.rs --reason "Implement search changes"
 
 # After writing and reviewing the draft
-specdev task approve improve-search --note "Approved 0007: add search filters; scope src/search.rs."
+specdev task approve improve-search   # or the human presses A in specdev tui
 specdev task advance improve-search
 specdev task advance improve-search
 
@@ -162,7 +162,7 @@ specdev task advance improve-search
 specdev task advance improve-search --to approval
 
 # After the human accepts the result and manual checks are resolved
-specdev task done improve-search --approval "Accepted 0007: search filters by tag and date."
+specdev task done improve-search
 ```
 
 `advance --to approval` walks through verify and review in one call, checking every gate. If a gate fails, it writes nothing. It does not walk out of draft.
@@ -177,7 +177,7 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 - `task set <id> <field> <value>` sets `source`, `grade`, `depends`, or configured extra fields. Dependencies are comma-separated IDs; an empty value clears a field.
 - `task block <id> --reason "..."` records an obstacle; the human decides where work resumes.
 - `task drop <ids...> --reason "..."` closes tasks that won't be done (superseded, duplicate) from any open status: status `dropped`, moved to `specs/tasks/done/`, no CHANGELOG entry.
-- `task done <ids...> --approval "..." --dry-run` previews batch closure. Every task must pass before any closes.
+- `task done <ids...> --dry-run` previews batch closure. Every task must pass before any closes.
 - `task index` regenerates `specs/tasks/_index.md`.
 
 ## Check and format
@@ -209,7 +209,7 @@ Every `specdev` call, every `specdev-server` request and every mail write is app
 Lines from before the envelope (no `v`) stay in the files and are skipped by the event table. Stdout is not recorded.
 
 - **Session:** `SPECDEV_SESSION` when set; otherwise the project directory. The CLI passes it to the server in the `specdev-session` header. Set `SPECDEV_SESSION` per agent session to tell sessions apart.
-- **Privacy:** message bodies (`--body`) and `decide` input are logged as their length only; other prose arguments (`--reason`, `--note`, `--approval`) are kept in full. The directory is 0700 and the files 0600.
+- **Privacy:** message bodies (`--body`) and `decide` input are logged as their length only; other prose arguments (such as `--reason`) are kept in full. The directory is 0700 and the files 0600.
 - **In the store:** specdev-server copies new events into the `event` table in the background; `specdev events reindex` rebuilds that table from the files ([server](server.md#events)).
 - **Off:** `SPECDEV_CALL_LOG=0` (CLI and server) or `[log] calls = false` in `specdev.toml` (CLI, per project). A failed write never changes a command's output or exit code.
 - No rotation and no analysis command yet; the files are plain JSON lines.

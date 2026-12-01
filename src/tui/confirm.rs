@@ -66,6 +66,10 @@ impl ConfirmPopup {
                 format!("delete \"^^^ {}\"?", short(remark_text(original))),
                 "y delete · n or Esc keeps it",
             ),
+            Pending::Approve { id, .. } => (
+                format!("approve {id}?"),
+                "y approve · n or Esc leaves it a draft",
+            ),
         }
     }
 }
@@ -156,6 +160,7 @@ fn title(pending: &Pending) -> String {
         Pending::Delete(..) | Pending::DeleteStored { .. } => {
             " delete remark ".to_string()
         }
+        Pending::Approve { .. } => " approve draft ".to_string(),
     }
 }
 
@@ -165,6 +170,9 @@ fn question(pending: &Pending) -> String {
         Pending::Quit => "Quit specdev tui?".to_string(),
         Pending::Delete(_, original) | Pending::DeleteStored { original, .. } => {
             format!("Delete \"^^^ {}\"?", short(remark_text(original)))
+        }
+        Pending::Approve { id, title, .. } => {
+            format!("Approve {id}?\n{}", short(title))
         }
     }
 }

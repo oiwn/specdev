@@ -77,7 +77,7 @@ pub const TASK: &str = "/tasks/{id}";
 /// `POST`: patch editable fields if the supplied version is current
 /// ([`SetRequest`](crate::task::SetRequest)).
 pub const TASK_SET: &str = "/tasks/{id}/set";
-/// `POST`: record the draft approval note if the supplied version is current
+/// `POST`: mark the draft approved if the supplied version is current
 /// ([`ApproveRequest`](crate::task::ApproveRequest)).
 pub const TASK_APPROVE: &str = "/tasks/{id}/approve";
 /// `POST`: change implementation scope with a reason if the supplied version
@@ -86,7 +86,7 @@ pub const TASK_SCOPE: &str = "/tasks/{id}/scope";
 /// `POST`: change status and optionally stage if the supplied version is
 /// current ([`MoveRequest`](crate::task::MoveRequest)).
 pub const TASK_MOVE: &str = "/tasks/{id}/move";
-/// `POST`: append a comment, report, review, approval, or remark
+/// `POST`: append a comment, report, review, or remark
 /// ([`CommentRequest`](crate::task::CommentRequest)).
 pub const TASK_COMMENT: &str = "/tasks/{id}/comment";
 /// `GET`: the task's history ([`TaskEvents`](crate::task::TaskEvents)).

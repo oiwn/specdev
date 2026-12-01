@@ -29,7 +29,7 @@ Make `specdev tui` and the CLI's text output easy to use at a glance for the ope
 ### Operator checks (current)
 
 - [ ] the scroll margin on a long list
-- [ ] the halalyx task list once its tasks have slugs (`● <id> <slug>`, colors, the `done` group)
+- [ ] a real project's task list once its tasks have slugs (`● <id> <slug>`, colors, the `done` group)
 - [ ] remarks on `specs/tui.md` (the draft spec and its open questions)
 
 ### Right padding for every remark kind (from release-bugs)

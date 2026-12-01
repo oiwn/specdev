@@ -6,7 +6,7 @@ The task store and the way agents work with it: tasks in SurrealDB through specd
 
 ## State
 
-- **Store:** specdev-server talks to SurrealDB 4 on the operator's Raspberry Pi (`ws://agentpi:8000`), `SURREALDB_*` in `~/.specdev/.env`. Writes are serialized and retried over the whole error chain; reads retry too. Schema in `database/schema/*.surql`, applied by the operator with `surrealkit sync`. `specdev service export|import` move all data (original keys, one transaction per project).
+- **Store:** specdev-server talks to SurrealDB 4 on the operator's Raspberry Pi (LAN endpoint), `SURREALDB_*` in `~/.specdev/.env`. Writes are serialized and retried over the whole error chain; reads retry too. Schema in `database/schema/*.surql`, applied by the operator with `surrealkit sync`. `specdev service export|import` move all data (original keys, one transaction per project).
 - **Projects** are records keyed by slug; the trust file maps a checkout to a slug; every task route creates the record on first use.
 - **Tasks** live only in the store: one Markdown body plus fields (status, stage, kind, priority, risk, grade, labels, assignee, scope, approval, approved scope, baseline, attempts, blocked reason, slug, version). `specdev task new --slug | show | list | edit | tick | set | scope | approve | advance [--to] | block | drop | done | comment | link | log | brief`; every command takes an id or a slug. Gates run in the CLI over the body (`src/gate.rs`); the server enforces legal moves (`crates/api/src/pipeline.rs`), one in-progress task per project, approval before ready, the attempts cap, and versions.
 - **check and scan** read the store: out-of-scope against the in-progress task's scope minus its baseline, `ctx-task-inactive`, open remarks in open task bodies; one `store-unreachable` warning when down. Old `specdev.toml` task keys warn (`config-legacy`) instead of failing.
@@ -40,7 +40,7 @@ Operator, 2026-11-30: "I think this is a shitshow, we should prevent agents from
   - fewer states: draft, ready, active, review, done, plus blocked and dropped; no implement/verify/review/fix stages, no attempts counter;
   - Plan boxes are the agent's notes, gating nothing;
   - one evidence call, `specdev task submit <id> --summary "…" --check "<command>: pass" …`, moves active → review in one write and stores one report: files changed since the task started (read from git), changes outside scope, the stated result per Acceptance item; it refuses when nothing in scope changed or an item has no result;
-  - review is the operator's: read the report in the TUI, confirm the acceptance string, the agent records it with `task done`; no agent-written `## Review` gate.
+  - review is the operator's: read the report in the TUI and accept (no quoted string since approvals became a flag), the agent records it with `task done`; no agent-written `## Review` gate.
 - **Open: should `submit` run the Acceptance commands itself?** Only that makes the evidence real; it breaks "specdev runs no project commands" (`AGENTS.md`). Orch's lean: start without it, add it if stated results turn out false.
 - Lands together with unit 2 (one schema sync), then skills, docs and the TUI header follow.
 

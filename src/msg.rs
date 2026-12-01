@@ -31,7 +31,11 @@ pub struct As {
 
 #[derive(Subcommand, Debug, PartialEq)]
 pub enum MsgCommands {
-    /// Start a thread with someone, or post into an existing thread; prints `<mid> in <tid>`
+    /// Start a thread or post into one
+    ///
+    /// `--subject` starts a new thread with the recipient; `--thread` posts
+    /// into an existing one. The body comes from `--body` or stdin. Prints
+    /// `<mid> in <tid>`.
     Send {
         /// Recipient's name or name@slug; joins the thread when new
         #[arg(long, value_parser = parse_address)]
@@ -56,7 +60,10 @@ pub enum MsgCommands {
         #[arg(long)]
         body: Option<String>,
     },
-    /// Reply to a message in its thread, to its sender; prints `<mid> in <tid>`
+    /// Reply to a message
+    ///
+    /// Posts in the message's thread, addressed to its sender. Prints
+    /// `<mid> in <tid>`.
     Reply {
         /// The message id, as `send` and `inbox` print it
         id: String,
@@ -72,7 +79,10 @@ pub enum MsgCommands {
         /// The message id
         id: String,
     },
-    /// Print a thread: one line per message, then the bodies of the unseen ones; moves the cursor
+    /// Print a thread and mark it read
+    ///
+    /// One line per message, then the bodies of the unseen ones; moves your
+    /// read cursor to the end.
     Thread {
         /// The thread id
         id: String,
@@ -80,7 +90,10 @@ pub enum MsgCommands {
         #[arg(long, value_name = "N")]
         last: Option<usize>,
     },
-    /// Open threads with unseen messages, or `nothing new`; --wait keeps asking
+    /// Threads with unseen messages
+    ///
+    /// Lists open threads with unseen messages, or prints `nothing new`.
+    /// --wait keeps asking for that many seconds.
     Inbox {
         /// Seconds to keep asking when nothing is new; 0 asks once
         #[arg(long, default_value_t = 0, value_name = "SECS")]

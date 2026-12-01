@@ -16,8 +16,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use specdev_api::task::{
-    CommentRequest, Kind, Priority, Risk, SetRequest, Stage, Status, Task,
-    TaskEvent, TaskEvents, TaskList, TaskView,
+    ApproveRequest, CommentRequest, Kind, Priority, Risk, SetRequest, Stage,
+    Status, Task, TaskEvent, TaskEvents, TaskList, TaskView,
 };
 
 use super::app::{Model, to_event};
@@ -231,6 +231,19 @@ impl StoreClient for MemoryStore {
             };
             state.events.push(event.clone());
             json!(event)
+        } else if path
+            == specdev_api::routes::TASK_APPROVE.replace("{id}", &state.task.id)
+        {
+            let request: ApproveRequest = serde_json::from_value(body).unwrap();
+            if request.version != state.task.version {
+                return Err(
+                    "specdev-server: task version conflict (conflict)".into()
+                );
+            }
+            state.task.version += 1;
+            state.task.updated += 1;
+            state.task.approved = true;
+            json!({ "task": state.task.clone() })
         } else {
             return Err(format!("unexpected POST {path}"));
         };
@@ -290,7 +303,7 @@ fn stored_task() -> Task {
         summary: "Shipped in the TUI.".into(),
         attempts: 0,
         blocked_reason: None,
-        approval: None,
+        approved: false,
         approved_scope: Vec::new(),
         baseline: Vec::new(),
         created: 1,
@@ -885,9 +898,9 @@ fn tasks_are_ordered_by_status_and_recency_with_done_last() {
 #[test]
 fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
     let project = Project::new(&[("specs/ctx.md", "# Context\n")]);
-    fs::create_dir_all(project.dir.path().join("specs/crawlers")).unwrap();
-    project.write("specs/crawlers/bpjph.md", "# BPJPH\n");
-    project.write("specs/crawlers/cicot.md", "# CICOT\n");
+    fs::create_dir_all(project.dir.path().join("specs/research")).unwrap();
+    project.write("specs/research/latency.md", "# Latency\n");
+    project.write("specs/research/queue.md", "# Queue\n");
     let tasks = vec![
         task_with(
             "a111",
@@ -911,12 +924,12 @@ fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
         "▸ done  2",
         "── specs",
         "ctx",
-        "▸ crawlers  2",
+        "▸ research  2",
     ] {
         assert!(screen.contains(text), "`{text}` missing: {screen}");
     }
     assert!(
-        !screen.contains("bpjph") && !screen.contains("finished"),
+        !screen.contains("latency") && !screen.contains("finished"),
         "folded away: {screen}"
     );
     assert_eq!(h.pointed(), "● a111 working i");
@@ -941,54 +954,76 @@ fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
     h.ch('s');
     assert_eq!(h.pointed(), "ctx");
     h.key(KeyCode::Down);
-    assert_eq!(h.pointed(), "▸ crawlers  2");
+    assert_eq!(h.pointed(), "▸ research  2");
     h.key(KeyCode::Enter);
-    assert_eq!(h.pointed(), "▾ crawlers");
+    assert_eq!(h.pointed(), "▾ research");
     let screen = h.screen();
     assert!(
-        screen.contains("bpjph") && screen.contains("cicot"),
+        screen.contains("latency") && screen.contains("queue"),
         "{screen}"
     );
     h.key(KeyCode::Down);
-    assert_eq!(h.pointed(), "bpjph");
-    assert!(h.screen().contains("/specs/crawlers/bpjph.md"));
+    assert_eq!(h.pointed(), "latency");
+    assert!(h.screen().contains("/specs/research/latency.md"));
     // `←` goes up to the folder's row, then closes it; the view keeps the file.
     h.key(KeyCode::Left);
-    assert_eq!(h.pointed(), "▾ crawlers");
+    assert_eq!(h.pointed(), "▾ research");
     h.key(KeyCode::Left);
-    assert_eq!(h.pointed(), "▸ crawlers  2");
-    assert!(h.screen().contains("/specs/crawlers/bpjph.md"));
-    assert!(!h.screen().contains("cicot"));
+    assert_eq!(h.pointed(), "▸ research  2");
+    assert!(h.screen().contains("/specs/research/latency.md"));
+    assert!(!h.screen().contains("queue"));
     // A reload finds the folder as the operator left it.
-    h.project.write("specs/crawlers/third.md", "# Third\n");
+    h.project.write("specs/research/third.md", "# Third\n");
     h.model.refresh_browser();
-    assert_eq!(h.pointed(), "▸ crawlers  3");
-    assert!(!h.screen().contains("cicot"));
+    assert_eq!(h.pointed(), "▸ research  3");
+    assert!(!h.screen().contains("queue"));
 }
 
 #[test]
 fn stored_task_header_says_what_the_task_waits_for() {
     let cases = [
-        (Status::Draft, None, None, "waits for approval"),
-        (Status::Ready, None, None, "waits to start"),
+        (
+            Status::Draft,
+            None,
+            None,
+            false,
+            "waits for your approval (A)",
+        ),
+        (
+            Status::Draft,
+            None,
+            None,
+            true,
+            "approved: waits for the agent",
+        ),
+        (Status::Ready, None, None, false, "waits to start"),
         (
             Status::InProgress,
             Some(Stage::Verify),
             None,
+            false,
             "in progress (verify)",
         ),
-        (Status::Approval, None, None, "waits for your acceptance"),
+        (
+            Status::Approval,
+            None,
+            None,
+            false,
+            "waits for your acceptance",
+        ),
         (
             Status::Blocked,
             None,
             Some("waiting for api"),
+            false,
             "blocked: waiting for api",
         ),
     ];
-    for (status, stage, reason, expected) in cases {
+    for (status, stage, reason, approved, expected) in cases {
         let project = Project::new(&[]);
         let mut task = task_with("k7f3", Some("wait-task"), status, stage, 2);
         task.blocked_reason = reason.map(str::to_string);
+        task.approved = approved;
         let browser = online_browser(&project, task.clone());
         let store = MemoryStore::new(task);
         let mut h = Harness::start_with_store(project, browser, store);
@@ -1459,6 +1494,93 @@ fn a_stored_comment_uses_the_comment_composer_and_timeline() {
     assert_eq!(posts[0].1["kind"], "comment");
     assert_eq!(posts[0].1["body"], "looks good");
     assert!(h.screen().contains("operator comment: looks good"));
+}
+
+fn stored_draft() -> Task {
+    Task {
+        status: Status::Draft,
+        stage: None,
+        ..stored_task()
+    }
+}
+
+#[test]
+fn shift_a_approves_a_draft_after_a_yes() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_draft());
+    let store = MemoryStore::new(stored_draft());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    assert!(h.screen().contains("waits for your approval (A)"));
+
+    // `n` and Esc leave it a draft and send nothing.
+    for answer in [KeyCode::Char('n'), KeyCode::Esc] {
+        h.ch('A');
+        assert!(h.shows_box("approve draft"));
+        assert!(h.screen().contains("Approve k7f3?"));
+        assert!(h.screen().contains("Show stored tasks"));
+        h.key(answer);
+        assert!(!h.shows_box("approve draft"));
+        assert!(h.bar().contains("still a draft"), "{}", h.bar());
+    }
+    assert!(store.posts().is_empty());
+
+    // From the view too: `y` approves at the version on screen.
+    h.key(KeyCode::Right);
+    h.ch('A');
+    h.ch('y');
+    h.settle_store();
+    let posts = store.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].0,
+        specdev_api::routes::TASK_APPROVE.replace("{id}", "k7f3")
+    );
+    assert_eq!(posts[0].1, json!({ "version": 3 }));
+    assert!(h.model.stored_view().unwrap().task.approved);
+    assert!(h.screen().contains("approved: waits for the agent"));
+
+    h.ch('A');
+    assert!(!h.shows_box("approve draft"));
+    assert!(h.bar().contains("k7f3 is already approved"), "{}", h.bar());
+    assert_eq!(store.posts().len(), 1);
+}
+
+#[test]
+fn shift_a_refuses_a_non_draft_or_open_remarks() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.ch('A');
+    assert!(!h.shows_box("approve draft"));
+    assert!(
+        h.bar()
+            .contains("only a draft is approved; k7f3 is in-progress"),
+        "{}",
+        h.bar()
+    );
+
+    let mut remarked = stored_draft();
+    remarked.body = "## Plan\n\n- [ ] one\n\n^^^ why one?\n".into();
+    let project = grouped();
+    let browser = online_browser(&project, remarked.clone());
+    let store = MemoryStore::new(remarked);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.ch('A');
+    assert!(!h.shows_box("approve draft"));
+    assert!(
+        h.bar()
+            .contains("1 open ^^^ remark(s): wait for the answers, then approve"),
+        "{}",
+        h.bar()
+    );
+    assert!(store.posts().is_empty());
 }
 
 #[test]

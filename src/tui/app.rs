@@ -39,7 +39,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use specdev_api::task::EventKind;
+use specdev_api::task::{EventKind, Status};
 use tuirealm::application::Application;
 use tuirealm::component::AppComponent;
 use tuirealm::event::{Event, Key, KeyEvent, KeyModifiers, NoUserEvent};
@@ -155,6 +155,8 @@ pub enum Msg {
     TickCursor,
     /// Compose a stored task's timeline comment.
     CommentTask,
+    /// `A`: ask to approve the stored draft that is open.
+    ApproveTask,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +408,7 @@ impl Model {
             Msg::Confirmed(yes) => self.confirmed(yes),
             Msg::TickCursor => self.tick_cursor(),
             Msg::CommentTask => self.start_task_comment(),
+            Msg::ApproveTask => self.start_approve(),
         }
         None
     }
@@ -1028,6 +1031,46 @@ impl Model {
         );
     }
 
+    /// `A`: ask to approve the open stored draft. Only a draft with no open
+    /// `^^^` remark is asked about; the answer goes through `confirmed`.
+    fn start_approve(&mut self) {
+        if !self.stored_task_open() {
+            self.notice = "approval needs a stored task".to_string();
+            return;
+        }
+        if !self.stored_writable() {
+            return;
+        }
+        let Some(view) = self.task_view() else {
+            return;
+        };
+        let version = view.version();
+        let Some(task) = view.task().cloned() else {
+            return;
+        };
+        if task.status != Status::Draft {
+            self.notice =
+                format!("only a draft is approved; {} is {}", task.id, task.status);
+            return;
+        }
+        if task.approved {
+            self.notice = format!("{} is already approved", task.id);
+            return;
+        }
+        let open = crate::scan::count_markers(&task.body).0;
+        if open > 0 {
+            self.notice = format!(
+                "{open} open ^^^ remark(s): wait for the answers, then approve"
+            );
+            return;
+        }
+        self.ask(Pending::Approve {
+            id: task.id,
+            version,
+            title: task.title,
+        });
+    }
+
     fn stored_writable(&mut self) -> bool {
         if self.browser.tasks_stale() {
             self.notice = "offline: read only".to_string();
@@ -1469,9 +1512,15 @@ impl Model {
             (true, Some(target @ Pending::DeleteStored { .. })) => {
                 self.delete_stored_remark(target)
             }
+            (true, Some(Pending::Approve { id, version, .. })) => {
+                self.send_store(Request::Approve { id, version });
+            }
             (true, Some(Pending::Quit)) => self.quit = true,
             (false, Some(Pending::Delete(..) | Pending::DeleteStored { .. })) => {
                 self.notice = "kept".to_string()
+            }
+            (false, Some(Pending::Approve { .. })) => {
+                self.notice = "still a draft".to_string()
             }
             (false, Some(Pending::Quit)) => self.notice = "staying".to_string(),
             _ => {}

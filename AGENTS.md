@@ -43,6 +43,7 @@ does not load the specdev skill.
 - Soft wraps: one line per paragraph or bullet; don't hard-wrap.
 - Code blocks only for literal content: file formats, commands, config, type sketches.
 - Never write `^^^` (the human's marker); answer with `&&&`. Compress only when asked.
+- **Never leak other projects.** Specs, tracks, stored tasks, code, tests, fixtures, commit messages, and docs never name the operator's other projects or carry their details (names, domains, file names, task ids, hosts, paths). Use neutral placeholders (`alpha`, `research/latency.md`, `db.example.net`) instead.
 
 ## Working rules
 

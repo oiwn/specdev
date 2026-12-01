@@ -452,8 +452,8 @@ impl SurrealTasks {
                     project,
                     &resolved,
                     request.version,
-                    "approval = $approval",
-                    json!({ "approval": request.note }),
+                    "approved = true",
+                    json!({}),
                     now,
                 )
                 .await?;
@@ -463,7 +463,7 @@ impl SurrealTasks {
                     now,
                     actor,
                     EventKind::DraftApproved,
-                    &request.note,
+                    "",
                     None,
                 )
                 .await?;
@@ -662,7 +662,7 @@ impl SurrealTasks {
                 let (kind, body, data) = match target_status {
                     Status::Done => (
                         EventKind::Accepted,
-                        request.accept.as_deref().unwrap_or_default(),
+                        "",
                         Some(json!({ "from": from })),
                     ),
                     Status::Blocked => (
@@ -949,7 +949,7 @@ impl TaskRepo for SurrealTasks {
         request: ApproveRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>> {
         Box::pin(async move {
-            check_approve(actor, &request)?;
+            check_approve(actor)?;
             match self.approve_task(project, actor, id, &request).await {
                 Ok(task) => Ok(task),
                 Err(error) => Err(self.refused(error).await),
@@ -1489,7 +1489,6 @@ mod tests {
             reason: None,
             max_attempts: None,
             baseline: None,
-            accept: None,
         }
     }
 
@@ -1506,7 +1505,6 @@ mod tests {
             || "NONE".to_string(),
             |stage| format!("'{}'", stage.as_str()),
         );
-        let approval = if approved { "$approval" } else { "NONE" };
         let blocked_reason = if at.status == Status::Blocked {
             "$blocked_reason"
         } else {
@@ -1514,7 +1512,7 @@ mod tests {
         };
         let sql = format!(
             "UPDATE task SET status = '{}', stage = {stage}, \
-             approval = {approval}, blocked_reason = {blocked_reason} \
+             approved = $approved, blocked_reason = {blocked_reason} \
              WHERE project = $project AND short = $short",
             at.status.as_str()
         );
@@ -1522,7 +1520,7 @@ mod tests {
             .bind(json!({
                 "project": project,
                 "short": id,
-                "approval": "approved",
+                "approved": approved,
                 "blocked_reason": "seeded block",
             }))
             .await
@@ -1771,7 +1769,6 @@ mod tests {
                 "sync-pi-store",
                 ApproveRequest {
                     version: set.version,
-                    note: "Approved".into(),
                 },
             )
             .await
@@ -2085,7 +2082,6 @@ mod tests {
                         id,
                         ApproveRequest {
                             version: created.version,
-                            note: "approved".into(),
                         },
                     )
                     .await,
@@ -2118,7 +2114,6 @@ mod tests {
                     &created.id,
                     ApproveRequest {
                         version: created.version,
-                        note: "approved".into(),
                     },
                 )
                 .await,
@@ -2405,9 +2400,6 @@ mod tests {
                 if matches!(to.status, Status::Blocked | Status::Dropped) {
                     request.reason = Some("because".into());
                 }
-                if to.status == Status::Done {
-                    request.accept = Some("accepted".into());
-                }
                 if from == pos("ready") && to == pos("in-progress/implement") {
                     request.baseline = Some(vec!["dirty.rs".into()]);
                 }
@@ -2444,7 +2436,7 @@ mod tests {
                 match to.status {
                     Status::Done => {
                         assert_eq!(event.kind, EventKind::Accepted);
-                        assert_eq!(event.body, "accepted");
+                        assert!(event.body.is_empty());
                         assert_eq!(event.data, json!({"from": from.to_string()}));
                     }
                     Status::Blocked => {
@@ -2597,38 +2589,15 @@ mod tests {
     }
 
     #[test]
-    fn draft_approval_validates_replaces_and_records_every_note() {
+    fn draft_approval_marks_the_draft_and_records_every_approval() {
         scenario(async {
             let (repo, db) = tasks().await;
             let created = repo
-                .create("project", "orch", new("Approval notes"))
+                .create("project", "orch", new("Approvals"))
                 .await
                 .unwrap();
-            for note in [String::new(), " \n".into(), "é".repeat(MAX_COMMENT + 1)]
-            {
-                assert!(matches!(
-                    repo.approve(
-                        "project",
-                        "orch",
-                        &created.id,
-                        ApproveRequest {
-                            version: created.version,
-                            note,
-                        },
-                    )
-                    .await,
-                    Err(TaskError::Invalid(_))
-                ));
-            }
-            assert_eq!(
-                repo.events("project", "orch", &created.id)
-                    .await
-                    .unwrap()
-                    .len(),
-                1
-            );
+            assert!(!created.approved);
 
-            let note = "é".repeat(MAX_COMMENT);
             let approved = repo
                 .approve(
                     "project",
@@ -2636,13 +2605,12 @@ mod tests {
                     &created.id,
                     ApproveRequest {
                         version: created.version,
-                        note: note.clone(),
                     },
                 )
                 .await
                 .unwrap();
             assert_eq!(approved.version, 2);
-            assert_eq!(approved.approval.as_deref(), Some(note.as_str()));
+            assert!(approved.approved);
             assert!(matches!(
                 repo.approve(
                     "project",
@@ -2650,7 +2618,6 @@ mod tests {
                     &created.id,
                     ApproveRequest {
                         version: created.version,
-                        note: "stale".into(),
                     },
                 )
                 .await,
@@ -2663,13 +2630,12 @@ mod tests {
                     &created.id,
                     ApproveRequest {
                         version: approved.version,
-                        note: "final note".into(),
                     },
                 )
                 .await
                 .unwrap();
             assert_eq!(replaced.version, 3);
-            assert_eq!(replaced.approval.as_deref(), Some("final note"));
+            assert!(replaced.approved);
             let events = repo.events("project", "orch", &created.id).await.unwrap();
             assert_eq!(
                 events.iter().map(|event| event.kind).collect::<Vec<_>>(),
@@ -2679,8 +2645,7 @@ mod tests {
                     EventKind::DraftApproved
                 ]
             );
-            assert_eq!(events[1].body, note);
-            assert_eq!(events[2].body, "final note");
+            assert!(events[1].body.is_empty());
 
             for at in pipeline::all_positions()
                 .into_iter()
@@ -2694,7 +2659,6 @@ mod tests {
                         &created.id,
                         ApproveRequest {
                             version: replaced.version,
-                            note: "too late".into(),
                         },
                     )
                     .await
@@ -2927,33 +2891,13 @@ mod tests {
     }
 
     #[test]
-    fn done_requires_an_acceptance_quote_and_records_an_accepted_event() {
+    fn done_comes_only_from_approval_and_records_an_accepted_event() {
         scenario(async {
             let (repo, db) = tasks().await;
             let created = repo
                 .create("project", "orch", new("Acceptance"))
                 .await
                 .unwrap();
-            for accept in [
-                None,
-                Some(String::new()),
-                Some(" \n".into()),
-                Some("é".repeat(MAX_COMMENT + 1)),
-            ] {
-                assert!(matches!(
-                    repo.transition(
-                        "project",
-                        "orch",
-                        &created.id,
-                        MoveRequest {
-                            accept,
-                            ..move_to(created.version, Status::Done, None)
-                        },
-                    )
-                    .await,
-                    Err(TaskError::Invalid(_))
-                ));
-            }
             for from in pipeline::all_positions()
                 .into_iter()
                 .filter(|at| at.status != Status::Approval)
@@ -2964,10 +2908,7 @@ mod tests {
                         "project",
                         "orch",
                         &created.id,
-                        MoveRequest {
-                            accept: Some("not approval".into()),
-                            ..move_to(created.version, Status::Done, None)
-                        },
+                        move_to(created.version, Status::Done, None),
                     )
                     .await
                     .unwrap_err();
@@ -2985,16 +2926,12 @@ mod tests {
             );
 
             seed_position(&db, "project", &created.id, pos("approval"), true).await;
-            let quote = "é".repeat(MAX_COMMENT);
             let done = repo
                 .transition(
                     "project",
                     "orch",
                     &created.id,
-                    MoveRequest {
-                        accept: Some(quote.clone()),
-                        ..move_to(created.version, Status::Done, None)
-                    },
+                    move_to(created.version, Status::Done, None),
                 )
                 .await
                 .unwrap();
@@ -3003,7 +2940,7 @@ mod tests {
             let events = repo.events("project", "orch", &created.id).await.unwrap();
             let accepted = events.last().unwrap();
             assert_eq!(accepted.kind, EventKind::Accepted);
-            assert_eq!(accepted.body, quote);
+            assert!(accepted.body.is_empty());
             assert_eq!(accepted.data, json!({"from": "approval"}));
         });
     }
@@ -3441,10 +3378,7 @@ mod tests {
                     "other",
                     "orch",
                     &task.id,
-                    MoveRequest {
-                        accept: Some("accepted".into()),
-                        ..move_to(task.version, Status::Done, None)
-                    },
+                    move_to(task.version, Status::Done, None),
                 )
                 .await,
                 Err(TaskError::NotFound(_))
