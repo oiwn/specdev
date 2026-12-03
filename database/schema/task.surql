@@ -39,7 +39,8 @@ DEFINE FIELD OVERWRITE grade ON task TYPE option<string>
 DEFINE FIELD OVERWRITE attempts ON task TYPE int
 	ASSERT $value >= 0 DEFAULT 0;
 DEFINE FIELD OVERWRITE blocked_reason ON task TYPE option<string>;
-DEFINE FIELD OVERWRITE approved ON task TYPE bool DEFAULT false;
+DEFINE FIELD OVERWRITE approved ON task TYPE bool DEFAULT false
+	MIGRATE EXISTING ROWS AS task_approved_default USING $value ?? false FALLBACK false;
 -- Legacy: the draft approval quote, no longer written or read. A later
 -- migration drops it with the `approval` event kind below.
 DEFINE FIELD OVERWRITE approval ON task TYPE option<string>;
