@@ -35,11 +35,13 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
   - Components:
     - `files.rs`: the files pane;
     - `view.rs`: the document view, with block and item modes;
-    - `composer.rs`, `help.rs`, `confirm.rs`: the popups.
+    - `composer.rs`, `help.rs`, `confirm.rs`, `palette.rs` (Ctrl+P command palette), `picker.rs` (theme picker), the Statistics popup: the popups;
+    - `stats.rs`: per-project statistics (specs via `list::stats_report`, tracks, stored tasks, activity).
   - Plain Rust, no tui-realm:
     - `doc.rs`: file → commentable blocks, remark insertion; task files go through `Task::render`;
     - `browser.rs`: the grouped file list;
-    - `theme.rs`: `[tui.palette]` → styles;
+    - `theme.rs`: effective palette → styles;
+    - `themes.rs`: built-in themes from `themes/*.toml` (`include_str!`), layering (`[tui.palette]` > theme > `default`), the user's pick in `~/.specdev/tui.toml`;
     - `input.rs`: the one-line editor.
   - Behavior tests (`tests_behavior.rs`) drive `Model` headless through a `Harness`.
   - Reloads on an mtime+size poll and takes the project lock only per write.

@@ -68,17 +68,17 @@ length_warn = 60
 # [tui.palette]
 # Colors for `specdev tui`: names (yellow, light red, dark gray, ...) or
 # #rrggbb. Copy only the keys you change; unknown keys are rejected.
-# heading = "light yellow"
-# muted = "dark gray"          # chrome, status bar, group headers
-# frontmatter = "dark gray"
-# code = "light cyan"
-# checkbox_done = "light green"
-# checkbox_open = "light yellow"
-# remark = "light yellow"      # ^^^ blocks (border and text)
-# answer = "light cyan"        # &&& blocks (border and text)
-# selection = "light blue"     # border drawn around the selected element
-# dialog = "light green"       # the comment modal
-# border = "gray"              # pane borders
+# heading = "#ffd75f"          # headings and group headers
+# muted = "#9e9e9e"            # chrome, status bar, task ids
+# frontmatter = "#87afaf"
+# code = "#d7afff"
+# checkbox_done = "#5fff87"
+# checkbox_open = "#ffaf00"
+# remark = "#ff875f"           # ^^^ blocks (border and text)
+# answer = "#5fd7ff"           # &&& blocks (border and text)
+# selection = "#ffd75f"        # cursor bar (black text on it) and focus border
+# dialog = "#5fafff"           # the comment modal
+# border = "#6c6c6c"           # pane borders
 # task_draft = "#9e9e9e"       # stored-task status dots
 # task_ready = "#5f87ff"
 # task_in_progress = "#ffd75f"
@@ -109,7 +109,9 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "RawTui")]
 pub struct Tui {
-    pub palette: Palette,
+    /// `[tui.palette]` exactly as written, so keys it leaves out can come
+    /// from the chosen built-in theme (see `tui::themes`).
+    pub palette: RawPalette,
     /// Ask y/n before `d` deletes a `^^^` remark.
     pub confirm_delete: bool,
     /// Ask y/n before `q` or Esc quits.
@@ -148,28 +150,9 @@ pub struct Palette {
 
 impl Default for Palette {
     fn default() -> Self {
-        Self {
-            // Explicit truecolor: the terminal theme's "light" ANSI slots
-            // are often washed out, these stay saturated everywhere.
-            heading: "#ffd75f".to_string(),
-            muted: "#9e9e9e".to_string(),
-            frontmatter: "#87afaf".to_string(),
-            code: "#d7afff".to_string(),
-            checkbox_done: "#5fff87".to_string(),
-            checkbox_open: "#ffaf00".to_string(),
-            remark: "#ff875f".to_string(),
-            answer: "#5fd7ff".to_string(),
-            selection: "#ffd75f".to_string(),
-            dialog: "#5fafff".to_string(),
-            border: "#6c6c6c".to_string(),
-            task_draft: "#9e9e9e".to_string(),
-            task_ready: "#5f87ff".to_string(),
-            task_in_progress: "#ffd75f".to_string(),
-            task_approval: "#ff5fd7".to_string(),
-            task_blocked: "#ff5f5f".to_string(),
-            task_done: "#9e9e9e".to_string(),
-            task_dropped: "#6c6c6c".to_string(),
-        }
+        // The colors live in themes/default.toml, so the viewer and the
+        // built-in theme table can never drift apart.
+        crate::tui::themes::default_palette()
     }
 }
 
@@ -181,33 +164,33 @@ struct RawTui {
     confirm_quit: Option<bool>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RawPalette {
-    heading: Option<String>,
-    muted: Option<String>,
-    frontmatter: Option<String>,
-    code: Option<String>,
-    checkbox_done: Option<String>,
-    checkbox_open: Option<String>,
-    remark: Option<String>,
-    answer: Option<String>,
-    selection: Option<String>,
-    dialog: Option<String>,
-    border: Option<String>,
-    task_draft: Option<String>,
-    task_ready: Option<String>,
-    task_in_progress: Option<String>,
-    task_approval: Option<String>,
-    task_blocked: Option<String>,
-    task_done: Option<String>,
-    task_dropped: Option<String>,
+pub struct RawPalette {
+    pub(crate) heading: Option<String>,
+    pub(crate) muted: Option<String>,
+    pub(crate) frontmatter: Option<String>,
+    pub(crate) code: Option<String>,
+    pub(crate) checkbox_done: Option<String>,
+    pub(crate) checkbox_open: Option<String>,
+    pub(crate) remark: Option<String>,
+    pub(crate) answer: Option<String>,
+    pub(crate) selection: Option<String>,
+    pub(crate) dialog: Option<String>,
+    pub(crate) border: Option<String>,
+    pub(crate) task_draft: Option<String>,
+    pub(crate) task_ready: Option<String>,
+    pub(crate) task_in_progress: Option<String>,
+    pub(crate) task_approval: Option<String>,
+    pub(crate) task_blocked: Option<String>,
+    pub(crate) task_done: Option<String>,
+    pub(crate) task_dropped: Option<String>,
 }
 
 impl From<RawTui> for Tui {
     fn from(raw: RawTui) -> Self {
         Self {
-            palette: Palette::from(raw.palette),
+            palette: raw.palette,
             confirm_delete: raw.confirm_delete.unwrap_or(true),
             confirm_quit: raw.confirm_quit.unwrap_or(true),
         }
@@ -216,8 +199,10 @@ impl From<RawTui> for Tui {
 
 impl From<RawPalette> for Palette {
     fn from(raw: RawPalette) -> Self {
-        let d = Self::default();
-        let pick = |v: Option<String>, d: String| v.unwrap_or(d);
+        let d = crate::tui::themes::default_raw();
+        let pick = |v: Option<String>, d: Option<String>| {
+            v.or(d).expect("the default theme sets every palette key")
+        };
         Self {
             heading: pick(raw.heading, d.heading),
             muted: pick(raw.muted, d.muted),
@@ -237,6 +222,32 @@ impl From<RawPalette> for Palette {
             task_blocked: pick(raw.task_blocked, d.task_blocked),
             task_done: pick(raw.task_done, d.task_done),
             task_dropped: pick(raw.task_dropped, d.task_dropped),
+        }
+    }
+}
+
+impl RawPalette {
+    /// Keys set in `self` win; the rest come from `fallback`.
+    pub(crate) fn or(self, fallback: RawPalette) -> RawPalette {
+        RawPalette {
+            heading: self.heading.or(fallback.heading),
+            muted: self.muted.or(fallback.muted),
+            frontmatter: self.frontmatter.or(fallback.frontmatter),
+            code: self.code.or(fallback.code),
+            checkbox_done: self.checkbox_done.or(fallback.checkbox_done),
+            checkbox_open: self.checkbox_open.or(fallback.checkbox_open),
+            remark: self.remark.or(fallback.remark),
+            answer: self.answer.or(fallback.answer),
+            selection: self.selection.or(fallback.selection),
+            dialog: self.dialog.or(fallback.dialog),
+            border: self.border.or(fallback.border),
+            task_draft: self.task_draft.or(fallback.task_draft),
+            task_ready: self.task_ready.or(fallback.task_ready),
+            task_in_progress: self.task_in_progress.or(fallback.task_in_progress),
+            task_approval: self.task_approval.or(fallback.task_approval),
+            task_blocked: self.task_blocked.or(fallback.task_blocked),
+            task_done: self.task_done.or(fallback.task_done),
+            task_dropped: self.task_dropped.or(fallback.task_dropped),
         }
     }
 }
@@ -554,12 +565,15 @@ mod tests {
 
     #[test]
     fn tui_palette_defaults_and_overrides() {
-        assert_eq!(Config::default().tui.palette, Palette::default());
+        assert_eq!(Config::default().tui.palette, RawPalette::default());
         let c = Config::parse(
             "[tui.palette]\nremark = \"#ff0000\"\nanswer = \"light blue\"\ntask_ready = \"#123456\"\ntask_done = \"#abcdef\"\n",
         )
         .unwrap();
-        let p = c.tui.palette;
+        let p = crate::tui::themes::palette(
+            &c.tui.palette,
+            crate::tui::themes::DEFAULT_THEME,
+        );
         assert_eq!(p.remark, "#ff0000");
         assert_eq!(p.answer, "light blue");
         assert_eq!(p.task_ready, "#123456");
@@ -568,6 +582,10 @@ mod tests {
             p.heading,
             Palette::default().heading,
             "unset keys keep defaults"
+        );
+        assert!(
+            c.tui.palette.heading.is_none(),
+            "the raw form keeps unset keys unset"
         );
     }
 

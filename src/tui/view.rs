@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use tuirealm::command::{Cmd, CmdResult};
 use tuirealm::component::{AppComponent, Component};
-use tuirealm::event::{Event, Key, NoUserEvent};
+use tuirealm::event::{Event, Key, KeyModifiers, NoUserEvent};
 use tuirealm::props::{AttrValue, Attribute, Props, QueryResult};
 use tuirealm::ratatui::Frame;
 use tuirealm::ratatui::buffer::Buffer;
@@ -64,6 +64,12 @@ impl DocView {
             tops: Vec::new(),
             muted: Vec::new(),
         }
+    }
+
+    /// Swap the palette without remounting: the document, cursor, item mode,
+    /// and scroll stay as they are.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     /// Gray predicted source lines until the store confirms their write.
@@ -497,6 +503,10 @@ impl AppComponent<Msg, NoUserEvent> for DocView {
             Key::Char('q') => Some(Msg::Quit),
             Key::Tab => Some(Msg::SwitchPane),
             Key::Char('?') => Some(Msg::ShowHelp),
+            Key::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Msg::ShowPalette)
+            }
+            Key::Char('t') => Some(Msg::JumpTo(Group::Tasks)),
             Key::Char('d') => Some(Msg::Delete {
                 block: self.sel,
                 item: self.item,
@@ -808,6 +818,7 @@ mod tests {
             (Key::Char('q'), Some(Msg::Quit)),
             (Key::Tab, Some(Msg::SwitchPane)),
             (Key::Char('?'), Some(Msg::ShowHelp)),
+            (Key::Char('t'), Some(Msg::JumpTo(Group::Tasks))),
             (
                 Key::Char('d'),
                 Some(Msg::Delete {

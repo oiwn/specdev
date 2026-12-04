@@ -11,6 +11,16 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-12-04 — Command palette (Ctrl+P) with Switch theme and Statistics
+
+- Ctrl+P opens a command palette with substring search; its first two entries are "Switch theme" (the picker from krao) and "Statistics" (a per-project overview). `t` stops opening the theme picker and jumps to the Tasks group, as `r` jumps to Tracks and `s` to Specs.
+- Task `4uhv`; source: specs/tui.md
+
+## 2026-12-04 — Built-in TUI themes and a theme picker
+
+- Ship four built-in color themes for `specdev tui`, one TOML file per theme in `themes/`, embedded in the binary with `include_str!`. Add a theme picker page in the TUI. The pick is saved per user in `~/.specdev/tui.toml`. `[tui.palette]` in `specdev.toml` still overrides single keys on top of the chosen theme.
+- Task `krao`; source: specs/tui.md
+
 ## 2026-11-30 — release 0.5.2
 
 - store moved to the Pi by export and import (9 ms per call); health and status name the store and the decider; TUI keeps a scroll margin and its cache heals after a store switch

@@ -111,11 +111,12 @@ specdev tui
 The interactive viewer browses the specs, tasks, and tracks in the project and adds one-line `^^^` remarks on the selected block. It needs a terminal and writes only remarks; task state still goes through commands.
 
 - `Tab` switches the files and view panes; `↑`/`↓` or `j`/`k` move, and `PgUp`/`PgDn` page.
-- `→`/`l` step from files into the view and then into a list of items; `←`/`h` step back out. `[` and `]` change the group of files; `r`, `t`, and `s` jump to tracks, tasks, and specs.
+- `→`/`l` step from files into the view and then into a list of items; `←`/`h` step back out. `[` and `]` change the group of files; `r`, `s`, and `t` jump to tracks, specs, and tasks.
+- `Ctrl+P` opens the command palette: type to search, `↑`/`↓` to choose, `Enter` to run, and `Esc` to close. It holds "Switch theme" and "Statistics"; the statistics box scrolls with `↑`/`↓`, `j`/`k`, and `PgUp`/`PgDn`, and closes with `Esc` or `q`.
 - `Enter` or `g` focuses the view from the files pane and opens the comment box from the view. `c` comments (reopening an open remark), `e` edits a remark, and `d` folds done items in the files pane or deletes a remark in the view.
 - `Esc` keeps a draft or steps back; `q` quits after `y`/`n`, and `Ctrl-C` quits at once.
 
-`[tui]` in `specdev.toml` sets `confirm_delete` and `confirm_quit` and the `[tui.palette]` colors; see [configuration](configuration.md#tui-viewer).
+`[tui]` in `specdev.toml` sets `confirm_delete` and `confirm_quit` and the `[tui.palette]` colors, which override the chosen theme; the theme itself is saved per user in `~/.specdev/tui.toml`. See [configuration](configuration.md#tui-viewer).
 
 ## Crews and workspaces
 

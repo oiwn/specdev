@@ -76,6 +76,18 @@ impl StoredTaskView {
         }
     }
 
+    /// Swap the palette without remounting: the body cursor and scroll stay,
+    /// and the header and timeline are restyled from the same task.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.body.set_theme(theme.clone());
+        self.theme = theme;
+        if let Some(task) = self.task.clone() {
+            let outline = md::outline(&task.body);
+            self.header = header_lines(&task, &outline, &self.theme);
+        }
+        self.rebuild_timeline();
+    }
+
     /// Show a task and its history, with the body cursor at the top.
     pub fn open(&mut self, task: Task, events: Vec<TaskEvent>) {
         let doc = self.replace(task, events);

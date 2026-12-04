@@ -28,10 +28,13 @@ The operator's window into a project: read specs, tracks and stored tasks; answe
 - `?`: help. `q`: quit (asks; `[tui] confirm_quit`). Ctrl-C: quit at once.
 - `Tab`: switch between the files and the view pane.
 - `PgUp`/`PgDn`: page the focused pane.
+- Ctrl+P (files pane or view, not in the composer or a popup): command palette. Type to filter, `↑`/`↓` or Ctrl-N/Ctrl-P move, Enter runs, Esc closes. Entries:
+  - "Switch theme": the theme picker. `↑`/`↓` or `j`/`k` preview live, Enter keeps and saves it to `~/.specdev/tui.toml`, Esc restores the previous theme. `[tui.palette]` keys override the chosen theme.
+  - "Statistics": specs, tracks, stored tasks, and recent activity for the project; "store offline" without a task list.
 
 **Files pane**
 - `↑`/`↓` or `j`/`k`: move; the view previews the entry.
-- `[` / `]`: previous / next group; `r` / `s`: jump to tracks / specs.
+- `[` / `]`: previous / next group; `r` / `t` / `s`: jump to tracks / tasks / specs.
 - `→`, `l`, Enter or `g`: focus the view.
 - On a stored draft: `A` approves it (asks y/n), as in the view.
 - On a fold row (a folder or `done`): Enter, `→`, `l` or Space opens or closes it; `←`/`h` closes it. `←`/`h` on a file inside a folder moves to the folder's row.

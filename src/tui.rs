@@ -9,9 +9,9 @@
 //! The screen is a set of tui-realm components. `app.rs` is the model — ids,
 //! messages, the update that applies them, the event loop — and wires one
 //! module per component: `files.rs`, `view.rs`, `composer.rs`, `help.rs`,
-//! `confirm.rs`. The document model (`doc.rs`), the file list (`browser.rs`),
-//! the palette (`theme.rs`), and the composer's editor (`input.rs`) stay
-//! plain Rust.
+//! `picker.rs`, `palette.rs`, `stats_popup.rs`, `confirm.rs`. The document
+//! model (`doc.rs`), the file list (`browser.rs`), the color palette
+//! (`theme.rs`), and the composer's editor (`input.rs`) stay plain Rust.
 
 pub mod app;
 pub mod browser;
@@ -21,8 +21,13 @@ pub mod doc;
 mod files;
 mod help;
 pub mod input;
+mod palette;
+mod picker;
+mod stats;
+mod stats_popup;
 mod stored;
 pub mod theme;
+pub mod themes;
 mod view;
 
 #[cfg(test)]

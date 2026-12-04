@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use tuirealm::command::{Cmd, CmdResult};
 use tuirealm::component::{AppComponent, Component};
-use tuirealm::event::{Event, Key, NoUserEvent};
+use tuirealm::event::{Event, Key, KeyModifiers, NoUserEvent};
 use tuirealm::props::{AttrValue, Attribute, Props, QueryResult};
 use tuirealm::ratatui::Frame;
 use tuirealm::ratatui::layout::Rect;
@@ -56,6 +56,12 @@ impl FilesPane {
             sel: 0,
             rows: 0,
         }
+    }
+
+    /// Swap the palette without remounting: the cursor, folds, and page size
+    /// stay as they are.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     /// Focused, or still drawn as the active pane under a popup: the model
@@ -541,6 +547,10 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             Key::Esc => Some(Msg::EscFiles),
             Key::Tab => Some(Msg::SwitchPane),
             Key::Char('?') => Some(Msg::ShowHelp),
+            Key::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Msg::ShowPalette)
+            }
+            Key::Char('t') => Some(Msg::JumpTo(Group::Tasks)),
             Key::Char('r') => Some(Msg::JumpTo(Group::Tracks)),
             Key::Char('s') => Some(Msg::JumpTo(Group::Specs)),
             Key::Char('[') => Some(Msg::JumpGroup(-1)),
@@ -598,10 +608,20 @@ impl Look {
         }
     }
 
-    /// A span that keeps its own color on the bar.
+    /// A secondary span (id, dot, stage, count): its own style off the bar;
+    /// on the bar, the bar's colors without bold or dim, so it stays
+    /// readable (muted or same-hue colors vanish on the selection color).
     fn accent(&self, theme: &Theme, span: Style) -> Style {
         if self.bar {
-            theme.selection_bar.bg.map_or(span, |bg| span.bg(bg))
+            let bar = theme.selection_bar;
+            let mut style = Style::new();
+            if let Some(fg) = bar.fg {
+                style = style.fg(fg);
+            }
+            if let Some(bg) = bar.bg {
+                style = style.bg(bg);
+            }
+            style
         } else {
             span
         }
@@ -777,6 +797,7 @@ mod tests {
             (Key::Esc, Some(Msg::EscFiles)),
             (Key::Tab, Some(Msg::SwitchPane)),
             (Key::Char('?'), Some(Msg::ShowHelp)),
+            (Key::Char('t'), Some(Msg::JumpTo(Group::Tasks))),
             (Key::Char('r'), Some(Msg::JumpTo(Group::Tracks))),
             (Key::Char('s'), Some(Msg::JumpTo(Group::Specs))),
             (Key::Char('['), Some(Msg::JumpGroup(-1))),
@@ -798,7 +819,6 @@ mod tests {
             Key::Left,
             Key::Char('h'),
             Key::Char('d'),
-            Key::Char('t'),
             Key::Char('m'),
         ] {
             assert_eq!(pane.on(&key(code)), None, "{code:?}");
@@ -1080,10 +1100,12 @@ mod tests {
             .iter()
             .position(|r| r.contains("▶ ● k7f3 show-stored-tasks i"))
             .unwrap();
+        // On the bar, secondary spans take the bar's text color: a dot in
+        // the selection's own hue would vanish, muted gray is unreadable.
         let dot = column(&rows[selected], "●");
         assert_eq!(
             buffer[(dot, selected as u16)].fg,
-            pane.theme.task_in_progress.fg.unwrap()
+            pane.theme.selection_bar.fg.unwrap()
         );
         assert_eq!(
             buffer[(dot, selected as u16)].bg,
@@ -1092,11 +1114,9 @@ mod tests {
         let stage = rows[selected][..rows[selected].rfind('i').unwrap()]
             .chars()
             .count() as u16;
-        assert!(
-            buffer[(stage, selected as u16)]
-                .modifier
-                .contains(Modifier::DIM)
-        );
+        let cell = &buffer[(stage, selected as u16)];
+        assert_eq!(cell.fg, pane.theme.selection_bar.fg.unwrap());
+        assert!(!cell.modifier.contains(Modifier::DIM));
     }
 
     #[test]
@@ -1111,6 +1131,8 @@ mod tests {
             task_with_slug("g777", "dropped", "dropped"),
         ];
         let mut pane = unfolded(entries);
+        // Unfocused: no bar, so the cursor row shows its own dot color too.
+        pane.attr(Attribute::Focus, AttrValue::Flag(false));
         let (buffer, rows) = drawn(&mut pane, 80, 16);
         let cases = [
             ("draft", pane.theme.task_draft.fg.unwrap(), false),

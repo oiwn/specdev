@@ -84,21 +84,21 @@ fn list_report(specs_dir: &Path, files: &[String]) -> Result<ListReport, Error> 
 }
 
 #[derive(Serialize)]
-struct StatsReport {
-    files: Vec<FileStats>,
+pub(crate) struct StatsReport {
+    pub(crate) files: Vec<FileStats>,
 }
 
 #[derive(Serialize)]
-struct FileStats {
+pub(crate) struct FileStats {
     file: String,
     h1: usize,
     h2: usize,
     h3: usize,
     h4_plus: usize,
-    checked: usize,
-    unchecked: usize,
+    pub(crate) checked: usize,
+    pub(crate) unchecked: usize,
     #[serde(flatten)]
-    metrics: Metrics,
+    pub(crate) metrics: Metrics,
 }
 
 impl Report for StatsReport {
@@ -144,7 +144,10 @@ impl Report for StatsReport {
     }
 }
 
-fn stats_report(specs_dir: &Path, files: &[String]) -> Result<StatsReport, Error> {
+pub(crate) fn stats_report(
+    specs_dir: &Path,
+    files: &[String],
+) -> Result<StatsReport, Error> {
     let mut stats = Vec::new();
     for name in files {
         let content = fs::read_to_string(specs_dir.join(name))?;
@@ -167,7 +170,7 @@ fn stats_report(specs_dir: &Path, files: &[String]) -> Result<StatsReport, Error
 
 /// List Markdown under `specs/` in canonical order first, then the rest
 /// alphabetically by specs-relative path.
-fn collect_ordered(specs_dir: &Path) -> Result<Vec<String>, Error> {
+pub(crate) fn collect_ordered(specs_dir: &Path) -> Result<Vec<String>, Error> {
     let found: Vec<String> = crate::fmt::markdown_files(specs_dir)?
         .iter()
         .map(|path| {

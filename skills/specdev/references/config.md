@@ -114,7 +114,8 @@ selection = "#ffd75f"
 
 - **`confirm_delete`** — ask y/n before `d` deletes a `^^^` remark (default `true`).
 - **`confirm_quit`** — ask y/n before `q` or Esc quits (default `true`).
-- **Palette keys** — `heading` (also group headers), `muted`, `frontmatter`, `code`, `checkbox_done`, `checkbox_open`, `remark`, `answer`, `selection`, `dialog`, and `border`. Each value is a color name (`yellow`, `light red`, `dark gray`, …) or `#rrggbb`; unknown keys and unknown colors fail at startup with the key named. Unset keys keep the built-in truecolor defaults. Copy only what you change.
+- **Palette keys** — `heading` (also group headers), `muted`, `frontmatter`, `code`, `checkbox_done`, `checkbox_open`, `remark`, `answer`, `selection` (the cursor bar, drawn with black text), `dialog`, `border`, and the stored-task status dots `task_draft`, `task_ready`, `task_in_progress`, `task_approval`, `task_blocked`, `task_done`, and `task_dropped`. Each value is a color name (`yellow`, `light red`, `dark gray`, …) or `#rrggbb`; unknown keys and unknown colors fail at startup with the key named. Copy only what you change.
+- **Themes and layering** — four built-in themes (`default`, `light`, `high-contrast`, `calm`), picked through the command palette in `specdev tui` (`Ctrl+P` → "Switch theme") and saved per user in `~/.specdev/tui.toml` (`$SPECDEV_HOME/tui.toml`). Keys set in `[tui.palette]` win over the theme, and the theme wins over `default`. A missing file means `default`; an unknown or malformed file falls back to `default` with a status-bar warning.
 
 ## Recipes
 

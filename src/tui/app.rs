@@ -9,14 +9,16 @@
 //! `Model::component_mut`.
 //!
 //! The two panes are always mounted and hold the focus between them. A popup
-//! (composer, confirm, help) is mounted when it opens and unmounted when it
-//! closes, which hands the focus back to the pane it covered; the pane keeps
-//! its focused look meanwhile (`AlwaysActive`, set by `draw`). The model
-//! never reads a popup's state: a popup reports by message (`Submit`,
-//! `Cancel`, `Discard`, `Confirmed`, `CloseHelp`, `QuitNow`) and the model
-//! closes it. What a popup shows is pushed through attributes before it gets
-//! the focus, built by the popup itself (`ComposerPane::attributes`,
-//! `ConfirmPopup::attributes`):
+//! (composer, confirm, help, themes, palette, stats) is mounted when it opens and
+//! unmounted when it closes, which hands the focus back to the pane it
+//! covered; the pane keeps its focused look meanwhile (`AlwaysActive`, set by
+//! `draw`). The model never reads a popup's state: a popup reports by message
+//! (`Submit`, `Cancel`, `Discard`, `Confirmed`, `CloseHelp`, `KeepTheme`,
+//! `CancelTheme`, `ClosePalette`, `CloseStats`, `ShowThemes`, `ShowStats`,
+//! `QuitNow`) and
+//! the model closes it. What a popup shows is pushed through attributes
+//! before it gets the focus, built by the popup itself
+//! (`ComposerPane::attributes`, `ConfirmPopup::attributes`):
 //!
 //! - `Composer`: `Title` is the box title (" comment ", " comment on item ",
 //!   " task comment ", or " edit remark "), `Text` the quoted target, `Value` the text the
@@ -24,6 +26,10 @@
 //! - `Confirm`: `Title` (" quit " or " delete remark ") and `Text` (the
 //!   question).
 //! - `Help`: nothing.
+//! - `Themes`: nothing; it starts on the theme already in use.
+//! - `Palette`: nothing; its static table fills it.
+//! - `Stats`: nothing; the model hands the collected snapshot to its
+//!   constructor.
 //!
 //! Keys are read on the main thread (`Model::event_loop`); only the stored-task
 //! worker runs on a second thread. Behavior tests start the same model and
@@ -64,12 +70,17 @@ use super::confirm::ConfirmPopup;
 use super::doc::{Doc, FileKind, remark_text};
 use super::files::FilesPane;
 use super::help::HelpPopup;
+use super::palette::CommandPalette;
+use super::picker::ThemePicker;
+use super::stats::ProjectStats;
+use super::stats_popup::StatsPopup;
 use super::stored::StoredTaskView;
 use super::theme::Theme;
+use super::themes::{self, Settings};
 use super::view::DocView;
 use super::{POLL, Pending, short, stamp};
 use crate::Error;
-use crate::config::Config;
+use crate::config::{Config, Palette, RawPalette};
 use crate::lock::{ProjectLock, write_atomic};
 use crate::md::DocKind;
 use crate::service::Client;
@@ -84,12 +95,30 @@ const TASK_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a confirmed stored write says `saved` in the status bar.
 const STORE_RESULT: Duration = Duration::from_secs(2);
 
+/// The user's `~/.specdev/tui.toml`; behavior tests stay off the operator's
+/// home directory and run on the default theme.
+fn user_settings() -> (Settings, Option<String>) {
+    if cfg!(test) {
+        (Settings::default(), None)
+    } else {
+        Settings::load()
+    }
+}
+
+/// Persist the user's theme choice; behavior tests never touch the real home.
+fn save_settings(settings: &Settings) -> Result<(), Error> {
+    if cfg!(test) { Ok(()) } else { settings.save() }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Id {
     Files,
     View,
     Composer,
     Help,
+    Themes,
+    Palette,
+    Stats,
     Confirm,
 }
 
@@ -157,6 +186,22 @@ pub enum Msg {
     CommentTask,
     /// `A`: ask to approve the stored draft that is open.
     ApproveTask,
+    /// `t`: open the theme picker over the panes.
+    ShowThemes,
+    /// Step the picker's cursor: preview this built-in theme.
+    PreviewTheme(String),
+    /// Enter in the picker: keep and save this built-in theme.
+    KeepTheme(String),
+    /// Esc in the picker: put the previous theme back.
+    CancelTheme,
+    /// Ctrl+P: open the command palette over the panes.
+    ShowPalette,
+    /// Esc in the palette: close it without running anything.
+    ClosePalette,
+    /// The palette's Statistics entry: collect the snapshot and open it.
+    ShowStats,
+    /// Esc or q in the statistics popup: close it.
+    CloseStats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +240,11 @@ pub struct Model {
     pub app: Application<Id, Msg, NoUserEvent>,
     pub root: PathBuf,
     pub theme: Theme,
+    /// The built-in theme chosen in `~/.specdev/tui.toml`.
+    pub theme_name: String,
+    /// `[tui.palette]` overrides as written, kept so the picker can resolve
+    /// another theme at runtime.
+    pub palette_overrides: RawPalette,
     pub browser: Browser,
     pub doc: Option<Doc>,
     pub notice: String,
@@ -286,14 +336,19 @@ impl Model {
                 "No specs/ directory found. Run `specdev init` first.".to_string(),
             ));
         }
-        let theme = Theme::resolve(&config.tui.palette)?;
+        let palette_overrides = config.tui.palette.clone();
+        let (settings, warning) = user_settings();
+        let theme =
+            Theme::resolve(&themes::palette(&palette_overrides, &settings.theme))?;
         let mut model = Self {
             app: Self::application(&theme),
             root: root.to_path_buf(),
             theme,
+            theme_name: settings.theme,
+            palette_overrides,
             browser,
             doc: None,
-            notice: String::new(),
+            notice: warning.unwrap_or_default(),
             confirm_delete: config.tui.confirm_delete,
             confirm_quit: config.tui.confirm_quit,
             quit: false,
@@ -312,6 +367,34 @@ impl Model {
         // The first file is visible without a keypress, like every later move.
         model.sync_files();
         Ok(model)
+    }
+
+    /// The palette the picker resolves when it switches to `theme`:
+    /// `[tui.palette]` overrides first, then that theme, then the default.
+    pub fn palette_for(&self, theme: &str) -> Palette {
+        themes::palette(&self.palette_overrides, theme)
+    }
+
+    /// Resolve `name` and hand it to every mounted pane and the status bar,
+    /// keeping each pane's cursor, scroll, folds, and drafts.
+    fn apply_theme(&mut self, name: &str) {
+        let theme = match Theme::resolve(&self.palette_for(name)) {
+            Ok(theme) => theme,
+            Err(error) => {
+                self.notice = error.to_string();
+                return;
+            }
+        };
+        self.theme = theme.clone();
+        if let Some(files) = self.files_mut() {
+            files.set_theme(theme.clone());
+        }
+        if let Some(view) = self.view_mut() {
+            view.set_theme(theme.clone());
+        }
+        if let Some(task) = self.task_view_mut() {
+            task.set_theme(theme);
+        }
     }
 
     /// The view with its two panes mounted and the files pane focused. It
@@ -368,6 +451,49 @@ impl Model {
                 self.open_popup(Id::Help, Box::new(HelpPopup::default()), []);
             }
             Msg::CloseHelp => self.close_popup(Id::Help),
+            Msg::ShowPalette => {
+                let palette = CommandPalette::new(self.theme.clone());
+                self.open_popup(Id::Palette, Box::new(palette), []);
+            }
+            Msg::ClosePalette => self.close_popup(Id::Palette),
+            Msg::ShowThemes => {
+                // An entry runs from the palette: close it before it opens.
+                self.close_popup(Id::Palette);
+                let picker = ThemePicker::new(&self.theme_name, self.theme.clone());
+                self.open_popup(Id::Themes, Box::new(picker), []);
+            }
+            Msg::ShowStats => {
+                self.close_popup(Id::Palette);
+                let cached = self.browser.tasks_stale();
+                let tasks =
+                    self.browser.cache().map(|cache| cache.tasks.as_slice());
+                let now = chrono::Utc::now().timestamp_millis();
+                match ProjectStats::collect(&self.root, tasks, now) {
+                    Ok(mut stats) => {
+                        stats.tasks_cached = cached;
+                        let popup = StatsPopup::new(stats, self.theme.clone());
+                        self.open_popup(Id::Stats, Box::new(popup), []);
+                    }
+                    Err(error) => {
+                        self.notice = format!("statistics: {error}");
+                    }
+                }
+            }
+            Msg::CloseStats => self.close_popup(Id::Stats),
+            Msg::PreviewTheme(name) => self.apply_theme(&name),
+            Msg::KeepTheme(name) => {
+                self.close_popup(Id::Themes);
+                self.theme_name = name.clone();
+                self.apply_theme(&name);
+                if let Err(error) = save_settings(&Settings { theme: name }) {
+                    self.notice = format!("cannot save theme: {error}");
+                }
+            }
+            Msg::CancelTheme => {
+                self.close_popup(Id::Themes);
+                let name = self.theme_name.clone();
+                self.apply_theme(&name);
+            }
             // The view has something to show only once a file is previewed.
             Msg::FocusView => {
                 if self.doc.is_some() {
@@ -428,10 +554,17 @@ impl Model {
         .areas(main);
         // A popup covers a pane without taking its look: the pane it opened
         // over keeps the frame and the cursor of the focused pane.
-        let covered = self
-            .app
-            .focus()
-            .is_some_and(|id| matches!(id, Id::Composer | Id::Confirm | Id::Help));
+        let covered = self.app.focus().is_some_and(|id| {
+            matches!(
+                id,
+                Id::Composer
+                    | Id::Confirm
+                    | Id::Help
+                    | Id::Themes
+                    | Id::Palette
+                    | Id::Stats
+            )
+        });
         for pane in [Id::Files, Id::View] {
             let _ = self.app.attr(
                 &pane,
@@ -443,7 +576,14 @@ impl Model {
         self.app.view(&Id::Files, frame, files_area);
         self.app.view(&Id::View, frame, view_area);
         self.draw_notice(frame, notice_area, item_mode);
-        for id in [Id::Composer, Id::Confirm, Id::Help] {
+        for id in [
+            Id::Composer,
+            Id::Confirm,
+            Id::Help,
+            Id::Themes,
+            Id::Palette,
+            Id::Stats,
+        ] {
             if self.app.mounted(&id) {
                 self.app.view(&id, frame, area);
             }
@@ -2117,6 +2257,56 @@ mod tests {
         start(&[("specs/ctx.md", content)])
     }
 
+    /// One stored task, enough for the files list to show a Tasks group.
+    fn stored_task() -> specdev_api::task::Task {
+        use specdev_api::task::{Kind, Priority, Risk, Stage, Task};
+        Task {
+            id: "k7f3".into(),
+            project: "specdev".into(),
+            slug: Some("show-stored-tasks".into()),
+            title: "Show stored tasks".into(),
+            kind: Kind::Feature,
+            status: Status::InProgress,
+            stage: Some(Stage::Implement),
+            priority: Priority::P1,
+            risk: Risk::NeedsApproval,
+            grade: None,
+            labels: Vec::new(),
+            assignee: None,
+            parent: None,
+            source: None,
+            scope: Vec::new(),
+            body: "## Plan\n\n- [ ] one\n- [ ] two\n".into(),
+            goal: "List cached work.".into(),
+            plan: "Render the fields.".into(),
+            acceptance: "The task opens read-only.".into(),
+            review: "Pending operator review.".into(),
+            summary: "Shipped in the TUI.".into(),
+            attempts: 0,
+            blocked_reason: None,
+            approved: false,
+            approved_scope: Vec::new(),
+            baseline: Vec::new(),
+            created: 1,
+            updated: 2,
+            version: 3,
+        }
+    }
+
+    /// A project with one spec file and one cached stored task.
+    fn with_task() -> (Project, Model) {
+        let project = Project::new(&[("specs/ctx.md", "para\n")]);
+        let api_project = crate::calllog::project(project.dir.path());
+        let cache_dir = project.dir.path().join("cache");
+        let mut cache = Cache::load_from(api_project, &cache_dir);
+        cache.tasks = vec![stored_task()];
+        cache.stale = false;
+        let browser = Browser::with_cache(project.dir.path(), cache);
+        let model = Model::with_browser(project.dir.path(), browser)
+            .expect("a specs project");
+        (project, model)
+    }
+
     fn press(code: KeyCode) -> Event<NoUserEvent> {
         to_event(XtermEvent::Key(XtermKeyEvent::new(
             code,
@@ -2136,6 +2326,12 @@ mod tests {
     fn key(model: &mut Model, code: KeyCode) {
         draw(model);
         model.handle(&press(code));
+    }
+
+    /// A Ctrl chord, drawn first like `key`.
+    fn ctrl_key(model: &mut Model, c: char) {
+        draw(model);
+        model.handle(&ctrl(c));
     }
 
     /// Text typed into the composer.
@@ -2258,7 +2454,14 @@ mod tests {
             Some(project.path("specs/ctx.md"))
         );
         assert_eq!(model.view().unwrap().target(), Some((0, None)));
-        for popup in [Id::Composer, Id::Help, Id::Confirm] {
+        for popup in [
+            Id::Composer,
+            Id::Help,
+            Id::Themes,
+            Id::Palette,
+            Id::Stats,
+            Id::Confirm,
+        ] {
             assert!(!model.app.mounted(&popup));
         }
         let text = screen(&mut model);
@@ -2654,6 +2857,150 @@ mod tests {
         assert!(!model.app.mounted(&Id::Confirm));
         assert_eq!(focus(&model), Some(Id::View));
         assert_eq!(framed(&mut model), "- one");
+    }
+
+    #[test]
+    fn command_palette_opens_the_theme_picker_and_keeps_the_choice() {
+        let (_project, mut model) = on("para\n");
+        assert_eq!(model.theme_name, "default");
+        let default_selection = model.theme.selection.fg;
+        let files_cursor = pointed(&mut model);
+
+        // Ctrl+P opens the palette; typing filters it to the theme entry.
+        ctrl_key(&mut model, 'p');
+        assert_eq!(focus(&model), Some(Id::Palette));
+        let text = screen(&mut model);
+        assert!(text.contains("┏ commands "), "{text}");
+        assert!(text.contains("Switch theme"), "{text}");
+        assert!(text.contains("Statistics"), "{text}");
+        type_text(&mut model, "theme");
+        assert_eq!(focus(&model), Some(Id::Palette));
+        key(&mut model, KeyCode::Enter);
+
+        // Running the entry closes the palette and opens the theme picker.
+        assert!(!model.app.mounted(&Id::Palette));
+        assert_eq!(focus(&model), Some(Id::Themes));
+        let text = screen(&mut model);
+        assert!(text.contains("┏ theme "), "{text}");
+        assert!(text.contains("default  (current)"), "{text}");
+
+        // Moving previews at once, without saving or moving the files cursor.
+        key(&mut model, KeyCode::Down);
+        assert_eq!(focus(&model), Some(Id::Themes));
+        assert_eq!(model.theme_name, "default", "a preview is not a choice");
+        let light = Theme::resolve(&model.palette_for("light")).unwrap();
+        assert_eq!(model.theme.selection.fg, light.selection.fg);
+        assert_ne!(model.theme.selection.fg, default_selection);
+        assert_eq!(pointed(&mut model), files_cursor);
+
+        // Esc put the previous theme back and closed the box.
+        key(&mut model, KeyCode::Esc);
+        assert_eq!(focus(&model), Some(Id::Files));
+        assert!(!model.app.mounted(&Id::Themes));
+        assert_eq!(model.theme.selection.fg, default_selection);
+        assert_eq!(model.theme_name, "default");
+        assert_eq!(pointed(&mut model), files_cursor);
+
+        // Enter keeps the previewed theme and records it as the choice.
+        ctrl_key(&mut model, 'p');
+        type_text(&mut model, "theme");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(focus(&model), Some(Id::Themes));
+        key(&mut model, KeyCode::Down);
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(focus(&model), Some(Id::Files));
+        assert!(!model.app.mounted(&Id::Themes));
+        assert_eq!(model.theme_name, "light");
+        assert_eq!(model.theme.selection.fg, light.selection.fg);
+
+        // The palette opens from the view's block mode too.
+        key(&mut model, KeyCode::Right);
+        ctrl_key(&mut model, 'p');
+        type_text(&mut model, "theme");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(focus(&model), Some(Id::Themes));
+        key(&mut model, KeyCode::Esc);
+        assert_eq!(focus(&model), Some(Id::View));
+    }
+
+    #[test]
+    fn command_palette_opens_the_statistics_popup_and_esc_closes_it() {
+        let (_project, mut model) = on("para\n");
+
+        // Ctrl+P, then typing filters the palette to the Statistics entry.
+        ctrl_key(&mut model, 'p');
+        assert_eq!(focus(&model), Some(Id::Palette));
+        type_text(&mut model, "stat");
+        assert_eq!(focus(&model), Some(Id::Palette));
+        key(&mut model, KeyCode::Enter);
+
+        // Running it closes the palette and opens the snapshot.
+        assert!(!model.app.mounted(&Id::Palette));
+        assert_eq!(focus(&model), Some(Id::Stats));
+        let text = screen(&mut model);
+        assert!(text.contains("┏ Statistics "), "{text}");
+        for section in ["Specs", "Tracks", "Tasks", "Activity"] {
+            assert!(text.contains(section), "`{section}` missing: {text}");
+        }
+        // The empty snapshot the tests start with is a stale cache.
+        assert!(text.contains("(cached)"), "{text}");
+
+        // Esc closes it and hands the focus back to the files pane.
+        key(&mut model, KeyCode::Esc);
+        assert!(!model.app.mounted(&Id::Stats));
+        assert_eq!(focus(&model), Some(Id::Files));
+
+        // q closes it too.
+        ctrl_key(&mut model, 'p');
+        type_text(&mut model, "stat");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(focus(&model), Some(Id::Stats));
+        key(&mut model, KeyCode::Char('q'));
+        assert!(!model.app.mounted(&Id::Stats));
+        assert_eq!(focus(&model), Some(Id::Files));
+    }
+
+    #[test]
+    fn command_palette_does_not_open_from_the_composer() {
+        let (_project, mut model) = on("para\n");
+        key(&mut model, KeyCode::Char('c'));
+        assert_eq!(focus(&model), Some(Id::Composer));
+        type_text(&mut model, "keep me");
+        let text = typed(&mut model);
+        assert_eq!(text, "keep me");
+
+        // Ctrl-P is a letter to the composer's editor: no palette opens and
+        // the text stays exactly as it was.
+        ctrl_key(&mut model, 'p');
+        assert_eq!(focus(&model), Some(Id::Composer));
+        assert!(!model.app.mounted(&Id::Palette));
+        assert_eq!(typed(&mut model), text);
+    }
+
+    #[test]
+    fn t_jumps_to_the_tasks_group_from_both_panes() {
+        let (_project, mut model) = with_task();
+        assert_eq!(focus(&model), Some(Id::Files));
+
+        key(&mut model, KeyCode::Char('t'));
+        assert_eq!(focus(&model), Some(Id::Files));
+        let row = pointed(&mut model);
+        assert!(row.contains("show-stored-tasks"), "{row}");
+        assert!(model.notice.is_empty(), "{}", model.notice);
+
+        // From the view's block mode.
+        key(&mut model, KeyCode::Tab);
+        assert_eq!(focus(&model), Some(Id::View));
+        key(&mut model, KeyCode::Char('t'));
+        assert_eq!(focus(&model), Some(Id::Files));
+
+        // And from item mode.
+        key(&mut model, KeyCode::Tab);
+        key(&mut model, KeyCode::Down);
+        key(&mut model, KeyCode::Char('>'));
+        assert!(bar(&mut model).contains("↑↓ item"), "{}", bar(&mut model));
+        key(&mut model, KeyCode::Char('t'));
+        assert_eq!(focus(&model), Some(Id::Files));
     }
 
     #[test]

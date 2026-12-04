@@ -105,21 +105,45 @@ confirm_delete = true   # ask y/n before `d` deletes a ^^^ remark
 confirm_quit = true     # ask y/n before `q` or Esc quits
 
 [tui.palette]
-heading = "light yellow"
-muted = "dark gray"           # chrome, status bar, group headers
-frontmatter = "dark gray"
-code = "light cyan"
-checkbox_done = "light green"
-checkbox_open = "light yellow"
-remark = "light yellow"       # ^^^ blocks (border and text)
-answer = "light cyan"         # &&& blocks (border and text)
-selection = "light blue"      # border around the selected element
-dialog = "light green"        # the comment modal
-border = "gray"               # pane borders
+heading = "#ffd75f"           # headings and group headers
+muted = "#9e9e9e"             # chrome, status bar, task ids
+frontmatter = "#87afaf"
+code = "#d7afff"
+checkbox_done = "#5fff87"
+checkbox_open = "#ffaf00"
+remark = "#ff875f"            # ^^^ blocks (border and text)
+answer = "#5fd7ff"            # &&& blocks (border and text)
+selection = "#ffd75f"         # cursor bar (black text on it) and focus border
+dialog = "#5fafff"            # the comment modal
+border = "#6c6c6c"            # pane borders
+task_draft = "#9e9e9e"        # stored-task status dots
+task_ready = "#5f87ff"
+task_in_progress = "#ffd75f"
+task_approval = "#ff5fd7"
+task_blocked = "#ff5f5f"
+task_done = "#9e9e9e"         # done and dropped dots are also dimmed
+task_dropped = "#6c6c6c"
 ```
 
 - `confirm_delete` and `confirm_quit` default to `true`. With them off, `d` deletes a remark and `q` or Esc quits without asking; `Ctrl-C` always quits at once.
-- Every palette key takes a color name (`yellow`, `light red`, `dark gray`, ...) or `#rrggbb`. The file above lists all eleven; copy only the keys you change, and unknown keys or colors fail at startup with the key named.
-- The defaults are saturated truecolor values, not the terminal theme's `light *` ANSI names, because those often render washed out.
+- Every palette key takes a color name (`yellow`, `light red`, `dark gray`, ...) or `#rrggbb`. The file above lists all eighteen with their `default` theme values; copy only the keys you change, and unknown keys or colors fail at startup with the key named.
+- On the cursor bar, the whole row is drawn in black on the `selection` color, so status dots and muted parts stay readable whatever the palette.
+- The `default` theme uses saturated truecolor values, not the terminal theme's `light *` ANSI names, because those often render washed out.
+
+### Themes
+
+`specdev tui` ships four themes inside the binary: `default` (the saturated colors above), `light` (dark text for white or cream backgrounds), `high-contrast` (bright, clearly separated hues), and `calm` (low saturation for long sessions).
+
+Open the theme picker with `Ctrl+P`, then "Switch theme". `↑`/`↓` or `j`/`k` preview each theme live, `Enter` keeps it and saves it, and `Esc` returns to the theme you had.
+
+The pick is saved per user in `~/.specdev/tui.toml` (`$SPECDEV_HOME/tui.toml` when set), so it applies in every project:
+
+```toml
+theme = "light"
+```
+
+Without the file, the theme is `default`. An unknown or malformed file falls back to `default` with a warning in the status bar.
+
+Layering: a key set in `[tui.palette]` in a project's `specdev.toml` wins over the theme, and the theme wins over `default`. Use `[tui.palette]` for per-project tweaks on top of any theme.
 
 See [commands](commands.md#tui) for the viewer's keys. See the [agent configuration reference](../skills/specdev/references/config.md) for further explanation and configuration recipes. Server runtime settings are separate environment variables, documented in [server setup](server.md#settings).

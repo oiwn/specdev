@@ -1,6 +1,7 @@
-//! Palette from `specdev.toml` (`[tui.palette]`) resolved into ratatui
-//! styles. Color strings are validated here, not in `config`, so a typo
-//! fails at `specdev tui` startup with the offending key named.
+//! The effective palette (a built-in theme layered under `specdev.toml`'s
+//! `[tui.palette]`) resolved into ratatui styles. Color strings are
+//! validated here, not in `config`, so a typo fails at `specdev tui`
+//! startup with the offending key named.
 
 use ratatui::style::{Color, Style};
 
@@ -128,7 +129,10 @@ mod tests {
                 .join("\n")
         );
         let config = crate::config::Config::parse(&toml).unwrap();
-        Theme::resolve(&config.tui.palette)
+        Theme::resolve(&crate::tui::themes::palette(
+            &config.tui.palette,
+            crate::tui::themes::DEFAULT_THEME,
+        ))
     }
 
     #[test]
