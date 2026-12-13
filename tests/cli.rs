@@ -4004,7 +4004,12 @@ fn task_list_sends_filters_and_prints_one_line_per_task() {
 #[test]
 fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
     let tmp = TempDir::new().unwrap();
-    let mut changed = task_fixture();
+    let mut initial = task_fixture();
+    initial["body"] = serde_json::json!(
+        "## Plan\n\nDraft plan.\n\n## Acceptance\n\n- [ ] Tests pass.\n"
+    );
+    initial["version"] = serde_json::json!(3);
+    let mut changed = initial.clone();
     changed["title"] = serde_json::json!("Ship stored-task writes");
     changed["body"] = serde_json::json!(
         "## Plan\n\nUse the versioned set route.\n\n## Acceptance\n\n- [ ] Tests pass.\n"
@@ -4020,6 +4025,7 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
     let (socket, server) = fake_server(
         tmp.path(),
         vec![
+            ("200 OK", task_view(initial)),
             ("200 OK", changed.to_string()),
             ("200 OK", relisted.to_string()),
             ("200 OK", renamed.to_string()),
@@ -4103,15 +4109,12 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
     assert!(err.contains("unexpected argument '--scope'"), "{err}");
 
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 3);
-    let request = |index: usize| {
-        let (head, body) = requests[index].split_once("\r\n\r\n").unwrap();
-        (
-            head.lines().next().unwrap().to_string(),
-            serde_json::from_str::<serde_json::Value>(body).unwrap(),
-        )
-    };
+    assert_eq!(requests.len(), 4);
+    let request = |index: usize| task_request_parts(&requests[index]);
     let (line, body) = request(0);
+    assert_eq!(line, "GET /tasks/k7f3 HTTP/1.1");
+    assert!(body.is_null());
+    let (line, body) = request(1);
     assert_eq!(line, "POST /tasks/k7f3/set HTTP/1.1");
     assert_eq!(
         body,
@@ -4121,9 +4124,13 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
                 "title": "Ship stored-task writes",
                 "body": "## Plan\n\nUse the versioned set route.\n\n## Acceptance\n\n- [ ] Tests pass.\n",
             },
+            "intent": {
+                "kind": "edit",
+                "sections": [{"name": "Plan", "added": 1, "removed": 1}],
+            },
         })
     );
-    let (line, body) = request(1);
+    let (line, body) = request(2);
     assert_eq!(line, "POST /tasks/k7f3/set HTTP/1.1");
     assert_eq!(
         body,
@@ -4134,7 +4141,7 @@ fn task_set_posts_only_the_given_fields_and_refuses_an_empty_patch() {
             },
         })
     );
-    let (line, body) = request(2);
+    let (line, body) = request(3);
     assert_eq!(line, "POST /tasks/ship-task-cli/set HTTP/1.1");
     assert_eq!(
         body,
@@ -4790,11 +4797,13 @@ fn task_event(
     })
 }
 
+/// The fixtures are from 2023, an earlier year, so event times carry the
+/// full date.
 fn task_clock(at: i64) -> String {
     chrono::DateTime::from_timestamp_millis(at)
         .unwrap()
         .with_timezone(&chrono::Local)
-        .format("%H:%M")
+        .format("%Y-%m-%d %H:%M")
         .to_string()
 }
 
@@ -5008,6 +5017,86 @@ fn task_request_parts(request: &str) -> (String, serde_json::Value) {
 
 fn task_request_json(request: &str) -> serde_json::Value {
     task_request_parts(request).1
+}
+
+#[test]
+fn task_tick_posts_the_item_from_each_fetched_version() {
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let mut initial = task_fixture();
+    initial["body"] = json!(
+        "## Plan\n\n- [ ] first\n- [ ] original\n\n## Acceptance\n\n- [ ] verify\n"
+    );
+    initial["version"] = json!(4);
+    let mut latest = initial.clone();
+    let latest_body = initial["body"]
+        .as_str()
+        .unwrap()
+        .replace("original", "`revised`");
+    latest["body"] = json!(latest_body);
+    latest["version"] = json!(5);
+    let mut updated = latest.clone();
+    updated["body"] =
+        json!(latest_body.replace("- [ ] `revised`", "- [x] `revised`"));
+    updated["version"] = json!(6);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", json!({"task": initial, "links": []}).to_string()),
+            ("409 Conflict", json!({"error": {"code": "conflict", "message": "task k7f3 is at version 5; reload it and retry"}}).to_string()),
+            ("200 OK", json!({"task": latest, "links": []}).to_string()),
+            ("200 OK", updated.to_string()),
+        ],
+    );
+    let (_, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "tick", "k7f3", "Plan", "2"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let requests = server.join().unwrap();
+    for (index, text) in [(1, "original"), (3, "`revised`")] {
+        assert_eq!(
+            task_request_json(&requests[index])["intent"],
+            json!({"kind": "tick", "section": "Plan", "index": 2, "text": text, "checked": true})
+        );
+    }
+}
+
+#[test]
+fn task_body_replacement_posts_edit_intent() {
+    use serde_json::json;
+
+    let tmp = TempDir::new().unwrap();
+    let mut initial = task_fixture();
+    let old = "## Plan\n\n- [ ] ship\n\n## Acceptance\n\n- [ ] verify\n";
+    let new = old.replace("- [ ] ship", "- [ ] ship\n- [ ] confirm");
+    initial["body"] = json!(old);
+    initial["version"] = json!(4);
+    let mut updated = initial.clone();
+    updated["body"] = json!(new);
+    updated["version"] = json!(5);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", json!({"task": initial, "links": []}).to_string()),
+            ("200 OK", updated.to_string()),
+        ],
+    );
+    let (_, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "set", "k7f3", "--version", "4", "--body", &new],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let requests = server.join().unwrap();
+    assert_eq!(
+        task_request_json(&requests[1])["intent"],
+        json!({"kind": "edit", "sections": [{"name": "Plan", "added": 1, "removed": 0}]})
+    );
 }
 
 #[test]

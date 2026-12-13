@@ -6,6 +6,7 @@
 //! characters, not bytes, and timestamps are milliseconds since the Unix
 //! epoch.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -452,10 +453,93 @@ pub struct TaskPatch {
 }
 
 /// `POST /tasks/{id}/set`: apply a patch if `version` is current.
+///
+/// The server records a `set` event with [`SetEventData`], including the
+/// patched fields, optional body intent, and old and new non-body values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetRequest {
     pub version: u64,
     pub patch: TaskPatch,
+    /// Describes the operation behind a body write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<SetIntent>,
+}
+
+/// A body write operation recorded in the `intent` of a [`SetEventData`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum SetIntent {
+    /// Change a checkbox's state.
+    Tick {
+        /// Section heading text.
+        section: String,
+        /// One-based item number within the section.
+        index: usize,
+        /// First line of the item text, as written.
+        text: String,
+        /// New checkbox state.
+        checked: bool,
+    },
+    /// Add, reword, or delete a remark.
+    Remark {
+        action: RemarkAction,
+        /// Section heading text.
+        section: String,
+        /// One-based item number within the section, or `None` for a block.
+        index: Option<usize>,
+    },
+    /// Edit the body, with line counts for each changed section.
+    Edit { sections: Vec<SectionChange> },
+}
+
+/// The operation performed on a remark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemarkAction {
+    Add,
+    Reword,
+    Delete,
+}
+
+/// Added and removed line counts for one section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionChange {
+    /// Heading text, or an empty string for text before the first heading.
+    pub name: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Data recorded for a `set` event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetEventData {
+    /// Names of the patched fields.
+    pub fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<SetIntent>,
+    /// Old and new values keyed by non-body field name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub changes: BTreeMap<String, FieldChange>,
+}
+
+/// The old and new JSON values of a non-body field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldChange {
+    pub from: Value,
+    pub to: Value,
+}
+
+/// `POST /tasks/{id}/delete`: delete a done or dropped task if the version
+/// is current.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeleteRequest {
+    pub version: u64,
+}
+
+/// The deleted task's id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeleteReply {
+    pub id: String,
 }
 
 /// `POST /tasks/{id}/approve`: mark the draft approved if `version` is
@@ -750,12 +834,15 @@ mod tests {
         });
         round_trip(&SetRequest {
             version: 3,
+            intent: None,
             patch: TaskPatch {
                 title: Some("Renamed".into()),
                 ..empty_patch()
             },
         });
         round_trip(&ApproveRequest { version: 3 });
+        round_trip(&DeleteRequest { version: 3 });
+        round_trip(&DeleteReply { id: "abcd".into() });
         round_trip(&ScopeRequest {
             version: 3,
             add: vec!["crates/api".into()],
@@ -780,6 +867,75 @@ mod tests {
             kind: LinkKind::Blocks,
             remove: false,
         });
+    }
+
+    #[test]
+    fn set_intent_wire_shapes_round_trip() {
+        use serde_json::json;
+
+        let cases = [
+            (
+                SetIntent::Tick {
+                    section: "Acceptance".into(),
+                    index: 2,
+                    text: "Build passes".into(),
+                    checked: true,
+                },
+                json!({
+                    "kind": "tick", "section": "Acceptance", "index": 2,
+                    "text": "Build passes", "checked": true
+                }),
+            ),
+            (
+                SetIntent::Remark {
+                    action: RemarkAction::Reword,
+                    section: "Plan".into(),
+                    index: Some(3),
+                },
+                json!({"kind": "remark", "action": "reword", "section": "Plan", "index": 3}),
+            ),
+            (
+                SetIntent::Edit {
+                    sections: vec![SectionChange {
+                        name: "Plan".into(),
+                        added: 6,
+                        removed: 2,
+                    }],
+                },
+                json!({"kind": "edit", "sections": [{"name": "Plan", "added": 6, "removed": 2}]}),
+            ),
+        ];
+        for (intent, wire) in cases {
+            assert_eq!(serde_json::to_value(&intent).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<SetIntent>(wire).unwrap(), intent);
+        }
+    }
+
+    #[test]
+    fn legacy_set_request_omits_intent() {
+        let wire = serde_json::json!({"version": 3, "patch": {"title": "Renamed"}});
+        let request: SetRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(request.intent, None);
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
+
+    #[test]
+    fn set_event_data_round_trips_with_and_without_changes() {
+        use serde_json::json;
+
+        let bare = json!({"fields": ["body"]});
+        let body = json!({
+            "fields": ["body"],
+            "intent": {"kind": "remark", "action": "add", "section": "Plan", "index": null}
+        });
+        let changed = json!({
+            "fields": ["priority"],
+            "changes": {"priority": {"from": "p2", "to": "p1"}}
+        });
+        for wire in [bare, body, changed] {
+            let data: SetEventData = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(data).unwrap(), wire);
+        }
     }
 
     #[test]

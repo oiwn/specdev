@@ -11,8 +11,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use specdev_api::pipeline::{self, Position};
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, EventKind, ListQuery, MAX_COMMENT, MoveRequest,
-    ScopeRequest, SetRequest, Stage, Status, Task, TaskEvents, TaskList, TaskView,
+    ApproveRequest, CommentRequest, DeleteReply, DeleteRequest, EventKind,
+    ListQuery, MAX_COMMENT, MoveRequest, ScopeRequest, SetIntent, SetRequest,
+    Stage, Status, Task, TaskEvents, TaskList, TaskView,
 };
 
 use crate::changelog::{self, CHANGELOG, changelog_entry, has_entry};
@@ -22,7 +23,6 @@ use crate::service::Client;
 use crate::{Error, gate, lock, scope, vcs};
 
 use super::ScopeAction;
-use super::body;
 use super::cache::TaskClient;
 use super::{conflict_error, fetch_task, mutation_task};
 
@@ -96,11 +96,12 @@ pub(crate) fn update_stored_body<C, F>(
     id: &str,
     expected_version: Option<u64>,
     config: &Config,
+    intent: Option<SetIntent>,
     mut change: F,
 ) -> Result<Task, String>
 where
     C: StoreClient + ?Sized,
-    F: FnMut(&Task) -> Result<String, Error>,
+    F: FnMut(&Task, &mut Option<SetIntent>) -> Result<String, Error>,
 {
     let mut task = fetch_stored(client, id)?;
     if let Some(expected) = expected_version
@@ -110,21 +111,25 @@ where
             super::stale_version_error(id, expected, task.version).to_string()
         );
     }
-    let changed = change(&task).map_err(|error| error.to_string())?;
+    let mut operation = intent.clone();
+    let changed =
+        change(&task, &mut operation).map_err(|error| error.to_string())?;
     super::validate_body(&changed, config).map_err(|error| error.to_string())?;
     let path = specdev_api::routes::TASK_SET.replace("{id}", id);
     let request = SetRequest {
+        intent: super::body_intent(&task.body, &changed, operation),
         version: task.version,
         patch: super::body_patch(changed),
     };
     let first = client.post::<_, Value>(&path, &request);
+    let mut operation = intent;
     let changed = match first {
         Ok(reply) => {
             return mutation_task(&reply).map_err(|error| error.to_string());
         }
         Err(error) if retryable_conflict(&error) => {
             task = fetch_stored(client, id)?;
-            change(&task).map_err(|error| {
+            change(&task, &mut operation).map_err(|error| {
                 Error::Usage(format!(
                     "{error}; task {id} is now at version {}; re-read with task show",
                     task.version
@@ -140,6 +145,7 @@ where
     };
     super::validate_body(&changed, config).map_err(|error| error.to_string())?;
     let request = SetRequest {
+        intent: super::body_intent(&task.body, &changed, operation),
         version: task.version,
         patch: super::body_patch(changed),
     };
@@ -160,9 +166,8 @@ pub(crate) fn tick_stored<C: StoreClient + ?Sized>(
     checked: bool,
     config: &Config,
 ) -> Result<Task, String> {
-    update_stored_body(client, id, Some(version), config, |task| {
-        body::tick(&task.body, section, index, checked)
-            .map_err(|error| Error::Usage(error.to_string()))
+    update_stored_body(client, id, Some(version), config, None, |task, intent| {
+        super::tick_body(&task.body, section, index, checked, intent)
     })
 }
 
@@ -178,10 +183,12 @@ pub(crate) fn remark_stored<C, F>(
 ) -> Result<Task, String>
 where
     C: StoreClient + ?Sized,
-    F: Fn(&str) -> Result<String, String>,
+    F: Fn(&str) -> Result<(String, SetIntent), String>,
 {
-    update_stored_body(client, id, Some(version), config, |task| {
-        insert(&task.body).map_err(Error::Usage)
+    update_stored_body(client, id, Some(version), config, None, |task, intent| {
+        let (changed, remark) = insert(&task.body).map_err(Error::Usage)?;
+        *intent = Some(remark);
+        Ok(changed)
     })
 }
 
@@ -231,6 +238,21 @@ pub(crate) fn approve_stored<C: StoreClient + ?Sized>(
             conflict_error(Error::Service(error), id, version).to_string()
         })
         .and_then(|reply| mutation_task(&reply).map_err(|error| error.to_string()))
+}
+
+pub(crate) fn delete_stored<C: StoreClient + ?Sized>(
+    client: &C,
+    id: &str,
+    version: u64,
+) -> Result<DeleteReply, String> {
+    client
+        .post(
+            &specdev_api::routes::TASK_DELETE.replace("{id}", id),
+            &DeleteRequest { version },
+        )
+        .map_err(|error| {
+            conflict_error(Error::Service(error), id, version).to_string()
+        })
 }
 
 fn retryable_conflict(message: &str) -> bool {

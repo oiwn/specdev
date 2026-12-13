@@ -37,6 +37,8 @@ The operator uses the TUI and CLI for real (specdev and other projects). Frictio
 
 ### 2. Nix flake (from task 0011)
 
+- 2026-12-13: folded into the stored task `install-channels` (binaries, Homebrew, Nix), which depends on `embedded-store-research` (can the server drop the SurrealDB deployment for an embedded store). The items below stay as its design notes.
+
 - [ ] `flake.nix` at the repo root: `rustPlatform.buildRustPackage` from the workspace with `cargoLock.lockFile = ./Cargo.lock`; the default package is the CLI (`cargoBuildFlags = ["-p" "specdev"]`), `specdev-server` a second package; `packages` for `aarch64-darwin`, `x86_64-darwin`, `x86_64-linux`, `aarch64-linux`; a `devShell` with the stable toolchain from `rust-toolchain.toml` if present
 - [ ] `flake.lock`; ignore `result` in `.gitignore`
 - [ ] the tests that need a SurrealDB (`kv-mem`) and herdr build in the sandbox, or `doCheck` runs only the plain unit tests (decide in Findings)
@@ -51,6 +53,7 @@ The operator uses the TUI and CLI for real (specdev and other projects). Frictio
 - [ ] `sh website/scripts/build.sh check` and `specdev check` pass
 - [ ] deploy: the operator merges to `main` (or runs `pages.yml` there); the agent watches `gh run watch`
 - [ ] verify: `https://oiwn.github.io/specdev/` and each guide answer 200, styles and fonts load
+- [ ] the ai-fancy look: stored task `website-ai-fancy`
 - Manual checks: the landing page and guides read right on desktop and phone width; nothing describes task files or the MCP server; every mention of the decision model says it is experimental
 
 ### 4. Release prep (orchestrator)
@@ -70,7 +73,7 @@ The operator uses the TUI and CLI for real (specdev and other projects). Frictio
 
 ### Later
 
-- **Homebrew tap (task 0012):** a build matrix in `publish.yml` (macOS and Linux, arm and x86) attaches tarballs and a sha256 manifest to the GitHub release; `packaging/homebrew/specdev.rb` drafted here for the operator's `oiwn/homebrew-tap` repo; an optional `specdev-server` formula with a `service do` block; the first tap bump by hand.
+- **Homebrew tap (task 0012; moved into `install-channels` for launch, 2026-12-13):** a build matrix in `publish.yml` (macOS and Linux, arm and x86) attaches tarballs and a sha256 manifest to the GitHub release; `packaging/homebrew/specdev.rb` drafted here for the operator's `oiwn/homebrew-tap` repo; an optional `specdev-server` formula with a `service do` block; the first tap bump by hand.
 - **Workspace lifecycle:** `ws down` leaves the herdr server running, and a restored layout breaks the next `ws up` ("exists but … not running"). Plan: probe herdr's `server.stop`, close agents then the workspace then the server, rebuild a restored workspace when `ws up` started the server itself.
 - **Preloads:** one `args`/`env` example in the `workspace` skill.
 - **Settings home:** user-level config and keys in `~/.config/specdev/` instead of `.env` files (`specs/roadmap.md`).

@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 
-use chrono::Local;
 use specdev_api::task::{Status, Task, TaskEvent};
 use tuirealm::command::{Cmd, CmdResult};
 use tuirealm::component::{AppComponent, Component};
@@ -17,6 +16,7 @@ use tuirealm::ratatui::widgets::{Paragraph, Widget, Wrap};
 use tuirealm::state::{State, StateValue};
 
 use crate::md::{self, DocKind};
+use crate::task::{EventWording, event_clock, event_words, local_zone};
 
 use super::app::{Msg, pane_block};
 use super::browser::task_name;
@@ -180,31 +180,106 @@ impl StoredTaskView {
     }
 
     fn rebuild_timeline(&mut self) {
+        struct Entry<'a> {
+            first: &'a TaskEvent,
+            last: &'a TaskEvent,
+            words: String,
+            wording: Option<EventWording>,
+            section: Option<&'a str>,
+            count: usize,
+        }
+
         self.events.sort_by_key(|event| event.at);
+        let mut entries: Vec<Entry<'_>> = Vec::new();
+        for event in &self.events {
+            let (words, group) = event_words(event.kind, &event.data);
+            let (wording, section) = group.unzip();
+            if let Some(entry) = entries.last_mut()
+                && wording.is_some()
+                && entry.wording == wording
+                && entry.first.actor == event.actor
+            {
+                entry.last = event;
+                entry.count += 1;
+                if entry.section != section {
+                    entry.section = None;
+                }
+            } else {
+                entries.push(Entry {
+                    first: event,
+                    last: event,
+                    words,
+                    wording,
+                    section,
+                    count: 1,
+                });
+            }
+        }
         let total = self.events.len();
-        let hidden = total.saturating_sub(self.timeline_limit);
-        self.timeline = self.events[hidden..]
+        let hidden_lines = entries.len().saturating_sub(self.timeline_limit);
+        let hidden_events: usize = entries[..hidden_lines]
             .iter()
-            .map(|event| {
-                let clock = event_clock(event.at);
-                let first = event.body.lines().next().unwrap_or_default();
-                Line::from(vec![
+            .map(|entry| entry.count)
+            .sum();
+        self.timeline = entries
+            .into_iter()
+            .skip(hidden_lines)
+            .map(|entry| {
+                let clock = timeline_clock(entry.first.at, entry.last.at);
+                let muted =
+                    entry.first.actor == "operator" && entry.wording.is_some();
+                let style = if muted {
+                    self.theme.muted
+                } else {
+                    self.theme.dialog
+                };
+                let mut words = entry.words;
+                match (entry.count, entry.wording) {
+                    (1, _) => {}
+                    (count, Some(EventWording::Remark)) => {
+                        words = format!("{count} remarks");
+                        if let Some(section) = entry.section {
+                            words.push_str(&format!(" on {section}"));
+                        }
+                    }
+                    (count, Some(EventWording::Tick(checked))) => {
+                        let verb = EventWording::tick_verb(checked);
+                        words = format!("{verb} {count} items");
+                        if let Some(section) = entry.section {
+                            words.push_str(&format!(" in {section}"));
+                        }
+                    }
+                    (_, None) => {}
+                }
+                let mut spans = vec![
                     Span::styled(clock, self.theme.muted),
                     Span::raw(" "),
-                    Span::raw(event.actor.clone()),
+                    Span::styled(
+                        entry.first.actor.clone(),
+                        if muted { style } else { Default::default() },
+                    ),
                     Span::raw(" "),
-                    Span::styled(event.kind.to_string(), self.theme.dialog),
-                    Span::raw(": "),
-                    Span::raw(first.to_string()),
-                ])
+                    Span::styled(words, style),
+                ];
+                if entry.count == 1
+                    && let Some(first) = entry.first.body.lines().next()
+                {
+                    spans.push(Span::raw(format!(": {first}")));
+                }
+                Line::from(spans)
             })
             .collect();
-        let detail = match (total, hidden) {
+        let zone = local_zone();
+        let shown = self.timeline.len();
+        let detail = match (total, hidden_lines) {
             (0, _) => "no events".to_string(),
-            (_, 0) => format!("{total} events"),
+            (_, 0) if shown == total => format!("{total} events · {zone}"),
+            (_, 0) => {
+                let unit = if shown == 1 { "line" } else { "lines" };
+                format!("{shown} {unit} · {total} events · {zone}")
+            }
             _ => format!(
-                "last {} of {total} · {hidden} earlier",
-                self.timeline.len()
+                "last {shown} of {total} · {hidden_events} earlier · {zone}"
             ),
         };
         self.timeline_title = Line::from(vec![
@@ -218,6 +293,25 @@ impl StoredTaskView {
             .into_iter()
             .any(|attr| matches!(self.props.get(attr), Some(AttrValue::Flag(true))))
     }
+}
+
+fn timeline_clock(first: i64, last: i64) -> String {
+    let start = event_clock(first);
+    if first == last {
+        return start;
+    }
+    let end = event_clock(last);
+    if start == end {
+        return start;
+    }
+    let start_day = start.rsplit_once(' ').map(|(day, _)| day);
+    let (end_day, time) = end.rsplit_once(' ').unzip();
+    let end = if start_day == end_day {
+        time.unwrap_or(&end)
+    } else {
+        &end
+    };
+    format!("{start}–{end}")
 }
 
 impl Component for StoredTaskView {
@@ -462,12 +556,6 @@ fn checkbox_location(doc: &Doc, line: usize) -> Option<(usize, usize)> {
     })
 }
 
-fn event_clock(at: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(at)
-        .map(|at| at.with_timezone(&Local).format("%H:%M").to_string())
-        .unwrap_or_else(|| "?".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,10 +626,12 @@ A paragraph.
         }
     }
 
+    /// Today at the given time, so the timeline shows the bare clock.
     fn at(hour: u32, minute: u32) -> i64 {
-        Local
-            .with_ymd_and_hms(2026, 11, 25, hour, minute, 0)
-            .single()
+        let today = chrono::Local::now().date_naive();
+        chrono::Local
+            .from_local_datetime(&today.and_hms_opt(hour, minute, 0).unwrap())
+            .earliest()
             .unwrap()
             .timestamp_millis()
     }
@@ -602,6 +692,124 @@ A paragraph.
     }
 
     #[test]
+    fn timeline_names_what_a_set_changed() {
+        let mut view = StoredTaskView::new(theme());
+        let mut set = event(at(10, 5), "operator", EventKind::Set, "");
+        set.data = serde_json::json!({"fields": ["priority", "labels"]});
+        view.open(task(), vec![set]);
+        let (_, rows) = drawn(&mut view, 120, 40);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("10:05 operator set priority, labels"),
+            "{screen}"
+        );
+        assert!(!screen.contains("set:"), "{screen}");
+    }
+
+    #[test]
+    fn timeline_folds_adjacent_remarks_by_actor_before_limiting() {
+        let remark = |minute, actor, section, action| {
+            let mut event = event(at(10, minute), actor, EventKind::Set, "");
+            event.data = serde_json::json!({"fields": ["body"], "intent": {
+                "kind": "remark", "action": action, "section": section
+            }});
+            event
+        };
+        let mut view = StoredTaskView::new(theme());
+        view.open(
+            task(),
+            vec![
+                remark(0, "operator", "Plan", "add"),
+                remark(1, "operator", "Plan", "reword"),
+                remark(1, "operator", "Plan", "delete"),
+                remark(2, "worker-1", "Plan", "add"),
+                remark(3, "operator", "Plan", "add"),
+                remark(4, "operator", "Review", "add"),
+            ],
+        );
+        assert_eq!(view.timeline.len(), 3);
+        assert_eq!(
+            view.timeline[0].to_string(),
+            "10:00–10:01 operator 3 remarks on Plan"
+        );
+        assert_eq!(
+            view.timeline[1].to_string(),
+            "10:02 worker-1 remark on Plan"
+        );
+        assert_eq!(
+            view.timeline[2].to_string(),
+            "10:03–10:04 operator 2 remarks"
+        );
+        assert!(
+            view.timeline_title
+                .to_string()
+                .contains("3 lines · 6 events")
+        );
+        assert_eq!(
+            view.timeline[0].spans.last().unwrap().style,
+            view.theme.muted
+        );
+        assert_eq!(
+            view.timeline[1].spans.last().unwrap().style,
+            view.theme.dialog
+        );
+        view.set_timeline_limit(2);
+        assert_eq!(view.timeline.len(), 2);
+        assert!(
+            view.timeline_title
+                .to_string()
+                .contains("last 2 of 6 · 3 earlier")
+        );
+    }
+
+    #[test]
+    fn timeline_folds_ticks_and_mutes_operator_body_intents() {
+        let tick = |minute, checked| {
+            let mut event = event(at(10, minute), "operator", EventKind::Set, "");
+            event.data = serde_json::json!({"fields": ["body"], "intent": {
+                "kind": "tick", "section": "Acceptance", "index": 2,
+                "text": "cargo test passes", "checked": checked
+            }});
+            event
+        };
+        let mut view = StoredTaskView::new(theme());
+        let mut legacy = event(at(10, 6), "operator", EventKind::Set, "");
+        legacy.data = serde_json::json!({"fields": ["body"]});
+        view.open(
+            task(),
+            vec![
+                tick(0, true),
+                tick(1, true),
+                tick(2, true),
+                tick(3, true),
+                tick(4, false),
+                legacy,
+            ],
+        );
+        assert_eq!(view.timeline.len(), 3);
+        assert_eq!(
+            view.timeline[0].to_string(),
+            "10:00–10:03 operator ticked 4 items in Acceptance"
+        );
+        assert_eq!(
+            view.timeline[1].to_string(),
+            "10:04 operator unticked Acceptance 2 \"cargo test passes\""
+        );
+        assert_eq!(
+            view.timeline[0].spans.last().unwrap().style,
+            view.theme.muted
+        );
+        assert_eq!(
+            view.timeline[1].spans.last().unwrap().style,
+            view.theme.muted
+        );
+        assert_eq!(
+            view.timeline[2].spans.last().unwrap().style,
+            view.theme.dialog
+        );
+    }
+
+    #[test]
     fn renders_header_markdown_and_timeline_tail() {
         let mut view = StoredTaskView::new(theme());
         view.attr(Attribute::Focus, AttrValue::Flag(true));
@@ -624,6 +832,7 @@ A paragraph.
             "Timeline · last 2 of 4 · 2 earlier",
             "09:13 worker-1 comment: tail comment",
             "09:14 worker-2 report: newest report",
+            "earlier · UTC",
         ] {
             assert!(screen.contains(text), "`{text}` missing:\n{screen}");
         }

@@ -23,8 +23,9 @@ use specdev_api::routes::{
     Reindex, SendRequest, Sent, ThreadView, code,
 };
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, LinkRequest, ListQuery, MoveRequest, NewTask,
-    ScopeRequest, SetRequest, Task, TaskEvent, TaskEvents, TaskList,
+    ApproveRequest, CommentRequest, DeleteReply, DeleteRequest, LinkRequest,
+    ListQuery, MoveRequest, NewTask, ScopeRequest, SetRequest, Task, TaskEvent,
+    TaskEvents, TaskList,
 };
 use specdev_api::trust::{self, IdentityError, Project};
 use tokio::sync::{Mutex, Notify};
@@ -111,6 +112,7 @@ pub fn router(app: App) -> Router {
         .route(routes::TASKS, post(task_create).get(task_list))
         .route(routes::TASK, get(task_get))
         .route(routes::TASK_SET, post(task_set))
+        .route(routes::TASK_DELETE, post(task_delete))
         .route(routes::TASK_APPROVE, post(task_approve))
         .route(routes::TASK_SCOPE, post(task_scope))
         .route(routes::TASK_MOVE, post(task_move))
@@ -300,7 +302,7 @@ impl From<TaskError> for ApiError {
         let message = error.to_string();
         let (status, code) = match error {
             TaskError::NotFound(_) => (StatusCode::NOT_FOUND, code::NOT_FOUND),
-            TaskError::Invalid(_) => {
+            TaskError::Invalid(_) | TaskError::NotClosed(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
             }
             TaskError::Conflict { .. } => (StatusCode::CONFLICT, code::CONFLICT),
@@ -1170,6 +1172,23 @@ async fn task_set(
     Ok(Json(set_fields(&app, &trace, caller, &id, request).await?))
 }
 
+/// `POST /tasks/{id}/delete`: remove a closed task at the supplied version.
+async fn task_delete(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<DeleteRequest>, JsonRejection>,
+) -> Result<Json<DeleteReply>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    app.ensure_project(&project.id).await?;
+    let id = app
+        .tasks
+        .delete(&project.id, &actor, &id, request.version)
+        .await?;
+    Ok(Json(DeleteReply { id }))
+}
+
 /// `POST /tasks/{id}/approve`: mark a draft approved at the supplied
 /// version.
 async fn task_approve(
@@ -1889,6 +1908,11 @@ mod tests {
                 code::INVALID,
             ),
             (
+                TaskError::NotClosed("task a234 is draft".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code::INVALID,
+            ),
+            (
                 TaskError::Conflict { current: 7 },
                 StatusCode::CONFLICT,
                 code::CONFLICT,
@@ -2198,6 +2222,7 @@ mod tests {
                 caller,
                 &created.id,
                 SetRequest {
+                    intent: None,
                     version: created.version,
                     patch: patch.clone(),
                 },
@@ -2215,6 +2240,7 @@ mod tests {
                 caller,
                 &created.id,
                 SetRequest {
+                    intent: None,
                     version: created.version,
                     patch,
                 },
@@ -2579,6 +2605,7 @@ mod tests {
                     caller,
                     "a234",
                     SetRequest {
+                        intent: None,
                         version: 1,
                         patch: TaskPatch {
                             title: Some("Renamed".into()),

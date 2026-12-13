@@ -460,6 +460,7 @@ fn task_routes_require_a_trusted_root_and_name_a_missing_store() {
             r#"{"version":1,"patch":{"title":"Renamed"}}"#,
         ),
         ("/tasks/a234/approve", r#"{"version":1,"note":"approved"}"#),
+        ("/tasks/a234/delete", r#"{"version":1}"#),
         (
             "/tasks/a234/scope",
             r#"{"version":1,"add":["src"],"reason":"a new boundary"}"#,

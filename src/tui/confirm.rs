@@ -64,21 +64,28 @@ impl ConfirmPopup {
             Pending::Delete(_, original)
             | Pending::DeleteStored { original, .. } => (
                 format!("delete \"^^^ {}\"?", short(remark_text(original))),
-                "y delete · n or Esc keeps it",
+                DELETE_KEYS,
             ),
             Pending::Approve { id, .. } => (
                 format!("approve {id}?"),
                 "y approve · n or Esc leaves it a draft",
             ),
+            Pending::DeleteTask { id, slug, .. } => {
+                (format!("delete task {id} {slug}?"), DELETE_KEYS)
+            }
         }
     }
 }
 
+const DELETE_KEYS: &str = "y delete · n or Esc keeps it";
+
 impl Component for ConfirmPopup {
     fn view(&mut self, f: &mut Frame, area: Rect) {
         let theme = &self.theme;
+        let deleting_task = self.title == " delete task ";
+        let width = if deleting_task { 56 } else { 40 };
         let height = self.question.lines().count() as u16 + 4;
-        let popup = centered(area, 40, height);
+        let popup = centered(area, width, height);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(theme.dialog)
@@ -95,7 +102,12 @@ impl Component for ConfirmPopup {
             ]
         };
         let mut keys = Vec::new();
-        keys.extend(key("y", " yes", theme.checkbox_done));
+        let yes_style = if deleting_task {
+            theme.task_blocked
+        } else {
+            theme.checkbox_done
+        };
+        keys.extend(key("y", " yes", yes_style));
         keys.push(Span::raw("   "));
         keys.extend(key("n", " no", theme.remark));
         keys.push(Span::raw("   "));
@@ -161,6 +173,7 @@ fn title(pending: &Pending) -> String {
             " delete remark ".to_string()
         }
         Pending::Approve { .. } => " approve draft ".to_string(),
+        Pending::DeleteTask { .. } => " delete task ".to_string(),
     }
 }
 
@@ -174,6 +187,12 @@ fn question(pending: &Pending) -> String {
         Pending::Approve { id, title, .. } => {
             format!("Approve {id}?\n{}", short(title))
         }
+        Pending::DeleteTask {
+            id, slug, title, ..
+        } => format!(
+            "Delete task {id} {slug}?\n{}\nIts timeline and links go too; this can't be undone.",
+            short(title)
+        ),
     }
 }
 
@@ -201,6 +220,15 @@ mod tests {
 
     fn theme() -> Theme {
         Theme::resolve(&Palette::default()).unwrap()
+    }
+
+    fn delete_task() -> Pending {
+        Pending::DeleteTask {
+            id: "k7f3".into(),
+            slug: "finished-work".into(),
+            version: 3,
+            title: format!("Finished work {}", "x".repeat(40)),
+        }
     }
 
     /// A mounted popup after the model pushed the question.
@@ -295,6 +323,10 @@ mod tests {
                 "delete \"^^^ second\"?".to_string(),
                 "y delete · n or Esc keeps it"
             )
+        );
+        assert_eq!(
+            ConfirmPopup::bar(&delete_task()),
+            ("delete task k7f3 finished-work?".to_string(), DELETE_KEYS)
         );
     }
 
@@ -413,6 +445,33 @@ mod tests {
             "key line missing: {all}"
         );
         assert!(rows.iter().any(|r| r.contains('╭')), "a box");
+    }
+
+    #[test]
+    fn the_delete_task_box_shows_the_warning_and_colors_yes_as_blocked() {
+        let mut popup = shown(&delete_task());
+        let (buffer, rows) = drawn(&mut popup, 70, 20);
+        let top = rows
+            .iter()
+            .position(|row| row.contains("╭ delete task "))
+            .unwrap();
+        let title = format!("Finished work {}…", "x".repeat(26));
+        for (row, question) in rows[top + 1..top + 4].iter().zip([
+            "Delete task k7f3 finished-work?",
+            title.as_str(),
+            "Its timeline and links go too; this can't be undone.",
+        ]) {
+            assert!(row.contains(question), "{row}");
+            assert_eq!(
+                cell_of(&buffer, &rows, question).fg,
+                popup.theme.heading.fg.unwrap()
+            );
+        }
+        assert!(rows[top + 4].trim().trim_matches('│').trim().is_empty());
+        assert!(rows[top + 5].contains("y yes   n no   esc cancel"));
+        let yes = cell_of(&buffer, &rows, "y yes");
+        assert!(yes.modifier.contains(Modifier::BOLD));
+        assert_eq!(yes.fg, popup.theme.task_blocked.fg.unwrap());
     }
 
     #[test]

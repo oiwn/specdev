@@ -11,6 +11,16 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-12-13 — Delete a done or dropped task from the TUI with d
+
+- In the TUI files pane, `d` on a done or dropped task row (under the `done` fold) asks "delete <id> <slug>?" (y delete · n or Esc keeps it). `y` removes the task, its events and its links from the store, and the row disappears. TUI only for now; whether `specdev task delete` belongs in the CLI is an open question in `specs/ctx.md`.
+- Task `656d`; source: specs/stories.md
+
+## 2026-12-13 — Readable timeline: events say what changed, not a bare 'set'
+
+- The stored-task timeline (TUI, and `specdev task log`) shows lines like `23:13 operator set:` that tell the operator nothing. Every body change (TUI remarks, ticks, the agent's `task edit` and `task tick`) is a whole-body `set` and the event only records `{"fields": ["body"]}`. Make each event say what happened, in words, about the part of the task it touched, and fold runs of the same thing.
+- Task `uvbu`; source: operator 2026-12-13 (screenshot: a timeline of bare 'set:' lines)
+
 ## 2026-12-04 — Command palette (Ctrl+P) with Switch theme and Statistics
 
 - Ctrl+P opens a command palette with substring search; its first two entries are "Switch theme" (the picker from krao) and "Statistics" (a per-project overview). `t` stops opening the theme picker and jumps to the Tasks group, as `r` jumps to Tracks and `s` to Specs.

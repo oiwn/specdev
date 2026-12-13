@@ -49,6 +49,8 @@ pub enum TaskError {
         "task version conflict: current version {current}; reload it and retry"
     )]
     Conflict { current: u64 },
+    #[error("{0}")]
+    NotClosed(String),
     #[error(
         "the task store is unconfigured: set SURREALDB_HOST, SURREALDB_NAMESPACE, SURREALDB_NAME, SURREALDB_USER, and SURREALDB_PASSWORD in .env (docs/server.md)"
     )]
@@ -106,6 +108,15 @@ pub trait TaskRepo: Send + Sync {
         id: &'a str,
         request: SetRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>>;
+
+    /// Delete a closed task, its history, and its links at the given version.
+    fn delete<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        version: u64,
+    ) -> BoxFuture<'a, Result<String, TaskError>>;
 
     /// Mark a draft approved, if `version` is current. Approving again is a
     /// no-op write that still bumps the version.
@@ -754,6 +765,7 @@ mod tests {
                 check_set(
                     "orch",
                     &SetRequest {
+                        intent: None,
                         version: 1,
                         patch: TaskPatch {
                             slug: Some(slug.into()),
@@ -807,6 +819,7 @@ mod tests {
             check_set(
                 "orch",
                 &SetRequest {
+                    intent: None,
                     version: 1,
                     patch: empty.clone()
                 }
@@ -825,7 +838,15 @@ mod tests {
             patch_fields(&patch),
             ["title", "grade", "labels", "assignee", "body"]
         );
-        check_set("orch", &SetRequest { version: 1, patch }).unwrap();
+        check_set(
+            "orch",
+            &SetRequest {
+                version: 1,
+                patch,
+                intent: None,
+            },
+        )
+        .unwrap();
         for patch in [
             TaskPatch {
                 title: Some(String::new()),
@@ -857,7 +878,14 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                check_set("orch", &SetRequest { version: 1, patch }),
+                check_set(
+                    "orch",
+                    &SetRequest {
+                        version: 1,
+                        patch,
+                        intent: None,
+                    },
+                ),
                 Err(TaskError::Invalid(_))
             ));
         }

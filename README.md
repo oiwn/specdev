@@ -47,7 +47,6 @@ The CLI manages task status, scope, and history while preserving task prose. It 
 - **`specs/ctx.md`** is the session entry point: current focus, context shared across tasks, links to relevant tasks, and the next action.
 - **`specs/overview.md`** describes the project, architecture, and durable knowledge.
 - **`specs/ideas.md`** collects general ideas; **`specs/roadmap.md`** holds work you've decided to pursue.
-- **`specs/tasks/`** holds task plans, scope, acceptance checks, and history. Accepted tasks move to `tasks/done/`, with a summary in **`CHANGELOG.md`**.
 - **`specs/tracks/`** holds tracks: ongoing work in one area, kept in one file that is rewritten in place and worked unit by unit.
 - **`specs/cleanup.md`** holds code cleanup notes.
 

@@ -186,6 +186,7 @@ pub enum Msg {
     CommentTask,
     /// `A`: ask to approve the stored draft that is open.
     ApproveTask,
+    DeleteTask,
     /// `t`: open the theme picker over the panes.
     ShowThemes,
     /// Step the picker's cursor: preview this built-in theme.
@@ -535,6 +536,7 @@ impl Model {
             Msg::TickCursor => self.tick_cursor(),
             Msg::CommentTask => self.start_task_comment(),
             Msg::ApproveTask => self.start_approve(),
+            Msg::DeleteTask => self.start_delete_task(),
         }
         None
     }
@@ -606,6 +608,15 @@ impl Model {
             (None, Some(pending)) => ConfirmPopup::bar(pending).1,
             (None, None) if item_mode && stored => {
                 "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · ← or Esc leave list · q quit"
+            }
+            (None, None)
+                if self.pane == Id::Files
+                    && self
+                        .files()
+                        .and_then(FilesPane::selected_task_id)
+                        .is_some() =>
+            {
+                "↑↓ file · PgUp/PgDn page · → view · d delete closed task · [ ] group · q quit · ? help"
             }
             (None, None) if stored => {
                 "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · q quit"
@@ -1211,6 +1222,42 @@ impl Model {
         });
     }
 
+    fn start_delete_task(&mut self) {
+        let Some(id) = self.files().and_then(FilesPane::selected_task_id) else {
+            return;
+        };
+        let Some(task) = self
+            .task_view()
+            .and_then(StoredTaskView::task)
+            .filter(|task| task.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if !self.stored_writable() {
+            return;
+        }
+        if !matches!(task.status, Status::Done | Status::Dropped) {
+            self.notice = format!(
+                "only done or dropped tasks can be deleted; {} is {}",
+                task.id, task.status
+            );
+            return;
+        }
+        let id = task.id;
+        let version = task.version;
+        if self.confirm_delete {
+            self.ask(Pending::DeleteTask {
+                id,
+                slug: task.slug.unwrap_or_default(),
+                version,
+                title: task.title,
+            });
+        } else {
+            self.send_store(Request::DeleteTask { id, version });
+        }
+    }
+
     fn stored_writable(&mut self) -> bool {
         if self.browser.tasks_stale() {
             self.notice = "offline: read only".to_string();
@@ -1655,10 +1702,18 @@ impl Model {
             (true, Some(Pending::Approve { id, version, .. })) => {
                 self.send_store(Request::Approve { id, version });
             }
-            (true, Some(Pending::Quit)) => self.quit = true,
-            (false, Some(Pending::Delete(..) | Pending::DeleteStored { .. })) => {
-                self.notice = "kept".to_string()
+            (true, Some(Pending::DeleteTask { id, version, .. })) => {
+                self.send_store(Request::DeleteTask { id, version });
             }
+            (true, Some(Pending::Quit)) => self.quit = true,
+            (
+                false,
+                Some(
+                    Pending::Delete(..)
+                    | Pending::DeleteStored { .. }
+                    | Pending::DeleteTask { .. },
+                ),
+            ) => self.notice = "kept".to_string(),
             (false, Some(Pending::Approve { .. })) => {
                 self.notice = "still a draft".to_string()
             }
@@ -1806,6 +1861,33 @@ impl Model {
                     if self.store_error.is_empty() {
                         self.store_result = Some((Instant::now(), "saved".into()));
                     }
+                }
+                Response::Deleted {
+                    id,
+                    task_id,
+                    snapshot,
+                    error,
+                } => {
+                    self.finish_pending(id);
+                    if self.open_task_id() == Some(task_id.as_str()) {
+                        self.doc = None;
+                        self.stored = None;
+                        self.events_fetched = None;
+                        self.target = None;
+                        self.close_popup(Id::Composer);
+                        self.ensure_doc_view();
+                    }
+                    self.adopt_snapshot(snapshot);
+                    if self.doc.is_none() && self.pane == Id::View {
+                        self.focus_pane(Id::Files);
+                    }
+                    self.notice = match error {
+                        None => format!("task {task_id} deleted"),
+                        Some(message) => format!(
+                            "task {task_id} deleted; refresh failed: {message}"
+                        ),
+                    };
+                    self.store_error.clear();
                 }
                 Response::Failed {
                     id,

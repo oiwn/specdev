@@ -11,8 +11,8 @@ use specdev_api::paths;
 use specdev_api::task::{ListQuery, Task, TaskList};
 
 pub(crate) use super::pipeline::{
-    StoreClient, approve_stored, comment_stored, fetch_stored, remark_stored,
-    tick_stored,
+    StoreClient, approve_stored, comment_stored, delete_stored, fetch_stored,
+    remark_stored, tick_stored,
 };
 use crate::lock::write_atomic;
 use crate::service::Client;
@@ -169,6 +169,22 @@ impl Cache {
         self.fetched_at = fetched_at;
         self.stale = false;
         Ok(())
+    }
+
+    /// The incremental list has no tombstones. Evict the confirmed deletion
+    /// first, and save the eviction even if the list request fails.
+    pub(crate) fn refresh_after_delete(
+        &mut self,
+        client: &(impl TaskClient + ?Sized),
+        id: &str,
+    ) -> Result<(), String> {
+        self.tasks.retain(|task| task.id != id);
+        self.refresh(client).map_err(|message| {
+            match self.write(&self.tasks, self.since, self.fetched_at) {
+                Ok(()) => message,
+                Err(error) => format!("{message}; cache write failed: {error}"),
+            }
+        })
     }
 
     pub(crate) fn mark_stale(&mut self) {

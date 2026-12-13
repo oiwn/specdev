@@ -10,9 +10,9 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, EventKind, Link, LinkRequest, ListQuery,
-    MoveRequest, NewTask, ScopeRequest, SetRequest, Stage, Status, Task, TaskEvent,
-    TaskPatch,
+    ApproveRequest, CommentRequest, EventKind, FieldChange, Link, LinkRequest,
+    ListQuery, MoveRequest, NewTask, ScopeRequest, SetEventData, SetRequest, Stage,
+    Status, Task, TaskEvent, TaskPatch,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
@@ -399,6 +399,27 @@ impl SurrealTasks {
                 {
                     return Err(duplicate_slug(slug, &holder).into());
                 }
+                let changes = vars
+                    .iter()
+                    .filter(|(field, to)| {
+                        field.as_str() != "body" && &resolved.row[*field] != *to
+                    })
+                    .map(|(field, to)| {
+                        let from = resolved.row[field].clone();
+                        (
+                            field.clone(),
+                            FieldChange {
+                                from,
+                                to: to.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                let data = SetEventData {
+                    fields,
+                    intent: request.intent.clone(),
+                    changes,
+                };
                 let (task, key) = update_versioned(
                     &tx,
                     project,
@@ -416,10 +437,51 @@ impl SurrealTasks {
                     actor,
                     EventKind::Set,
                     "",
-                    Some(json!({ "fields": fields })),
+                    Some(json!(data)),
                 )
                 .await?;
                 Ok(task)
+            }
+            .await;
+            finish(tx, written).await
+        })
+        .await
+    }
+
+    async fn delete_task(
+        &self,
+        project: &str,
+        id: &str,
+        version: u64,
+    ) -> Result<String, Refusal> {
+        self.write(|db| async move {
+            let tx = db.begin().await?;
+            let written = async {
+                let resolved = resolve_task(&tx, project, id).await?;
+                let current = task_from_row(resolved.row)?;
+                if !matches!(current.status, Status::Done | Status::Dropped) {
+                    return Err(TaskError::NotClosed(format!(
+                        "task {} is {}; only done or dropped tasks can be deleted",
+                        current.id, current.status
+                    ))
+                    .into());
+                }
+                if current.version != version {
+                    return Err(TaskError::Conflict {
+                        current: current.version,
+                    }
+                    .into());
+                }
+                run(
+                    &tx,
+                    "LET $task = type::record('task', $key); \
+                     DELETE task_event WHERE task = $task; \
+                     DELETE task_link WHERE `in` = $task OR out = $task; \
+                     DELETE $task",
+                    json!({ "key": resolved.key }),
+                )
+                .await?;
+                Ok(current.id)
             }
             .await;
             finish(tx, written).await
@@ -941,6 +1003,22 @@ impl TaskRepo for SurrealTasks {
         })
     }
 
+    fn delete<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        version: u64,
+    ) -> BoxFuture<'a, Result<String, TaskError>> {
+        Box::pin(async move {
+            check_name(actor, "actor")?;
+            match self.delete_task(project, id, version).await {
+                Ok(id) => Ok(id),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
     fn approve<'a>(
         &'a self,
         project: &'a str,
@@ -1329,8 +1407,8 @@ mod tests {
     use specdev_api::task::{
         ApproveRequest, CommentRequest, EventKind, Kind, LinkKind, LinkRequest,
         ListQuery, MAX_BODY, MAX_COMMENT, MAX_TITLE, MoveRequest, NewTask,
-        Priority, Risk, ScopeRequest, SetRequest, Stage, Status, TaskPatch,
-        valid_task_id,
+        Priority, Risk, ScopeRequest, SetIntent, SetRequest, Stage, Status,
+        TaskPatch, valid_task_id,
     };
     use surrealdb::Surreal;
 
@@ -1478,7 +1556,11 @@ mod tests {
     }
 
     fn set_request(version: u64, patch: TaskPatch) -> SetRequest {
-        SetRequest { version, patch }
+        SetRequest {
+            version,
+            patch,
+            intent: None,
+        }
     }
 
     fn move_to(version: u64, status: Status, stage: Option<Stage>) -> MoveRequest {
@@ -2261,6 +2343,151 @@ mod tests {
     }
 
     #[test]
+    fn set_records_intent_and_only_changed_metadata() {
+        scenario(async {
+            let (repo, _) = tasks().await;
+            let created =
+                repo.create("project", "orch", new("Before")).await.unwrap();
+            let updated = repo
+                .update_fields(
+                    "project",
+                    "orch",
+                    &created.id,
+                    set_request(
+                        created.version,
+                        TaskPatch {
+                            priority: Some(Priority::P1),
+                            title: Some(created.title),
+                            ..empty_patch()
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            let intent = SetIntent::Tick {
+                section: "Acceptance".into(),
+                index: 1,
+                text: "Tests pass".into(),
+                checked: true,
+            };
+            repo.update_fields(
+                "project",
+                "orch",
+                &created.id,
+                SetRequest {
+                    version: updated.version,
+                    patch: TaskPatch {
+                        body: Some("## Acceptance\n\n- [x] Tests pass\n".into()),
+                        ..empty_patch()
+                    },
+                    intent: Some(intent.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            let events = repo.events("project", "orch", &created.id).await.unwrap();
+            assert_eq!(
+                events[1].data,
+                json!({
+                    "fields": ["title", "priority"],
+                    "changes": {"priority": {"from": "p2", "to": "p1"}}
+                })
+            );
+            assert_eq!(
+                events[2].data,
+                json!({"fields": ["body"], "intent": intent})
+            );
+        });
+    }
+
+    #[test]
+    fn delete_closed_tasks_removes_history_and_links_in_both_directions() {
+        scenario(async {
+            for status in [Status::Done, Status::Dropped] {
+                let (repo, db) = tasks().await;
+                let closed =
+                    repo.create("project", "orch", new("Closed")).await.unwrap();
+                let other =
+                    repo.create("project", "orch", new("Other")).await.unwrap();
+                for (from, to) in [(&closed, &other), (&other, &closed)] {
+                    repo.link(
+                        "project",
+                        "orch",
+                        &from.id,
+                        LinkRequest {
+                            version: from.version,
+                            to: to.id.clone(),
+                            kind: LinkKind::Relates,
+                            remove: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                db.query("UPDATE task SET status = $status WHERE short = $short")
+                    .bind(json!({"status": status, "short": closed.id}))
+                    .await
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                assert_eq!(count(&db, "task_event").await, 4);
+                assert_eq!(count(&db, "task_link").await, 2);
+                assert!(matches!(
+                    repo.delete("project", "orch", "task-closed", closed.version)
+                        .await,
+                    Err(TaskError::Conflict { current: 2 })
+                ));
+                assert_eq!(count(&db, "task").await, 2);
+                assert_eq!(count(&db, "task_event").await, 4);
+                assert_eq!(count(&db, "task_link").await, 2);
+                let id = if status == Status::Done {
+                    "task-closed"
+                } else {
+                    &closed.id
+                };
+                assert_eq!(
+                    repo.delete("project", "orch", id, closed.version + 1)
+                        .await
+                        .unwrap(),
+                    closed.id
+                );
+                assert!(matches!(
+                    repo.get("project", &closed.id, None).await,
+                    Err(TaskError::NotFound(_))
+                ));
+                assert!(
+                    repo.get("project", &other.id, None)
+                        .await
+                        .unwrap()
+                        .links
+                        .is_empty()
+                );
+                assert_eq!(count(&db, "task_event").await, 2);
+                assert_eq!(count(&db, "task_link").await, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn delete_refuses_an_open_task() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let open = repo.create("project", "orch", new("Open")).await.unwrap();
+            let error = repo
+                .delete("project", "orch", &open.id, open.version)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, TaskError::NotClosed(_)));
+            assert!(error.to_string().contains("is draft; only done or dropped"));
+            assert_eq!(
+                repo.get("project", &open.id, None).await.unwrap().task["version"],
+                open.version
+            );
+            assert_eq!(count(&db, "task_event").await, 1);
+        });
+    }
+
+    #[test]
     fn set_bumps_version_records_fields_and_rejects_a_stale_version() {
         scenario(async {
             let (repo, db) = tasks().await;
@@ -2299,7 +2526,15 @@ mod tests {
             assert_eq!(events[1].actor, "worker-1");
             assert_eq!(
                 events[1].data,
-                json!({"fields": ["title", "grade", "labels", "assignee", "body"]})
+                json!({
+                    "fields": ["title", "grade", "labels", "assignee", "body"],
+                    "changes": {
+                        "title": {"from": "Before", "to": "After"},
+                        "grade": {"from": null, "to": "M"},
+                        "labels": {"from": [], "to": ["api"]},
+                        "assignee": {"from": null, "to": "worker-1"}
+                    }
+                })
             );
             assert!(matches!(
                 repo.update_fields(

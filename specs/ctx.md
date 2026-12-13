@@ -19,6 +19,7 @@ Tasks live in the store on the Pi (list them with the CLI or the TUI); `specs/ta
 - Run `cargo agents sync` to review agent plugins after the dependency changes.
 - Review the track e2e test appended to `tests/cli.rs` (added with a shell heredoc, not the edit tool).
 - Approval strings removed (2026-12-01): approval is the boolean `approved` on a stored task, set by `A` in the TUI or `specdev task approve <id>`; closing takes no `--approval` either. Before using it on the Pi: `surrealkit sync` (adds `task.approved`), restart the server, `cargo install --path .` and `specdev skill update`. Drafts approved under the old string field need approving again.
+- Deleting a closed task is TUI-only (`d` on a done or dropped row, task `delete-closed-task`): decide whether the CLI needs `specdev task delete <id>` as well.
 - Follow-up migration: drop the legacy `task.approval` field and the `approval` task-event kind (`database/schema/task.surql`, `EventKind::Approval` in `crates/api/src/task.rs`), after removing or rewriting old rows.
 
 ## Inbox
@@ -27,4 +28,4 @@ New ideas for the tracks go here; "refresh the track" moves them into units, dec
 
 ## Next
 
-Operator: commit the working tree (two days of store, TUI and schema work plus this bookkeeping), delete `specs/tasks/`, then use the TUI and CLI for real in the polish window and leave remarks (in `specs/tui.md`, a track, or here under Inbox). Answer the pipeline-simplification question in `specs/tracks/workflow.md` (unit 1). Agent: the Nix flake (`release.md`, unit 2) is ready to hand to a worker.
+Operator: commit the working tree (two days of store, TUI and schema work plus this bookkeeping), delete `specs/tasks/`, then use the TUI and CLI for real in the polish window and leave remarks (in `specs/tui.md`, a track, or here under Inbox). Answer the pipeline-simplification question in `specs/tracks/workflow.md` (unit 1). Agent: the Nix flake (`release.md`, unit 2) is ready to hand to a worker; `delete-closed-task` and `readable-timeline` are done (2026-12-13), live after `cargo install --path .`, `cargo install --path crates/server` and a service restart. TUI interactions are catalogued in `specs/stories.md`.

@@ -16,8 +16,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, Kind, Priority, Risk, SetRequest, Stage,
-    Status, Task, TaskEvent, TaskEvents, TaskList, TaskView,
+    ApproveRequest, CommentRequest, DeleteReply, DeleteRequest, Kind, Priority,
+    Risk, SetRequest, Stage, Status, Task, TaskEvent, TaskEvents, TaskList,
+    TaskView,
 };
 
 use super::app::{Model, to_event};
@@ -106,6 +107,7 @@ struct MemoryStore {
 
 struct MemoryState {
     task: Task,
+    deleted: bool,
     events: Vec<TaskEvent>,
     posts: Vec<(String, Value)>,
     fail: bool,
@@ -117,6 +119,7 @@ impl MemoryStore {
         Self {
             state: Arc::new(Mutex::new(MemoryState {
                 task,
+                deleted: false,
                 events: Vec::new(),
                 posts: Vec::new(),
                 fail: false,
@@ -166,7 +169,13 @@ impl StoreClient for MemoryStore {
             return Err("server unavailable".into());
         }
         let reply = if path.split('?').next() == Some(specdev_api::routes::TASKS) {
-            json!({ "tasks": [state.task.clone()] })
+            let tasks: Vec<_> = (!state.deleted)
+                .then_some(&state.task)
+                .into_iter()
+                .collect();
+            json!({ "tasks": tasks })
+        } else if state.deleted {
+            return Err("task not found".into());
         } else if path == specdev_api::routes::TASK.replace("{id}", &state.task.id)
         {
             json!(TaskView {
@@ -244,6 +253,21 @@ impl StoreClient for MemoryStore {
             state.task.updated += 1;
             state.task.approved = true;
             json!({ "task": state.task.clone() })
+        } else if path
+            == specdev_api::routes::TASK_DELETE.replace("{id}", &state.task.id)
+        {
+            let request: DeleteRequest = serde_json::from_value(body).unwrap();
+            if request.version != state.task.version {
+                return Err(
+                    "specdev-server: task version conflict (conflict)".into()
+                );
+            }
+            assert!(matches!(state.task.status, Status::Done | Status::Dropped));
+            state.deleted = true;
+            state.events.clear();
+            json!(DeleteReply {
+                id: state.task.id.clone()
+            })
         } else {
             return Err(format!("unexpected POST {path}"));
         };
@@ -1133,7 +1157,7 @@ fn opening_a_stored_task_shows_its_view_and_refreshes_from_the_worker() {
         !screen.contains("cached item"),
         "the worker result replaced it"
     );
-    assert_eq!(h.bar(), TASK_BLOCK_HINT);
+    assert!(h.bar().contains("d delete closed task"), "{}", h.bar());
     assert_eq!(h.model.stored_view().unwrap().task.version, 3);
     assert_eq!(h.read("specs/ctx.md"), MIX);
 }
@@ -1545,6 +1569,144 @@ fn shift_a_approves_a_draft_after_a_yes() {
     assert!(!h.shows_box("approve draft"));
     assert!(h.bar().contains("k7f3 is already approved"), "{}", h.bar());
     assert_eq!(store.posts().len(), 1);
+}
+
+#[test]
+fn files_delete_confirms_a_done_task_and_previews_the_neighbor() {
+    let project = grouped();
+    let task = task_with("k7f3", Some("finished-work"), Status::Done, None, 2);
+    let browser = online_browser(&project, task.clone());
+    let store = MemoryStore::new(task);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.ch('d');
+    assert!(!h.shows_box("delete task"), "the fold cannot be deleted");
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Down);
+    h.settle_store();
+
+    for answer in [KeyCode::Char('n'), KeyCode::Esc] {
+        h.ch('d');
+        assert!(h.shows_box("delete task"));
+        let screen = h.screen();
+        assert!(screen.contains("Delete task k7f3 finished-work?"));
+        assert!(screen.contains("Long title for k7f3"));
+        assert!(
+            screen.contains("Its timeline and links go too; this can't be undone.")
+        );
+        assert!(screen.contains("y yes   n no   esc cancel"));
+        assert!(
+            h.bar().contains(
+                "delete task k7f3 finished-work?  — y delete · n or Esc keeps it"
+            ),
+            "{}",
+            h.bar()
+        );
+        h.key(answer);
+        assert!(!h.shows_box("delete task"));
+        assert!(h.screen().contains("finished-work"));
+    }
+    assert!(store.posts().is_empty());
+
+    h.ch('d');
+    h.ch('y');
+    h.settle_store();
+    assert_eq!(
+        store.posts(),
+        vec![(
+            specdev_api::routes::TASK_DELETE.replace("{id}", "k7f3"),
+            json!({ "version": 3 }),
+        )]
+    );
+    assert!(!h.screen().contains("finished-work"));
+    assert!(h.screen().contains("▶ ctx"), "{}", h.screen());
+    assert!(h.screen().contains("Current Task Context: x"));
+    assert!(h.bar().contains("task k7f3 deleted"), "{}", h.bar());
+    let snapshot = Cache::load_from(
+        crate::calllog::project(h.project.dir.path()),
+        &h.project.dir.path().join("cache"),
+    );
+    assert!(snapshot.tasks.is_empty());
+}
+
+#[test]
+fn files_delete_refuses_an_open_task() {
+    let project = grouped();
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.settle_store();
+    h.ch('d');
+    assert!(!h.shows_box("delete task"));
+    assert!(
+        h.bar().contains(
+            "only done or dropped tasks can be deleted; k7f3 is in-progress"
+        ),
+        "{}",
+        h.bar()
+    );
+    assert!(store.posts().is_empty());
+}
+
+#[test]
+fn files_delete_reports_a_version_conflict_and_keeps_the_task() {
+    let project = grouped();
+    let mut task = task_with("k7f3", Some("finished-work"), Status::Done, None, 2);
+    let browser = online_browser(&project, task.clone());
+    let store = MemoryStore::new(task.clone());
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Down);
+    h.settle_store();
+    h.ch('d');
+    task.version += 1;
+    store.replace(task);
+    h.ch('y');
+    h.settle_store();
+    assert_eq!(store.posts().len(), 1);
+    assert!(h.bar().contains("conflict"), "{}", h.bar());
+    assert!(h.screen().contains("finished-work"));
+    assert_eq!(h.model.stored_view().unwrap().task.version, 4);
+}
+
+#[test]
+fn files_delete_without_confirmation_sends_immediately_for_a_dropped_task() {
+    let project = Project::new(&[
+        ("specdev.toml", "[tui]\nconfirm_delete = false\n"),
+        ("specs/ctx.md", MIX),
+    ]);
+    let task = task_with("k7f3", Some("shelved-work"), Status::Dropped, None, 2);
+    let browser = online_browser(&project, task.clone());
+    let store = MemoryStore::new(task);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.settle_store();
+    h.ch('d');
+    assert!(!h.shows_box("delete task"));
+    h.settle_store();
+    assert_eq!(store.posts().len(), 1);
+    assert!(!h.screen().contains("shelved-work"));
+    assert!(h.bar().contains("task k7f3 deleted"), "{}", h.bar());
+}
+
+#[test]
+fn files_delete_refuses_an_offline_task() {
+    let project = grouped();
+    let task = task_with("k7f3", Some("finished-work"), Status::Done, None, 2);
+    let browser = online_browser(&project, task.clone());
+    let store = MemoryStore::new(task);
+    store.set_fail(true);
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.ch(']');
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Down);
+    h.settle_store();
+    h.ch('d');
+    assert!(!h.shows_box("delete task"));
+    assert!(h.bar().contains("offline: read only"), "{}", h.bar());
+    assert!(store.posts().is_empty());
 }
 
 #[test]

@@ -477,7 +477,9 @@ impl From<&TaskError> for Failure {
     fn from(error: &TaskError) -> Self {
         let (status, code) = match error {
             TaskError::NotFound(_) => (404, routes::code::NOT_FOUND),
-            TaskError::Invalid(_) => (422, routes::code::INVALID),
+            TaskError::Invalid(_) | TaskError::NotClosed(_) => {
+                (422, routes::code::INVALID)
+            }
             TaskError::Conflict { .. } => (409, routes::code::CONFLICT),
             TaskError::Unconfigured => (503, routes::code::STORE_UNCONFIGURED),
             TaskError::Store(_) => (502, routes::code::STORE),
@@ -838,6 +840,7 @@ mod tests {
         );
 
         let request = SetRequest {
+            intent: None,
             version: 3,
             patch: specdev_api::task::TaskPatch {
                 slug: None,
@@ -977,6 +980,7 @@ mod tests {
             "orch creates a234 (13 chars)"
         );
         let request = SetRequest {
+            intent: None,
             version: 3,
             patch: specdev_api::task::TaskPatch {
                 slug: None,
@@ -1118,6 +1122,7 @@ mod tests {
                         task_set(
                             "a234",
                             &SetRequest {
+                                intent: None,
                                 version: 2,
                                 patch: specdev_api::task::TaskPatch {
                                     slug: None,

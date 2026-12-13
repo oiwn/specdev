@@ -63,6 +63,12 @@ pub enum Pending {
         version: u64,
         title: String,
     },
+    DeleteTask {
+        id: String,
+        slug: String,
+        version: u64,
+        title: String,
+    },
     Quit,
 }
 

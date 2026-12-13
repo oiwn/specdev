@@ -173,7 +173,8 @@ Routes:
 - `POST /mail/close` `{"thread"}`: closes the thread (its project's `orch` only) and returns it.
 - `POST /tasks` (a new draft: `title`, `kind`, optional `priority`, `risk`, `labels`, `parent`, `source`, `scope`, `body`) returns the task; `GET /tasks?status=&kind=&priority=&label=&assignee=&updated_since=` returns `{"tasks"}`, newest change first. Every task route needs the root header; the agent header names the actor (`operator` without it).
 - `GET /tasks/{id}[?fields=a,b]`: `{"task", "links"}`, the task limited to the named fields when given.
-- `POST /tasks/{id}/set` `{"version", "patch"}`: patches task fields, including the complete Markdown `body`, and returns the task at its new version.
+- `POST /tasks/{id}/set` `{"version", "patch", "intent"?}`: patches task fields, including the complete Markdown `body`, and returns the task at its new version. `intent` says what a body write did (`tick`, `remark` with `add`/`reword`/`delete`, or `edit` with per-section added and removed line counts); the `set` event stores it with the patched field names and the old and new values of changed non-body fields, so timelines can say what changed.
+- `POST /tasks/{id}/delete` `{"version"}`: deletes a done or dropped task with its timeline events and its links in both directions, and returns `{"id"}`. An open task is refused (422); a stale version is a 409 `conflict`.
 - `POST /tasks/{id}/approve` `{"version"}`: marks a draft approved and returns the updated task.
 - `POST /tasks/{id}/scope` `{"version", "add", "remove", "reason"}`: changes implementation scope with a recorded reason and returns the updated task.
 - `POST /tasks/{id}/move` `{"version", "status", "stage"?, "reason"?, "max_attempts"?, "baseline"?}`: makes one legal move and returns the task plus its `from` position. `reason` is required for blocked or dropped, `max_attempts` caps a verify → fix repair, and `baseline` records files already changed when ready work starts.

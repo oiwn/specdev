@@ -80,6 +80,9 @@ pub const TASK_SET: &str = "/tasks/{id}/set";
 /// `POST`: mark the draft approved if the supplied version is current
 /// ([`ApproveRequest`](crate::task::ApproveRequest)).
 pub const TASK_APPROVE: &str = "/tasks/{id}/approve";
+/// `POST`: delete a done or dropped task with its events and links if the
+/// supplied version is current ([`DeleteRequest`](crate::task::DeleteRequest)).
+pub const TASK_DELETE: &str = "/tasks/{id}/delete";
 /// `POST`: change implementation scope with a reason if the supplied version
 /// is current ([`ScopeRequest`](crate::task::ScopeRequest)).
 pub const TASK_SCOPE: &str = "/tasks/{id}/scope";

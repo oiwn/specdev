@@ -6,6 +6,7 @@
 mod body;
 #[allow(dead_code)]
 pub(crate) mod cache;
+mod diff;
 mod pipeline;
 
 use std::fmt;
@@ -21,8 +22,8 @@ use serde_json::Value;
 use specdev_api::routes;
 use specdev_api::task::{
     CommentRequest, EventKind, Kind, LinkKind, LinkRequest, ListQuery, MAX_BODY,
-    MAX_COMMENT, NewTask, Priority, Risk, SetRequest, Status, Task, TaskEvent,
-    TaskEvents, TaskList, TaskPatch, TaskView, valid_task_slug,
+    MAX_COMMENT, NewTask, Priority, Risk, SetIntent, SetRequest, Status, Task,
+    TaskEvent, TaskEvents, TaskList, TaskPatch, TaskView, valid_task_slug,
 };
 
 use crate::Error;
@@ -389,11 +390,17 @@ pub fn run(
         } => {
             let pairs = edit_pairs(old, new)?;
             let config = task_config()?;
-            let reply =
-                update_body(&client, &id, Some(version), &config, |task| {
+            let reply = update_body(
+                &client,
+                &id,
+                Some(version),
+                &config,
+                None,
+                |task, _| {
                     body::apply_edits(&task.body, &pairs)
                         .map_err(|error| Error::Usage(error.to_string()))
-                })?;
+                },
+            )?;
             output::emit(&SetReport::new(reply, id, vec!["body"])?, format)
         }
         TaskCommands::Tick {
@@ -403,10 +410,10 @@ pub fn run(
             undo,
         } => {
             let config = task_config()?;
-            let reply = update_body(&client, &id, None, &config, |task| {
-                body::tick(&task.body, &section, n, !undo)
-                    .map_err(|error| Error::Usage(error.to_string()))
-            })?;
+            let reply =
+                update_body(&client, &id, None, &config, None, |task, intent| {
+                    tick_body(&task.body, &section, n, !undo, intent)
+                })?;
             output::emit(&SetReport::new(reply, id, vec!["body"])?, format)
         }
         TaskCommands::List {
@@ -488,7 +495,20 @@ pub fn run(
                     "task set needs at least one field: slug <slug>, --title, --kind, --priority, --risk, --label, --assignee, --parent, --source, or --body".into(),
                 ));
             }
-            let request = SetRequest { version, patch };
+            let intent = if let Some(body) = &patch.body {
+                let task = fetch_task(&client, &id)?;
+                if version != task.version {
+                    return Err(stale_version_error(&id, version, task.version));
+                }
+                body_intent(&task.body, body, None)
+            } else {
+                None
+            };
+            let request = SetRequest {
+                version,
+                patch,
+                intent,
+            };
             let reply: Value = client
                 .post(&routes::TASK_SET.replace("{id}", &id), &request)
                 .map_err(|err| conflict_error(err, &id, version))?;
@@ -665,6 +685,51 @@ fn body_patch(body: String) -> TaskPatch {
     }
 }
 
+fn body_intent(
+    old: &str,
+    new: &str,
+    intent: Option<SetIntent>,
+) -> Option<SetIntent> {
+    intent.or_else(|| {
+        (old != new).then(|| SetIntent::Edit {
+            sections: diff::body_sections_diff(old, new),
+        })
+    })
+}
+
+fn tick_body(
+    old: &str,
+    section: &str,
+    index: usize,
+    checked: bool,
+    intent: &mut Option<SetIntent>,
+) -> Result<String, Error> {
+    let new = body::tick(old, section, index, checked)
+        .map_err(|error| Error::Usage(error.to_string()))?;
+    let outline = crate::md::outline(old);
+    let text = outline
+        .section(section)
+        .and_then(|range| {
+            outline
+                .checkboxes
+                .iter()
+                .filter(|checkbox| range.contains(&checkbox.line))
+                .nth(index - 1)
+        })
+        .and_then(|checkbox| old.lines().nth(checkbox.line - 1))
+        .and_then(|line| line.split_once(']'))
+        .map_or("", |(_, text)| {
+            text.strip_prefix([' ', '\t']).unwrap_or(text)
+        });
+    *intent = Some(SetIntent::Tick {
+        section: section.into(),
+        index,
+        text: text.into(),
+        checked,
+    });
+    Ok(new)
+}
+
 /// Read, transform, validate, and write a body. One conflict triggers one fresh
 /// read and one retry; a second conflict is reported rather than looped.
 fn update_body<F>(
@@ -672,10 +737,11 @@ fn update_body<F>(
     id: &str,
     expected_version: Option<u64>,
     config: &Config,
+    intent: Option<SetIntent>,
     mut change: F,
 ) -> Result<Value, Error>
 where
-    F: FnMut(&Task) -> Result<String, Error>,
+    F: FnMut(&Task, &mut Option<SetIntent>) -> Result<String, Error>,
 {
     let mut task = fetch_task(client, id)?;
     if let Some(expected) = expected_version
@@ -683,19 +749,22 @@ where
     {
         return Err(stale_version_error(id, expected, task.version));
     }
-    let body = change(&task)?;
+    let mut operation = intent.clone();
+    let body = change(&task, &mut operation)?;
     validate_body(&body, config)?;
     let path = routes::TASK_SET.replace("{id}", id);
     let request = SetRequest {
         version: task.version,
+        intent: body_intent(&task.body, &body, operation),
         patch: body_patch(body),
     };
     let first: Result<Value, Error> = client.post(&path, &request);
+    let mut operation = intent;
     let body = match first {
         Ok(reply) => return Ok(reply),
         Err(error) if is_conflict(&error) => {
             task = fetch_task(client, id)?;
-            change(&task).map_err(|error| {
+            change(&task, &mut operation).map_err(|error| {
                 Error::Usage(format!(
                     "{error}; task {id} is now at version {}; re-read with task show",
                     task.version
@@ -707,6 +776,7 @@ where
     validate_body(&body, config)?;
     let request = SetRequest {
         version: task.version,
+        intent: body_intent(&task.body, &body, operation),
         patch: body_patch(body),
     };
     client
@@ -1183,12 +1253,8 @@ impl Report for EventsReport {
 }
 
 fn event_line(event: &TaskEvent) -> String {
-    let mut line =
-        format!("{} {} {}", event_clock(event.at), event.actor, event.kind);
-    if let Some(what) = event_data(&event.data) {
-        line.push(' ');
-        line.push_str(&what);
-    }
+    let (words, _) = event_words(event.kind, &event.data);
+    let mut line = format!("{} {} {words}", event_clock(event.at), event.actor);
     if !event.body.is_empty() {
         line.push_str("  ");
         line.push_str(&event_excerpt(&event.body));
@@ -1196,19 +1262,166 @@ fn event_line(event: &TaskEvent) -> String {
     line
 }
 
-/// What a `set` or `transition` changed, from the event's data: the
-/// field names, a link (`blocks hmsz`, `unlinks blocks hmsz`), or the move
-/// (`ready -> in-progress/implement`).
-fn event_data(data: &serde_json::Value) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventWording {
+    Tick(bool),
+    Remark,
+}
+
+impl EventWording {
+    pub(crate) fn tick_verb(checked: bool) -> &'static str {
+        if checked { "ticked" } else { "unticked" }
+    }
+}
+
+/// The rendered action and, for foldable actions, its class and section.
+pub(crate) fn event_words(
+    kind: EventKind,
+    data: &Value,
+) -> (String, Option<(EventWording, &str)>) {
+    if kind == EventKind::Set {
+        return set_words(data);
+    }
+    let words = match event_data(data) {
+        Some(detail) => format!("{kind} {detail}"),
+        None => kind.to_string(),
+    };
+    (words, None)
+}
+
+fn set_words(data: &Value) -> (String, Option<(EventWording, &str)>) {
+    if let Some(intent) = data.get("intent")
+        && let Some(words) = intent_words(intent)
+    {
+        return words;
+    }
+
+    let fields = data["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|field| !field.trim().is_empty())
+        .collect::<Vec<_>>();
+    let words = if fields.is_empty() {
+        "set task fields".into()
+    } else if let Some(changes) = data["changes"]
+        .as_object()
+        .filter(|changes| !changes.is_empty())
+    {
+        fields
+            .into_iter()
+            .map(|field| match field_change(changes.get(field)) {
+                Some(change) => format!("set {field} {change}"),
+                None => format!("set {field}"),
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        format!("set {}", fields.join(", "))
+    };
+    (words, None)
+}
+
+fn intent_words(intent: &Value) -> Option<(String, Option<(EventWording, &str)>)> {
+    match intent["kind"].as_str()? {
+        "tick" => {
+            let section = intent["section"].as_str()?;
+            let index = intent["index"].as_u64()?;
+            let text = event_excerpt(intent["text"].as_str()?);
+            let checked = intent["checked"].as_bool()?;
+            let verb = EventWording::tick_verb(checked);
+            let wording = EventWording::Tick(checked);
+            Some((
+                format!("{verb} {section} {index} \"{text}\""),
+                Some((wording, section)),
+            ))
+        }
+        "remark" => {
+            let section = intent["section"].as_str()?;
+            let verb = match intent["action"].as_str()? {
+                "add" => "remark",
+                "reword" => "reworded remark",
+                "delete" => "deleted remark",
+                _ => return None,
+            };
+            let mut words = format!("{verb} on {section}");
+            if let Some(index) = intent["index"].as_u64() {
+                words.push_str(&format!(" {index}"));
+            }
+            Some((words, Some((EventWording::Remark, section))))
+        }
+        "edit" => {
+            let mut names = Vec::new();
+            let (mut added, mut removed) = (0u64, 0u64);
+            for section in intent["sections"].as_array()? {
+                let name = section["name"].as_str()?;
+                names.push(if name.is_empty() { "preamble" } else { name });
+                added = added.saturating_add(section["added"].as_u64()?);
+                removed = removed.saturating_add(section["removed"].as_u64()?);
+            }
+            (!names.is_empty()).then(|| {
+                (
+                    format!(
+                        "edited {} (+{added} −{removed} lines)",
+                        names.join(", ")
+                    ),
+                    None,
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+fn field_change(change: Option<&Value>) -> Option<String> {
+    let change = change?;
+    let (from, to) = (change.get("from")?, change.get("to")?);
+    let display = |value: &Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned)
+    };
+    if let (Some(from), Some(to)) = (from.as_array(), to.as_array()) {
+        let diff = to
+            .iter()
+            .filter(|value| !from.contains(value))
+            .map(|value| format!("+{}", display(value)))
+            .chain(
+                from.iter()
+                    .filter(|value| !to.contains(value))
+                    .map(|value| format!("-{}", display(value))),
+            )
+            .collect::<Vec<_>>();
+        return (!diff.is_empty()).then(|| diff.join(" "));
+    }
+    Some(format!("{} → {}", display(from), display(to)))
+}
+
+/// Details for links, scope changes, transitions and other non-set events.
+fn event_data(data: &Value) -> Option<String> {
     let text = |key: &str| data.get(key).and_then(|v| v.as_str());
-    if let Some(fields) = data.get("fields").and_then(|v| v.as_array()) {
-        let names: Vec<&str> = fields.iter().filter_map(|v| v.as_str()).collect();
-        return Some(names.join(", "));
+    let strings = |key: &str| -> Vec<&str> {
+        data.get(key)
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default()
+    };
+    if data.get("fields").is_some() {
+        return Some(strings("fields").join(", "));
     }
     if let (Some(link), Some(to)) = (text("link"), text("to")) {
         let removed = data.get("removed").and_then(|v| v.as_bool()) == Some(true);
         let verb = if removed { "unlinks " } else { "" };
         return Some(format!("{verb}{link} {to}"));
+    }
+    if data.get("add").is_some() || data.get("remove").is_some() {
+        let paths: Vec<String> = strings("add")
+            .into_iter()
+            .map(|path| format!("+{path}"))
+            .chain(strings("remove").into_iter().map(|path| format!("-{path}")))
+            .collect();
+        return (!paths.is_empty()).then(|| paths.join(" "));
     }
     if let (Some(from), Some(to)) = (text("from"), text("to")) {
         return Some(format!("{from} -> {to}"));
@@ -1228,10 +1441,33 @@ fn event_excerpt(body: &str) -> String {
     excerpt
 }
 
-fn event_clock(at: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(at)
-        .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
-        .unwrap_or_else(|| "?".into())
+/// When an event happened, in local time, relative to now.
+pub(crate) fn event_clock(at: i64) -> String {
+    event_when(at, chrono::Local::now())
+}
+
+/// `14:05` today, `yesterday 14:05`, `Mon 14:05` within the last week,
+/// `Nov 28 14:05` earlier this year, `2025-11-28 14:05` before that.
+pub(crate) fn event_when(at: i64, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::Datelike;
+    let Some(at) = chrono::DateTime::from_timestamp_millis(at) else {
+        return "?".into();
+    };
+    let at = at.with_timezone(&chrono::Local);
+    let days = (now.date_naive() - at.date_naive()).num_days();
+    let pattern = match days {
+        0 => "%H:%M",
+        1 => "yesterday %H:%M",
+        2..=6 => "%a %H:%M",
+        _ if at.year() == now.year() => "%b %-d %H:%M",
+        _ => "%Y-%m-%d %H:%M",
+    };
+    at.format(pattern).to_string()
+}
+
+/// The local UTC offset the event times are shown in, such as `UTC+02:00`.
+pub(crate) fn local_zone() -> String {
+    chrono::Local::now().format("UTC%:z").to_string()
 }
 
 /// `brief`: the task's working fields, links, and recent human comments.
@@ -1580,7 +1816,107 @@ mod tests {
                 .as_deref(),
             Some("ready -> in-progress/implement")
         );
+        assert_eq!(
+            event_data(&json!({"add": ["src/a.rs"], "remove": ["src/b.rs"]}))
+                .as_deref(),
+            Some("+src/a.rs -src/b.rs")
+        );
         assert_eq!(event_data(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn set_event_words_describe_body_intents() {
+        use serde_json::json;
+        use specdev_api::task::EventKind::Set;
+
+        let words = |intent| {
+            event_words(Set, &json!({"fields": ["body"], "intent": intent})).0
+        };
+        assert_eq!(
+            words(json!({"kind": "tick", "section": "Acceptance", "index": 2,
+                "text": "cargo test passes", "checked": true})),
+            "ticked Acceptance 2 \"cargo test passes\""
+        );
+        assert_eq!(
+            words(json!({"kind": "tick", "section": "Acceptance", "index": 2,
+                "text": "é".repeat(81), "checked": false})),
+            format!("unticked Acceptance 2 \"{}…\"", "é".repeat(80))
+        );
+        for (action, expected) in [
+            ("add", "remark on Plan 3"),
+            ("reword", "reworded remark on Plan 3"),
+            ("delete", "deleted remark on Plan 3"),
+        ] {
+            assert_eq!(
+                words(
+                    json!({"kind": "remark", "action": action, "section": "Plan", "index": 3})
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            words(json!({"kind": "remark", "action": "add", "section": "Plan"})),
+            "remark on Plan"
+        );
+        assert_eq!(
+            words(json!({"kind": "edit", "sections": [
+                {"name": "Plan", "added": 6, "removed": 2},
+                {"name": "Review", "added": 1, "removed": 0}
+            ]})),
+            "edited Plan, Review (+7 −2 lines)"
+        );
+    }
+
+    #[test]
+    fn set_event_words_describe_field_changes_and_legacy_events() {
+        use serde_json::json;
+        use specdev_api::task::EventKind::Set;
+
+        let words = |data| event_words(Set, &data).0;
+        assert_eq!(
+            words(json!({"fields": ["priority", "labels"], "changes": {
+                "priority": {"from": "p2", "to": "p1"},
+                "labels": {"from": ["api"], "to": ["api", "tui"]}
+            }})),
+            "set priority p2 → p1; set labels +tui"
+        );
+        assert_eq!(
+            words(json!({"fields": ["labels"], "changes": {
+                "labels": {"from": ["api", "old"], "to": ["api", "tui"]}
+            }})),
+            "set labels +tui -old"
+        );
+        assert_eq!(words(json!({"fields": ["body"]})), "set body");
+        assert_eq!(
+            words(json!({"fields": ["priority", "labels"]})),
+            "set priority, labels"
+        );
+        assert_eq!(
+            words(json!({"fields": ["body"], "intent": {"kind": "future"}})),
+            "set body"
+        );
+        for data in [Value::Null, json!({}), json!({"fields": [null, " "]})] {
+            assert_eq!(words(data), "set task fields");
+        }
+    }
+
+    #[test]
+    fn event_times_carry_the_day_when_it_is_not_today() {
+        use chrono::TimeZone;
+        let local = |y, m, d, h, min| {
+            chrono::Local
+                .with_ymd_and_hms(y, m, d, h, min, 0)
+                .earliest()
+                .unwrap()
+        };
+        let now = local(2026, 12, 5, 12, 0);
+        let when =
+            |y, m, d| event_when(local(y, m, d, 9, 7).timestamp_millis(), now);
+        assert_eq!(when(2026, 12, 5), "09:07");
+        assert_eq!(when(2026, 12, 4), "yesterday 09:07");
+        assert_eq!(when(2026, 12, 1), "Tue 09:07");
+        assert_eq!(when(2026, 11, 28), "Nov 28 09:07");
+        assert_eq!(when(2025, 11, 28), "2025-11-28 09:07");
     }
 
     #[test]

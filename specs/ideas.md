@@ -2,6 +2,8 @@
 
 <!-- Uncommitted possibilities; promote to roadmap.md when decided. -->
 
+- **Bootstrap tasks from TUI** need ability to quickly add notes   
+
 - **Borrow ideas from org-mode** org-mode as far as i remember has something like tags. To label them, and this can be work for Jev model. We can have special command which will work if server running, command estimate tasks and help to label or classify them. Classification tags can be in frontmatter of "_index.md". Jev can assign the tags automatically (operator 2026-11-17).
 
 - **Decide chokepoint candidates** (external review 2026-11-01, folded into `skills/decide/SKILL.md` as the experiment menu): approval-quote validation, acceptance verifiability, and ctx content routing lead; review-consistency, block/scope triage, and remark-answer quality behind them. Promote into real checks from usage evidence after operator agreement; application research 0026/0027 informs revisions to 0015/0016.

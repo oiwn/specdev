@@ -52,6 +52,9 @@ impl HelpPopup {
             ),
             Line::raw("  c          add a new ^^^ to the block or item"),
             Line::raw("  d          delete the newest unanswered ^^^ (confirms)"),
+            Line::raw(
+                "  d          files: delete a done or dropped task (confirms)",
+            ),
             Line::raw("  space      stored task: tick / untick a checkbox"),
             Line::raw("  a          stored task: add a timeline comment"),
             Line::raw("  A          stored draft: approve it (confirms)"),
@@ -61,7 +64,6 @@ impl HelpPopup {
                 "  Esc        keep draft · leave list · back to files · quit",
             ),
             Line::raw("  q          quit: asks y / n (Ctrl-C quits at once)"),
-            Line::raw(""),
             Line::raw("  moving the files cursor previews the file at once;"),
             Line::raw(
                 "  comment drafts survive Esc and reopen on the same target.",
@@ -196,6 +198,7 @@ mod tests {
             "Enter/e    reword an open ^^^ · follow up after &&& · add if none",
             "c          add a new ^^^ to the block or item",
             "d          delete the newest unanswered ^^^ (confirms)",
+            "d          files: delete a done or dropped task (confirms)",
             "space      stored task: tick / untick a checkbox",
             "a          stored task: add a timeline comment",
             "A          stored draft: approve it (confirms)",

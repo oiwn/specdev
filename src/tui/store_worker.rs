@@ -5,12 +5,13 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-use specdev_api::task::{EventKind, Task, TaskEvents};
+use specdev_api::task::{EventKind, RemarkAction, SetIntent, Task, TaskEvents};
 
 use crate::config::Config;
+use crate::md::{self, DocKind};
 use crate::task::cache::{
-    Cache, StoreClient, approve_stored, comment_stored, fetch_stored,
-    remark_stored, tick_stored,
+    Cache, StoreClient, approve_stored, comment_stored, delete_stored,
+    fetch_stored, remark_stored, tick_stored,
 };
 
 /// The open task's last fetched history. A refresh with a matching version
@@ -77,6 +78,10 @@ pub(super) enum Request {
         id: String,
         version: u64,
     },
+    DeleteTask {
+        id: String,
+        version: u64,
+    },
 }
 
 impl Request {
@@ -88,7 +93,8 @@ impl Request {
             | Self::ReplaceRemark { id, .. }
             | Self::DeleteRemark { id, .. }
             | Self::Comment { id, .. }
-            | Self::Approve { id, .. } => Some(id),
+            | Self::Approve { id, .. }
+            | Self::DeleteTask { id, .. } => Some(id),
         }
     }
 
@@ -100,13 +106,14 @@ impl Request {
             | Self::ReplaceRemark { version, .. }
             | Self::DeleteRemark { version, .. }
             | Self::Comment { version, .. }
-            | Self::Approve { version, .. } => *version,
+            | Self::Approve { version, .. }
+            | Self::DeleteTask { version, .. } => *version,
         }
     }
 
     fn set_version(&mut self, version: u64) {
         match self {
-            Self::Refresh { .. } => {}
+            Self::Refresh { .. } | Self::DeleteTask { .. } => {}
             Self::Tick { version: at, .. }
             | Self::Remark { version: at, .. }
             | Self::ReplaceRemark { version: at, .. }
@@ -168,8 +175,8 @@ impl Request {
                 let doc = checked_doc(&task.id, &task.body, *block, *item, quote)?;
                 task.body = doc.remove_remark(*line, original)?;
             }
-            // Timeline comments do not advance the task version.
-            Self::Comment { .. } => return Ok(task),
+            // Comments and pending deletions leave the shown task unchanged.
+            Self::Comment { .. } | Self::DeleteTask { .. } => return Ok(task),
             Self::Approve { .. } => task.approved = true,
         }
         task.version = task.version.saturating_add(1);
@@ -192,6 +199,44 @@ fn checked_doc(
         ));
     }
     Ok(doc)
+}
+
+fn remark_intent(
+    body: &str,
+    doc: &crate::tui::doc::Doc,
+    block: usize,
+    item: Option<usize>,
+    action: RemarkAction,
+) -> SetIntent {
+    let target = &doc.blocks[block].md;
+    let item_line = match (&target.kind, item) {
+        (DocKind::List { items }, Some(index)) => {
+            items.get(index).map(|item| item.line)
+        }
+        _ => None,
+    };
+    let target_line = item_line.unwrap_or(*target.lines.start());
+    let heading = md::outline(body)
+        .headings
+        .into_iter()
+        .rfind(|heading| heading.line < target_line);
+    let start = heading.as_ref().map_or(0, |heading| heading.line);
+    let index = item_line.map(|line| {
+        doc.blocks[..=block]
+            .iter()
+            .filter_map(|block| match &block.md.kind {
+                DocKind::List { items } => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .filter(|item| start < item.line && item.line <= line)
+            .count()
+    });
+    SetIntent::Remark {
+        action,
+        section: heading.map_or_else(String::new, |heading| heading.text),
+        index,
+    }
 }
 
 /// `task::body::tick` is private to the task command module. Keep the TUI's
@@ -250,6 +295,12 @@ pub(super) enum Response {
         open: StoredView,
         error: Option<String>,
         events_fetched: bool,
+    },
+    Deleted {
+        id: u64,
+        task_id: String,
+        snapshot: Cache,
+        error: Option<String>,
     },
     Failed {
         id: u64,
@@ -329,14 +380,13 @@ impl StoreWorker {
                     let Envelope { id, mut request } = envelope;
                     let task_id = request.task_id().map(str::to_string);
                     let base_version = request.version();
-                    let sent_version = task_id.as_deref().map_or(base_version, |id| {
-                        chain
-                            .as_ref()
-                            .map_or(base_version, |chain| chain.sent_version(id, base_version))
-                    });
-                    if sent_version != base_version {
-                        request.set_version(sent_version);
+                    if !matches!(request, Request::DeleteTask { .. })
+                        && let Some(id) = task_id.as_deref()
+                        && let Some(chain) = &chain
+                    {
+                        request.set_version(chain.sent_version(id, base_version));
                     }
+                    let sent_version = request.version();
                     let versioned = !matches!(request, Request::Comment { .. });
                     let response = match &client {
                         Ok(client) => {
@@ -380,6 +430,11 @@ impl StoreWorker {
                                 intact: own_step,
                             });
                         }
+                    }
+                    if let Response::Deleted { task_id, .. } = &response
+                        && chain.as_ref().is_some_and(|chain| chain.id == *task_id)
+                    {
+                        chain = None;
                     }
                     let failed_task = matches!(&response, Response::Failed { .. })
                         .then(|| task_id)
@@ -463,7 +518,9 @@ impl StoreWorker {
             Ok(response) => {
                 match &response {
                     Response::Refreshed { .. } => self.refreshing = false,
-                    Response::Written { .. } | Response::Failed { .. } => {
+                    Response::Written { .. }
+                    | Response::Deleted { .. }
+                    | Response::Failed { .. } => {
                         self.pending = self.pending.saturating_sub(1);
                     }
                 }
@@ -492,51 +549,57 @@ fn handle<C: StoreClient + ?Sized>(
     id: u64,
     request: Request,
 ) -> Response {
-    match request {
-        Request::Refresh { open } => refresh(client, cache, open),
-        request => {
-            let task_id = request.task_id().map(str::to_string);
-            let result = write(client, config, request);
-            match result {
-                Ok(task) => {
-                    let task_id = task.id.clone();
-                    let mut error = cache.put(task.clone()).err();
-                    let (events, events_fetched) = match client.events(&task_id) {
-                        Ok(events) => (events, true),
-                        Err(message) => {
-                            cache.mark_stale();
-                            error.get_or_insert_with(|| {
-                                format!("task saved, but its history could not refresh: {message}")
-                            });
-                            (TaskEvents { events: Vec::new() }, false)
-                        }
-                    };
-                    Response::Written {
-                        id,
-                        snapshot: cache.clone(),
-                        open: StoredView { task, events },
-                        error,
-                        events_fetched,
-                    }
+    let task_id = request.task_id().map(str::to_string);
+    let result = match request {
+        Request::Refresh { open } => return refresh(client, cache, open),
+        Request::DeleteTask { id: task_id, version } => {
+            delete_stored(client, &task_id, version).map(|reply| {
+                let error = cache.refresh_after_delete(client, &reply.id).err();
+                Response::Deleted {
+                    id,
+                    task_id: reply.id,
+                    snapshot: cache.clone(),
+                    error,
                 }
+            })
+        }
+        request => write(client, config, request).map(|task| {
+            let mut error = cache.put(task.clone()).err();
+            let (events, events_fetched) = match client.events(&task.id) {
+                Ok(events) => (events, true),
                 Err(message) => {
-                    if conflict_error(&message)
-                        && let Some(task_id) = task_id.as_deref()
-                    {
-                        return reload_after_conflict(
-                            client, cache, id, task_id, &message,
-                        );
-                    }
-                    if transport_error(&message) {
-                        cache.mark_stale();
-                    }
-                    Response::Failed {
-                        id,
-                        message,
-                        snapshot: cache.clone(),
-                        reloaded: None,
-                    }
+                    cache.mark_stale();
+                    error.get_or_insert_with(|| {
+                        format!("task saved, but its history could not refresh: {message}")
+                    });
+                    (TaskEvents { events: Vec::new() }, false)
                 }
+            };
+            Response::Written {
+                id,
+                snapshot: cache.clone(),
+                open: StoredView { task, events },
+                error,
+                events_fetched,
+            }
+        }),
+    };
+    match result {
+        Ok(response) => response,
+        Err(message) => {
+            if conflict_error(&message)
+                && let Some(task_id) = task_id.as_deref()
+            {
+                return reload_after_conflict(client, cache, id, task_id, &message);
+            }
+            if transport_error(&message) {
+                cache.mark_stale();
+            }
+            Response::Failed {
+                id,
+                message,
+                snapshot: cache.clone(),
+                reloaded: None,
             }
         }
     }
@@ -659,7 +722,11 @@ fn write<C: StoreClient + ?Sized>(
             text,
         } => remark_stored(client, &id, version, config, |body| {
             let doc = checked_doc(&id, body, block, item, &quote)?;
-            doc.insert_remark(block, item, &text)
+            let changed = doc.insert_remark(block, item, &text)?;
+            Ok((
+                changed,
+                remark_intent(body, &doc, block, item, RemarkAction::Add),
+            ))
         }),
         Request::ReplaceRemark {
             id,
@@ -672,7 +739,11 @@ fn write<C: StoreClient + ?Sized>(
             text,
         } => remark_stored(client, &id, version, config, |body| {
             let doc = checked_doc(&id, body, block, item, &quote)?;
-            doc.replace_remark(line, &original, &text)
+            let changed = doc.replace_remark(line, &original, &text)?;
+            Ok((
+                changed,
+                remark_intent(body, &doc, block, item, RemarkAction::Reword),
+            ))
         }),
         Request::DeleteRemark {
             id,
@@ -684,7 +755,11 @@ fn write<C: StoreClient + ?Sized>(
             original,
         } => remark_stored(client, &id, version, config, |body| {
             let doc = checked_doc(&id, body, block, item, &quote)?;
-            doc.remove_remark(line, &original)
+            let changed = doc.remove_remark(line, &original)?;
+            Ok((
+                changed,
+                remark_intent(body, &doc, block, item, RemarkAction::Delete),
+            ))
         }),
         Request::Comment {
             id,
@@ -693,7 +768,11 @@ fn write<C: StoreClient + ?Sized>(
             text,
         } => comment_stored(client, &id, version, kind, &text),
         Request::Approve { id, version } => approve_stored(client, &id, version),
-        Request::Refresh { .. } => unreachable!("refresh is handled before writes"),
+        Request::Refresh { .. } | Request::DeleteTask { .. } => {
+            unreachable!(
+                "requests that do not return an updated task are handled separately"
+            )
+        }
     }
 }
 
@@ -958,6 +1037,10 @@ mod tests {
         assert!(open.task.body.contains("- [x] one"));
         assert_eq!(open.task.version, 2);
         assert_eq!(snapshot.tasks, vec![open.task.clone()]);
+        assert_eq!(
+            store.state.lock().unwrap().posts[0].1["intent"],
+            json!({"kind": "tick", "section": "Plan", "index": 1, "text": "one", "checked": true})
+        );
     }
 
     #[test]
@@ -1244,6 +1327,17 @@ mod tests {
         assert!(!open.task.body.contains("^^^ new"));
         assert_eq!(open.task.version, 3);
 
+        {
+            let state = store.state.lock().unwrap();
+            for ((_, request), action) in
+                state.posts.iter().zip(["reword", "delete"])
+            {
+                assert_eq!(
+                    request["intent"],
+                    json!({"kind": "remark", "action": action, "section": "Plan", "index": 1})
+                );
+            }
+        }
         let posts = store.state.lock().unwrap().posts.len();
         worker
             .send(Request::ReplaceRemark {
@@ -1285,6 +1379,10 @@ mod tests {
             task()
                 .body
                 .replace("- [ ] one\n", "- [ ] one\n  ^^^ why one?\n")
+        );
+        assert_eq!(
+            store.state.lock().unwrap().posts[0].1["intent"],
+            json!({"kind": "remark", "action": "add", "section": "Plan", "index": 1})
         );
 
         // A target whose text no longer matches (here: a stale quote) is

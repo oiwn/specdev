@@ -45,6 +45,10 @@ Make `specdev tui` and the CLI's text output easy to use at a glance for the ope
 
 - Depends on the operator's answer in `specs/tui.md` (cap at the last N with a count of the rest, or fold it with a key).
 
+### Readable timeline (operator 2026-12-13)
+
+- Stored task `readable-timeline`: events say what changed ("ticked Acceptance 2", "remark on Plan 3", "edited Plan (+6 −2 lines)") instead of a bare `set:`; runs fold; same wording in `task log`.
+
 ### Search (from 0045)
 
 - **Files pane:** `/` filters the list as you type, fzf-style (letters in order, case-insensitive) over id, slug and title; rank by consecutive letters, word starts, then shorter labels.

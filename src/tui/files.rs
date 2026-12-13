@@ -119,10 +119,18 @@ impl FilesPane {
             };
         };
         // Gone: the nearest row of its group or an earlier one, else the first row.
-        let near = self
-            .items
-            .iter()
-            .rposition(|row| row.selectable() && row.group <= before.group)
+        let task_neighbor = before.entry.as_ref().and_then(|entry| {
+            entry.task_id.as_ref()?;
+            (0..self.items.len())
+                .filter(|&i| self.items[i].selectable())
+                .min_by_key(|&i| i.abs_diff(self.sel))
+        });
+        let near = task_neighbor
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .rposition(|row| row.selectable() && row.group <= before.group)
+            })
             .or_else(|| self.items.iter().position(FlatItem::selectable));
         match near {
             Some(i) => {
@@ -269,6 +277,10 @@ impl FilesPane {
             .get(self.sel)
             .and_then(|i| i.entry.as_ref())
             .map(|e| Msg::Preview(e.path.clone()))
+    }
+
+    pub(super) fn selected_task_id(&self) -> Option<&str> {
+        self.items.get(self.sel)?.entry.as_ref()?.task_id.as_deref()
     }
 
     fn move_selection(&mut self, delta: i32) -> Option<Msg> {
@@ -571,6 +583,9 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             Key::Char('e') => Some(Msg::EditCursor),
             Key::Char('a') => Some(Msg::CommentTask),
             Key::Char('A') => Some(Msg::ApproveTask),
+            Key::Char('d') if self.selected_task_id().is_some() => {
+                Some(Msg::DeleteTask)
+            }
             // `>` and `<` act on list items in the view.
             Key::Char('>') | Key::Char('<') => None,
             Key::Left | Key::Char('h') => self.leave(),
@@ -812,7 +827,7 @@ mod tests {
         for (code, expected) in cases {
             assert_eq!(pane.on(&key(code)), expected, "{code:?}");
         }
-        // Nothing to act on in this pane.
+        // Nothing to act on for this spec row.
         for code in [
             Key::Char('>'),
             Key::Char('<'),
