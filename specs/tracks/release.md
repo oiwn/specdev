@@ -53,7 +53,7 @@ The operator uses the TUI and CLI for real (specdev and other projects). Frictio
 - [ ] `sh website/scripts/build.sh check` and `specdev check` pass
 - [ ] deploy: the operator merges to `main` (or runs `pages.yml` there); the agent watches `gh run watch`
 - [ ] verify: `https://oiwn.github.io/specdev/` and each guide answer 200, styles and fonts load
-- [ ] the ai-fancy look: stored task `website-ai-fancy`
+- [ ] the new site (Home, Workflow, TUI, Crew pages, generated TUI demos, crew demo, ai-fancy look): design in `specs/website.md`, work in stored task `website-ai-fancy`
 - Manual checks: the landing page and guides read right on desktop and phone width; nothing describes task files or the MCP server; every mention of the decision model says it is experimental
 
 ### 4. Release prep (orchestrator)

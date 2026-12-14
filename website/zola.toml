@@ -7,3 +7,9 @@ build_search_index = false
 
 [extra]
 repository = "https://github.com/oiwn/specdev"
+torus_meridians = 24
+torus_dots = 16
+torus_size = "min(40rem, 55vw)"
+torus_x = "84%"
+torus_y = "15rem"
+torus_opacity = 0.85

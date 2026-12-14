@@ -1,101 +1,97 @@
 {% extends "base.html" %}
 {% block content %}
 <main id="main">
-  <section class="hero shell">
-    <div>
-      <p class="eyebrow">specdev · CLI + agent skill</p>
-      <h1>Spec-Driven <span>Development</span></h1>
-      <p class="hero-lead">Specification-driven development for humans and coding agents.</p>
-      <p class="hero-description">Keep agentic development grounded in Markdown specs: shared context, explicit task plans, and checked progress.</p>
+  <section class="hero hero-stacked shell">
+    <div class="hero-text">
+      <div class="hero-meta">
+        <p class="eyebrow">specdev · CLI · TUI · agent skills</p>
+        <span class="badge-rust">Built with Rust</span>
+      </div>
+      <p class="hero-quote">Executable markdown is becoming a legit high level programming language.</p>
+      <h1>Specs your agents follow. <span>Tasks you approve.</span></h1>
+      <p class="hero-lead">Keep Markdown specs in your repo and move plans through a local task store. Review drafts in your terminal and bring up a crew of agents in <a href="https://herdr.dev">herdr</a> when the work can run in parallel.</p>
       <div class="row row-tight">
         <a class="button button-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
-        <a class="button button-secondary" href="{{ get_url(path='@/docs/_index.md') }}">Documentation</a>
+        <a class="button button-secondary" href="{{ get_url(path='@/tui.md') }}">See the TUI</a>
       </div>
-      <p class="hero-note">Works with any coding agent. Plain Markdown in your repo.</p>
     </div>
-    <div class="terminal" aria-label="Example terminal session">
-      <div class="terminal-header"><span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>~/your-project</span></div>
-<pre><code><span class="prompt">$</span> specdev task list
-0001  <span class="st-live">in-progress/implement</span>  add search filters
-0003  <span class="st-ready">ready</span>                  retry failed uploads
-0002  <span class="dim">draft</span>                  cache api responses
-0004  <span class="dim">draft</span>                  rate limit login
-
-<span class="prompt">$</span> specdev task show 1
-0001-add-search-filters — <span class="st-live">in-progress/implement</span>
-Scope:    src/search.rs
-Plan:     0/1 steps done
-
-<span class="prompt">$</span> <span class="cursor" aria-hidden="true"></span></code></pre>
+    <div class="demo" data-demo="{{ get_url(path='demos/tui-tick.json') }}">
+      {% include "partials/tui-tick.html" %}
     </div>
   </section>
 
   <section class="section shell" aria-labelledby="parts-title">
-    <div class="section-head">
-      <p class="eyebrow">How it works</p>
-      <h2 id="parts-title">A small CLI, an agent skill, and an optional local server</h2>
-      <p>The CLI keeps the structured state; the skill teaches your agent the workflow; the server adds code stats and advisory decisions. You review plans and accept results.</p>
-    </div>
+    <div class="section-head"><h2 id="parts-title">Features</h2></div>
     <div class="cards">
-      <article class="card"><div class="card-head"><h3>CLI</h3><span class="tag">core</span></div><p>Manages task status, scope, and history while preserving task prose. It checks for drift; your agent runs the project's tests and builds.</p><a class="more" href="{{ get_url(path='@/docs/commands.md') }}">Commands and workflow →</a></article>
-      <article class="card"><div class="card-head"><h3>Agent skill</h3><span class="tag">bundled</span></div><p>Teaches any coding agent how to read the specs, plan a task, and continue the current work. Installed per project or globally.</p><a class="more" href="{{ config.extra.repository }}/blob/main/skills/specdev/SKILL.md">Read the skill →</a></article>
-      <article class="card"><div class="card-head"><h3><code>specdev-server</code></h3><span class="tag tag-optional">optional</span></div><p>A separate local server that computes per-function Rust code stats and sends decisions to hosted Jev on OpenRouter, reached by the CLI over a user-only Unix socket. The server holds the key from <code>.env</code>; nothing downloads. Decisions are experimental and advisory only: they never approve or change a task, and we are still finding where they fit into the workflow.</p><a class="more" href="{{ get_url(path='@/docs/server.md') }}">Server setup →</a></article>
+      <article class="card"><h3>CLI</h3><p>One Rust binary to manage task state and history, and check and format specs from the command line.</p><a class="more" href="{{ get_url(path='@/docs/commands.md') }}">Command reference →</a></article>
+      <article class="card"><h3>TUI</h3><p>Browse specs, tracks, and stored tasks. Read the timeline, leave remarks, and approve drafts.</p><a class="more" href="{{ get_url(path='@/tui.md') }}">Terminal review →</a></article>
+      <article class="card"><h3>Agent skills</h3><p>Six bundled skills teach agents the workflow and their roles: <code>specdev</code>, <code>orchestrator</code>, <code>crew</code>, <code>workspace</code>, <code>decide</code>, and <code>code-health</code>.</p><a class="more" href="{{ get_url(path='@/docs/getting-started.md') }}">Set up your agents →</a></article>
+      <article class="card"><h3>Task store</h3><p>Tasks, their history, and agent mail live in a local SurrealDB database behind <code>specdev-server</code>, not in loose files.</p><a class="more" href="{{ get_url(path='@/docs/server.md') }}">Server setup →</a></article>
+      <article class="card"><h3><code>specdev-server</code></h3><p>The local server provides the task store, agent mail, and Rust code stats over a Unix socket. Its experimental <code>decide</code> command queries a hosted model for advisory probabilities.</p><a class="more" href="{{ get_url(path='@/docs/server.md') }}">Server setup →</a></article>
+      <article class="card"><h3>herdr workspace</h3><p>Agents run in <a href="https://herdr.dev">herdr</a>, a terminal multiplexer for agents. Bring up named agent panes, the TUI, and a shell from one <code>.ws.ron</code> file.</p><a class="more" href="{{ get_url(path='@/crew.md') }}">Crew setup →</a></article>
     </div>
   </section>
 
-  <section class="section shell" aria-labelledby="specs-title">
+  <section class="section shell" aria-labelledby="tui-title">
     <div class="section-head">
-      <p class="eyebrow">specdev init</p>
-      <h2 id="specs-title">Specs live in your repo</h2>
-      <p>Plain Markdown files that you and your agent both read and edit. <code>init</code> never overwrites existing files.</p>
+      <h2 id="tui-title">Review in the terminal</h2>
+      <p>Read the plan, discuss a line in place, and approve when the draft is ready. <a href="{{ get_url(path='@/tui.md') }}">Explore the TUI →</a></p>
     </div>
-    <ul class="files">
-      <li><code>specs/ctx.md</code><span>Session entry point: current focus, shared context, links to tasks, next action.</span></li>
-      <li><code>specs/overview.md</code><span>The project, its architecture, and durable knowledge.</span></li>
-      <li><code>specs/roadmap.md</code><span>Work you've decided to pursue. Loose ideas go to <code>ideas.md</code>.</span></li>
-      <li><code>specs/tasks/</code><span>Task plans, scope, acceptance checks, and history.</span></li>
-      <li><code>specs/tasks/done/</code><span>Accepted tasks, with a summary added to <code>CHANGELOG.md</code>.</span></li>
-      <li><code>specs/tracks/</code><span>Tracks: ongoing work in one area, worked unit by unit and stopped at checkpoints.</span></li>
-      <li><code>specdev.toml</code><span>Task contract, acceptance defaults, scope, quality limits, and TUI settings.</span></li>
-    </ul>
+    <div class="demo demo-wide" data-demo="{{ get_url(path='demos/tui-review.json') }}">
+      {% include "partials/tui-review.html" %}
+    </div>
+  </section>
+
+  <section class="section shell" aria-labelledby="loop-title">
+    <div class="section-head"><h2 id="loop-title">Workflow</h2></div>
+    <ol class="workflow-loop">
+      <li><a href="{{ get_url(path='@/workflow.md') }}#draft">draft</a><span>Agent writes the plan and acceptance checks.</span></li>
+      <li><a href="{{ get_url(path='@/workflow.md') }}#approve">approve</a><span>You review and approve the draft in the TUI.</span></li>
+      <li><a href="{{ get_url(path='@/workflow.md') }}#implement">implement</a><span>Agents make the change.</span></li>
+      <li><a href="{{ get_url(path='@/workflow.md') }}#implement">verify</a><span>Agents run project checks and tick acceptance boxes.</span></li>
+      <li><a href="{{ get_url(path='@/workflow.md') }}#implement">review</a><span>Findings are checked and addressed.</span></li>
+      <li><a href="{{ get_url(path='@/workflow.md') }}#accept">approval</a><span>You accept the result.</span></li>
+      <li><a href="{{ get_url(path='@/workflow.md') }}#accept">done</a><span>Summary lands in <code>CHANGELOG.md</code>.</span></li>
+    </ol>
   </section>
 
   <section class="section shell" aria-labelledby="crew-title">
     <div class="section-head">
-      <p class="eyebrow">Tracks, terminal, crews</p>
-      <h2 id="crew-title">One terminal for the work, one crew for the long runs</h2>
-      <p>Tracks keep longer work in one file, the TUI lets you read and comment in a terminal, and <code>.ws.ron</code> starts a crew of agents side by side.</p>
+      <h2 id="crew-title">Bring up a crew in <a href="https://herdr.dev">herdr</a></h2>
+      <p><code>specdev ws up</code> opens a <a href="https://herdr.dev">herdr</a> workspace from <code>.ws.ron</code>. The orchestrator assigns work and workers send reports through specdev mail. <a href="{{ get_url(path='@/crew.md') }}">Meet the crew →</a></p>
     </div>
-<pre aria-label="TUI and workspace commands"><code><span class="prompt">$</span> specdev tui
-<span class="prompt">$</span> specdev ws up
-<span class="prompt">$</span> specdev ws status
-<span class="prompt">$</span> specdev ws down</code></pre>
-    <p class="pipeline-note"><code>specdev tui</code> browses specs, tasks, and tracks and adds one-line <code>^^^</code> remarks; <code>[tui]</code> sets its confirmations and colors. <code>specdev ws up</code> builds the herdr workspace from <code>.ws.ron</code> and attaches, <code>status</code> compares it with what herdr holds, and <code>down</code> closes every pane and process. The bundled <code>workspace</code>, <code>orchestrator</code>, and <code>crew</code> skills teach the agents their parts.</p>
-  </section>
-
-  <section class="section shell" aria-labelledby="pipeline-title">
-    <div class="section-head">
-      <p class="eyebrow">Task pipeline</p>
-      <h2 id="pipeline-title">From draft to done, with gates</h2>
+    <div class="crew-layouts">
+      <figure class="crew-preview terminal">
+        <div class="terminal-header"><span>spec</span><strong>crew</strong><span>code</span></div>
+        <div class="crew-preview-panes crew-panes-trio"><span>orch</span><span>worker-1</span><span>worker-2</span></div>
+        <figcaption class="terminal-header">One tab: an orchestrator and two workers side by side.</figcaption>
+      </figure>
+      <figure class="crew-preview terminal">
+        <div class="terminal-header"><strong>spec</strong><span>crew</span><span>code</span></div>
+        <div class="crew-preview-panes crew-panes-single"><span>specdev tui</span></div>
+        <figcaption class="terminal-header">The TUI in its own tab, the crew in the next.</figcaption>
+      </figure>
+      <figure class="crew-preview terminal">
+        <div class="terminal-header"><strong>work</strong><span>shell</span></div>
+        <div class="crew-preview-panes crew-panes-split"><span>agent</span><span>specdev tui</span></div>
+        <figcaption class="terminal-header">One agent working alone, the TUI beside it.</figcaption>
+      </figure>
     </div>
-    <ol class="pipeline" aria-label="Task stages">
-      <li>draft</li><li class="arrow" aria-hidden="true">→</li><li>ready</li><li class="arrow" aria-hidden="true">→</li><li class="active">implement</li><li class="arrow" aria-hidden="true">→</li><li>verify</li><li class="arrow" aria-hidden="true">→</li><li>review</li><li class="arrow" aria-hidden="true">→</li><li>approval</li><li class="arrow" aria-hidden="true">→</li><li class="done">done</li>
-    </ol>
-    <p class="pipeline-note">A <code>fix</code> loop handles failures and revisions. You approve the plan and accept the result; commands maintain the structured state. Small fixes can stay direct edits without a task file.</p>
   </section>
 
   <section class="section shell" aria-labelledby="start-title">
     <div class="start">
       <div class="section-head">
-        <p class="eyebrow">Get started</p>
         <h2 id="start-title">Install and set up a project</h2>
-        <p>Then ask your agent to read the specs, plan a task, or continue the current work. <a href="{{ get_url(path='@/docs/getting-started.md') }}">Getting started →</a></p>
+        <p>Install once, then run the rest inside your project folder. Then ask your agent to read <code>specs/ctx.md</code>. <a href="{{ get_url(path='@/docs/getting-started.md') }}">Getting started →</a></p>
       </div>
-<pre aria-label="Installation commands"><code><span class="prompt">$</span> cargo install specdev
+<pre aria-label="Installation commands"><code><span class="prompt">$</span> cargo install specdev specdev-server
+<span class="prompt">$</span> cd path/to/your-project
 <span class="prompt">$</span> specdev init
 <span class="prompt">$</span> specdev skill install --local
-<span class="prompt">$</span> specdev skill update <span class="dim"># after an upgrade</span></code></pre>
+<span class="prompt">$</span> specdev service start</code></pre>
     </div>
   </section>
 </main>
+<script src="{{ get_url(path='js/demo.js') }}" defer></script>
 {% endblock content %}

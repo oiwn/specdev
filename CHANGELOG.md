@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-12-14 — Website: new pages, generated TUI demos, crew demo, ai-fancy look
+
+- Website rebuilt from `specs/website.md`: a new Home, plus Workflow, TUI and Crew pages, with the docs restyled. The TUI demos are generated from the real TUI (`just site-frames` writes the frames from a test-only exporter) and played by a small vanilla-JS player. The Crew page has a scripted herdr demo. The new look adds a layered backdrop and a slowly morphing polygon figure. The Sass is split into partials, `check.rb` allows local scripts and checks the demo files, and `pages.yml` uses current actions. Also fixed the TUI timeline plural ("1 event") and a doubled save notice.
+- Task `ifrt`; source: specs/website.md
+
 ## 2026-12-13 — Delete a done or dropped task from the TUI with d
 
 - In the TUI files pane, `d` on a done or dropped task row (under the `done` fold) asks "delete <id> <slug>?" (y delete · n or Esc keeps it). `y` removes the task, its events and its links from the store, and the row disappears. TUI only for now; whether `specdev task delete` belongs in the CLI is an open question in `specs/ctx.md`.

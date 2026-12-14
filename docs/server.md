@@ -5,8 +5,12 @@
 ## Install and start
 
 ```sh
-cargo install specdev-server      # or, from a checkout: cargo install --path crates/server
-printf 'OPENROUTER_API_KEY=...\n' > .env   # or ~/.specdev/.env for every project
+# or, from a checkout: cargo install --path crates/server
+cargo install specdev-server
+
+# or ~/.specdev/.env for every project
+printf 'OPENROUTER_API_KEY=...\n' > .env
+
 specdev service start
 specdev service status
 specdev service health
@@ -42,8 +46,10 @@ The connection is lazy: startup does not contact SurrealDB, and the first store 
 The schema lives in `database/schema/*.surql` at the repository root, SurrealKit's default layout, and is applied with the SurrealKit CLI. Run it from the repository root: it reads the same `SURREALDB_*` settings, from `.env` in the current directory or from the environment.
 
 ```sh
-surrealkit sync --dry-run   # what would change
-surrealkit sync             # apply database/schema/*.surql
+# what would change
+surrealkit sync --dry-run
+# apply database/schema/*.surql
+surrealkit sync
 ```
 
 Sync makes the database match the files and deletes every definition that is missing from them, so the namespace and database must be specdev's alone; check with `--dry-run` first. Run `surrealkit sync` after the schema changes that add the `project` table, the task body and pipeline fields, qualified mail names, and the task `approved` flag (drafts approved before it was added must be approved again); the server never applies or migrates schema itself. It does not need a restart afterwards: it only sends queries.
@@ -71,11 +77,13 @@ To move a store, for example from SurrealDB Cloud to a Raspberry Pi:
 ```sh
 specdev service export --all -o store-export.json
 
-# With the new store's SURREALDB_* settings, apply its schema first.
+# With the new store's SURREALDB_* settings,
+# apply its schema first.
 surrealkit sync --dry-run
 surrealkit sync
 
-# Put the new store's SURREALDB_* settings in the server's .env, then restart.
+# Put the new store's SURREALDB_* settings in the server's .env,
+# then restart.
 specdev service stop
 specdev service start
 
@@ -114,11 +122,16 @@ Threads are the mailboxes: an orchestrator starts a thread with a worker (or pos
 - **Delivery is pull-only:** `GET /mail/inbox?wait=<secs>` is a long poll. The server asks the store again every second until something new arrives or the wait ends (at most 3,600 seconds); a shutdown ends it at once. `SPECDEV_SERVER_TIMEOUT_SECONDS` bounds `decide` only, never this route.
 
 ```sh
-curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" -H "specdev-agent: orch" \
+curl --unix-socket ~/.specdev/specdev-server.sock \
+  -H "specdev-root: $PWD" -H "specdev-agent: orch" \
   -H 'content-type: application/json' \
-  -d '{"to":"coder","subject":"Unit 2","task":"k7f3","body":"implement unit 2"}' \
-  http://localhost/mail/send
-curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" -H "specdev-agent: coder" \
+  -d @- http://localhost/mail/send <<'EOF'
+{"to":"coder","subject":"Unit 2","task":"k7f3",
+ "body":"implement unit 2"}
+EOF
+
+curl --unix-socket ~/.specdev/specdev-server.sock \
+  -H "specdev-root: $PWD" -H "specdev-agent: coder" \
   "http://localhost/mail/inbox?wait=30"
 ```
 
@@ -187,12 +200,18 @@ Routes:
 Check it by hand with curl:
 
 ```sh
-curl --unix-socket ~/.specdev/specdev-server.sock http://localhost/status
-curl --unix-socket ~/.specdev/specdev-server.sock http://localhost/health
-curl --unix-socket ~/.specdev/specdev-server.sock -H "specdev-root: $PWD" http://localhost/project
-curl --unix-socket ~/.specdev/specdev-server.sock -H 'content-type: application/json' \
-  -d '{"state":"tests pass","questions":{"ready":{"type":"boolean","instructions":"Is it ready?"}}}' \
-  http://localhost/decide
+curl --unix-socket ~/.specdev/specdev-server.sock \
+  http://localhost/status
+curl --unix-socket ~/.specdev/specdev-server.sock \
+  http://localhost/health
+curl --unix-socket ~/.specdev/specdev-server.sock \
+  -H "specdev-root: $PWD" http://localhost/project
+curl --unix-socket ~/.specdev/specdev-server.sock \
+  -H 'content-type: application/json' \
+  -d @- http://localhost/decide <<'EOF'
+{"state":"tests pass","questions":{"ready":{
+  "type":"boolean","instructions":"Is it ready?"}}}
+EOF
 ```
 
 ## Cache

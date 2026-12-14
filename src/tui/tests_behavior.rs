@@ -2,6 +2,9 @@
 //! contents out. They drive the app only through `Harness`, so they survive
 //! the tui-realm refactor (task 0048) unchanged; only `Harness` is rewired.
 
+#[path = "site_frames.rs"]
+mod site_frames;
+
 use std::cell::Cell;
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -1518,6 +1521,11 @@ fn a_stored_comment_uses_the_comment_composer_and_timeline() {
     assert_eq!(posts[0].1["kind"], "comment");
     assert_eq!(posts[0].1["body"], "looks good");
     assert!(h.screen().contains("operator comment: looks good"));
+    assert!(
+        h.screen().contains("Timeline · 1 event ·"),
+        "{}",
+        h.screen()
+    );
 }
 
 fn stored_draft() -> Task {
@@ -1564,6 +1572,7 @@ fn shift_a_approves_a_draft_after_a_yes() {
     assert_eq!(posts[0].1, json!({ "version": 3 }));
     assert!(h.model.stored_view().unwrap().task.approved);
     assert!(h.screen().contains("approved: waits for the agent"));
+    assert!(h.bar().starts_with("saved  — "), "{}", h.bar());
 
     h.ch('A');
     assert!(!h.shows_box("approve draft"));

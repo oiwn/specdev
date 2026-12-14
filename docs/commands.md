@@ -8,7 +8,9 @@ Run commands from your project root. Use `specdev --help` or `specdev task <comm
 specdev init
 specdev skill install --local
 specdev skill check
-specdev skill update       # after upgrading the CLI: refresh the installed skills
+
+# after upgrading the CLI: refresh the installed skills
+specdev skill update
 ```
 
 `init` creates missing spec files, `specdev.toml`, and root `CHANGELOG.md` and `AGENTS.md`. Existing files are preserved; the managed specdev section in `AGENTS.md` is added only once. Re-run `init` to restore missing scaffold files.
@@ -28,14 +30,24 @@ To install the CLI from a checkout, run `cargo install --path .`. Default worksp
 These talk to `specdev-server` over its user-only Unix socket (see [server setup](server.md)). `service start` runs it in the background; the other commands need it running and otherwise exit 1 with the command that starts it. Each call sends the current directory, so the server knows the project.
 
 ```sh
-specdev service start                   # run specdev-server in the background
-specdev service status                  # server version, decider, queue, this project, cache
-specdev service health                  # server + remote store; non-zero if either is unavailable
-specdev stats src                       # per-function Rust complexity, nesting, and length
-specdev decide --format toon < q.json   # advisory hosted-Jev answers for a JSON request
-specdev msg inbox --as orch --wait 60   # threads with messages you haven't seen (see Mailbox)
-specdev events reindex                  # rebuild the store's event table from the call log
-specdev service stop                    # shut the server down
+# run specdev-server in the background
+specdev service start
+# server version, decider, queue, this project, cache
+specdev service status
+# server + remote store; non-zero if either is unavailable
+specdev service health
+
+# per-function Rust complexity, nesting, and length
+specdev stats src
+# advisory hosted-Jev answers for a JSON request
+specdev decide --format toon < q.json
+# threads with messages you haven't seen (see Mailbox)
+specdev msg inbox --as orch --wait 60
+# rebuild the store's event table from the call log
+specdev events reindex
+
+# shut the server down
+specdev service stop
 ```
 
 `service health` prints one line for the server and one for the store. The store line says `connected` with the SurrealDB version and round-trip time, `unconfigured` when the `SURREALDB_*` settings are missing, or `error` with the failure. It exits non-zero unless both are connected; with no server it prints one line naming `specdev service start`. `--format json` returns the same component states, including when the server is absent.
@@ -49,7 +61,8 @@ specdev service stop                    # shut the server down
 `specdev msg` is how agents talk to each other through the task store; threads are the mailboxes (see [mailbox](server.md#mailbox)). Every command calls as a named agent: `--as <name>`, or `SPECDEV_AGENT` when the flag is not given. `orch` is the orchestrator: it reads and writes every thread and is the only one who closes them. Any other name sees only the threads it is in.
 
 ```sh
-specdev msg send --as worker-1 --to orch --subject "5B stuck" --kind question --body "the api type lacks X"
+specdev msg send --as worker-1 --to orch --subject "5B stuck" \
+  --kind question --body "the api type lacks X"
 echo "answer" | specdev msg reply --as orch m7ubnt --kind answer
 specdev msg show --as worker-1 m7ubnt
 specdev msg thread --as orch tqqgjv --last 5
@@ -71,10 +84,12 @@ The body comes from `--body`, or from stdin when the flag is omitted (a heredoc,
 `specdev issue` works on tasks stored in the task store (see [tasks](server.md#tasks)), next to the Markdown tasks of `specdev task`, which keep working unchanged. A task has a 4-character id such as `k7f3`. The caller is `--as <name>`, else `SPECDEV_AGENT`, else `operator`.
 
 ```sh
-specdev issue new "Fix the TUI padding" --kind bug --priority p1 --label tui --plan "- [ ] pad remarks"
+specdev issue new "Fix the TUI padding" --kind bug --priority p1 \
+  --label tui --plan "- [ ] pad remarks"
 specdev issue list --status in-progress --label tui
 specdev issue show k7f3 [--field plan]...
-specdev issue set k7f3 --version 2 --assignee worker-1 --summary "padded all remark kinds"
+specdev issue set k7f3 --version 2 --assignee worker-1 \
+  --summary "padded all remark kinds"
 specdev issue move k7f3 in-progress/implement --version 3
 echo "done; tests pass" | specdev issue comment k7f3 --kind report
 specdev issue link k7f3 blocks m2q9 --version 4 [--remove]
@@ -94,10 +109,14 @@ specdev issue brief k7f3 [--last 5]
 A track is a continuous task: ongoing work in one area kept in one plain Markdown file, `specs/tracks/<slug>.md`, that the agent rewrites in place. It has no frontmatter, stages, or scope. The agent works the first unit under `## Units`, runs the shared `## Acceptance`, updates the file, records a checkpoint, and stops for your check and commit. A track is open while its file is in `specs/tracks/`; close one by moving or deleting the file.
 
 ```sh
-specdev track new socket-service                          # scaffold the file
-specdev track list                                        # open tracks, current unit, last checkpoint
-specdev track show socket-service                         # goal, progress, recent checkpoints, next step
-specdev track checkpoint socket-service "socket bound"    # dated line + CHANGELOG entry
+# scaffold the file
+specdev track new socket-service
+# open tracks, current unit, last checkpoint
+specdev track list
+# goal, progress, recent checkpoints, next step
+specdev track show socket-service
+# dated line + CHANGELOG entry
+specdev track checkpoint socket-service "socket bound"
 ```
 
 `track checkpoint` is the only command that writes a track, and only its `## Checkpoints` section; it has no gates. `check`, `fmt`, `scan`, and `status` cover open tracks. Use tasks for a single change that needs its own approval; a task can run alongside a track.
@@ -123,9 +142,12 @@ The interactive viewer browses the specs, tasks, and tracks in the project and a
 `.ws.ron` at the project root describes a herdr workspace: tabs, split layouts, the commands each pane runs, and the agents of a crew. `specdev` starts and closes it, and the `orchestrator`, `crew`, and `workspace` skills teach the agents their parts.
 
 ```sh
-specdev ws up       # build the workspace from .ws.ron and attach
-specdev ws status   # compare .ws.ron with what the herdr session holds
-specdev ws down     # close every pane and process in the workspace
+# build the workspace from .ws.ron and attach
+specdev ws up
+# compare .ws.ron with what the herdr session holds
+specdev ws status
+# close every pane and process in the workspace
+specdev ws down
 ```
 
 `ws up` starts the herdr session if it is stopped and attaches; when it is already up it only attaches. `ws down` closes every pane and its processes, agents included. `ws status` shows the workspace in `.ws.ron` next to what herdr holds.
@@ -152,17 +174,20 @@ State commands own frontmatter and `## Log`; task prose is preserved. They refus
 
 ```sh
 specdev task new improve-search
-specdev task scope improve-search add src/search.rs --reason "Implement search changes"
+specdev task scope improve-search add src/search.rs \
+  --reason "Implement search changes"
 
 # After writing and reviewing the draft
-specdev task approve improve-search   # or the human presses A in specdev tui
+# (or the human presses A in specdev tui)
+specdev task approve improve-search
 specdev task advance improve-search
 specdev task advance improve-search
 
 # After implementing, verifying, and writing the review
 specdev task advance improve-search --to approval
 
-# After the human accepts the result and manual checks are resolved
+# After the human accepts the result
+# and manual checks are resolved
 specdev task done improve-search
 ```
 

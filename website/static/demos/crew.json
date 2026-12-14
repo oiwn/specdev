@@ -1,0 +1,21 @@
+{
+  "type": "crew",
+  "events": [
+    {"hold_ms": 2200, "caption": "The operator approves the add-search-filters plan.", "lines": {"orch": "a101 add-search-filters: plan approved"}},
+    {"hold_ms": 1600, "caption": "The spec tab keeps the terminal viewer in the same workspace.", "tab": "spec"},
+    {"hold_ms": 2500, "caption": "Orch moves the approved task into implementation.", "tab": "crew", "lines": {"orch": "$ specdev task advance a101 --to in-progress/implement"}, "status": {"orch": "working"}},
+    {"hold_ms": 2300, "caption": "Orch writes independent implementation briefs for P1 and P2.", "lines": {"orch": "P1: search index\nP2: filter UI"}},
+    {"hold_ms": 2300, "caption": "Orch sends the search-index brief through herdr.", "lines": {"orch": "$ herdr agent prompt worker-1 \"$(cat p1.md)\"", "worker-1": "P1 received · search index"}, "status": {"worker-1": "working"}},
+    {"hold_ms": 2300, "caption": "Orch sends the filter UI brief. Both workers now have a package.", "lines": {"orch": "$ herdr agent prompt worker-2 \"$(cat p2.md)\"", "worker-2": "P2 received · filter UI"}, "status": {"worker-2": "working"}},
+    {"hold_ms": 2100, "caption": "The workers implement and check their packages in parallel.", "lines": {"worker-1": "Add index lookups", "worker-2": "Wire up the filter controls"}},
+    {"hold_ms": 2700, "caption": "Orch waits for worker-1 to go idle.", "lines": {"orch": "$ herdr agent wait worker-1 --until idle --timeout 3600000"}},
+    {"hold_ms": 2400, "caption": "Worker-1 sends a report through the specdev mailbox and goes idle.", "lines": {"worker-1": "Search-index checks pass\nReport sent to orch"}, "status": {"worker-1": "idle"}, "mailbox": "worker-1 → orch · P1 done · report"},
+    {"hold_ms": 2400, "caption": "Worker-2 reports that the filter UI is ready and goes idle.", "lines": {"worker-2": "Filter UI checks pass\nReport sent to orch"}, "status": {"worker-2": "idle"}, "mailbox": "worker-2 → orch · P2 done · report"},
+    {"hold_ms": 2300, "caption": "Orch opens the inbox and reads the reports.", "lines": {"orch": "$ specdev msg inbox --as orch\n$ specdev msg show --as orch m4p2k1"}},
+    {"hold_ms": 1900, "caption": "Orch reviews the combined diff before running the project checks.", "lines": {"orch": "$ git diff\nReview index and filter UI together"}},
+    {"hold_ms": 2000, "caption": "Orch runs the test suite.", "lines": {"orch": "$ cargo test"}},
+    {"hold_ms": 1900, "caption": "The full checks pass.", "lines": {"orch": "Tests passed\nFormatting, build, and lint passed"}},
+    {"hold_ms": 2400, "caption": "Orch advances the task to review.", "lines": {"orch": "$ specdev task advance a101 --to review"}},
+    {"hold_ms": 2400, "caption": "Review is complete. The result is ready for the operator to accept.", "lines": {"orch": "$ specdev task advance a101 --to approval\na101 waits for your acceptance"}, "status": {"orch": "idle"}}
+  ]
+}

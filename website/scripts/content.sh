@@ -6,6 +6,14 @@ rm -rf content
 mkdir -p content/docs
 printf '+++\ntitle = "specdev"\n+++\n' > content/_index.md
 printf '+++\ntitle = "Documentation"\nsort_by = "weight"\n+++\n' > content/docs/_index.md
+for slug in workflow tui crew; do
+    case "$slug" in
+        workflow) title=Workflow ;;
+        tui) title=TUI ;;
+        crew) title=Crew ;;
+    esac
+    printf '+++\ntitle = "%s"\ntemplate = "%s.html"\n+++\n' "$title" "$slug" > "content/$slug.md"
+done
 stage() {
     source_file=$1
     title=$2

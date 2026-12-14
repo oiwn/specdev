@@ -15,12 +15,29 @@
   {% block canonical %}<link rel="canonical" href="{{ config.base_url | safe }}">{% endblock canonical %}
 </head>
 <body>
+  <div class="backdrop" aria-hidden="true">
+    <div class="backdrop-grid"></div>
+    <div class="backdrop-voronoi"></div>
+    <div class="backdrop-grain"></div>
+  </div>
+  {% if current_path == "/" %}
+  <div class="torus" style="--n: {{ config.extra.torus_meridians }}; --m: {{ config.extra.torus_dots }}; --torus-size: {{ config.extra.torus_size }}; --torus-x: {{ config.extra.torus_x }}; --torus-y: {{ config.extra.torus_y }}; --torus-opacity: {{ config.extra.torus_opacity }}" aria-hidden="true">
+    <div class="torus-body">
+      {% for i in range(end=config.extra.torus_meridians) %}<i class="torus-meridian" style="--i: {{ i }}"></i>{% endfor %}
+      <i class="torus-lat torus-lat-inner"></i><i class="torus-lat torus-lat-mid"></i><i class="torus-lat torus-lat-outer"></i>
+      {% for k in range(end=config.extra.torus_dots) %}<i class="torus-dot" style="--k: {{ k }}"></i>{% endfor %}
+    </div>
+  </div>
+  {% endif %}
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <div class="shell header-inner">
-      <a class="brand" href="{{ config.base_url | safe }}" aria-label="specdev home"><span class="brand-mark" aria-hidden="true">&gt;_</span>specdev</a>
+      <a class="brand" href="{{ config.base_url | safe }}" aria-label="specdev home"{% if current_path == "/" %} aria-current="page"{% endif %}><span class="brand-mark" aria-hidden="true">&gt;_</span>specdev</a>
       <nav aria-label="Main navigation" class="row">
-        <a class="nav-link" href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
+        <a class="nav-link" href="{{ get_url(path='@/workflow.md') }}"{% if current_path == "/workflow/" %} aria-current="page"{% endif %}>Workflow</a>
+        <a class="nav-link" href="{{ get_url(path='@/tui.md') }}"{% if current_path == "/tui/" %} aria-current="page"{% endif %}>TUI</a>
+        <a class="nav-link" href="{{ get_url(path='@/crew.md') }}"{% if current_path == "/crew/" %} aria-current="page"{% endif %}>Crew</a>
+        <a class="nav-link" href="{{ get_url(path='@/docs/_index.md') }}"{% if current_path == "/docs/" %} aria-current="page"{% elif page is defined and page.extra.source is defined %} aria-current="location"{% endif %}>Docs</a>
         <a class="nav-link" href="{{ config.extra.repository }}">GitHub</a>
       </nav>
     </div>
@@ -28,7 +45,14 @@
   {% block content %}{% endblock content %}
   <footer class="site-footer shell">
     <span>specdev · MIT license</span>
-    <span class="row row-tight"><a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a><a href="{{ config.extra.repository }}">GitHub</a><a href="https://crates.io/crates/specdev">crates.io</a></span>
+    <nav aria-label="Footer navigation" class="row row-tight">
+      <a href="{{ get_url(path='@/workflow.md') }}"{% if current_path == "/workflow/" %} aria-current="page"{% endif %}>Workflow</a>
+      <a href="{{ get_url(path='@/tui.md') }}"{% if current_path == "/tui/" %} aria-current="page"{% endif %}>TUI</a>
+      <a href="{{ get_url(path='@/crew.md') }}"{% if current_path == "/crew/" %} aria-current="page"{% endif %}>Crew</a>
+      <a href="{{ get_url(path='@/docs/_index.md') }}"{% if current_path == "/docs/" %} aria-current="page"{% elif page is defined and page.extra.source is defined %} aria-current="location"{% endif %}>Docs</a>
+      <a href="{{ config.extra.repository }}">GitHub</a>
+      <a href="https://crates.io/crates/specdev">crates.io</a>
+    </nav>
   </footer>
 </body>
 </html>

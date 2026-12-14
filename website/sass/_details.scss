@@ -1,0 +1,33 @@
+.button-primary { box-shadow: 0 0 22px var(--primary-glow); }
+
+/* Docs code blocks: the base `.prose pre` rules live in pages; these keep lines from scrolling. */
+.doc-article .prose pre { max-width: 100%; }
+/* A `text` block is command output, which a terminal wraps too: wrap it at every width. */
+.doc-article .prose code[data-lang="text"] { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Phones: the column is narrower than a command line, so wrap instead of scrolling. */
+@media (max-width: 40rem) {
+  .doc-article .prose pre,
+  .doc-article .prose pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
+  .button {
+    transition: background var(--transition-duration), border-color var(--transition-duration), color var(--transition-duration);
+  }
+  .card { transition: border-color var(--transition-duration); }
+  .cursor { animation: blink var(--cursor-period) steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  @supports (animation-timeline: view()) and (animation-range: entry) {
+    .section {
+      animation: section-entry linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry var(--section-entry-end);
+    }
+    @keyframes section-entry {
+      from { opacity: var(--section-entry-opacity); }
+      to { opacity: 1; }
+    }
+  }
+}

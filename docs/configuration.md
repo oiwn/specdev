@@ -7,7 +7,10 @@
 ```toml
 [task]
 required_sections = ["Plan", "Acceptance"]
-optional_sections = ["Summary", "Manual checks", "Context", "Findings", "Review", "Spec updates"]
+optional_sections = [
+  "Summary", "Manual checks", "Context", "Findings",
+  "Review", "Spec updates",
+]
 extra_fields = []
 explicit_only = true
 
@@ -101,27 +104,38 @@ Every `specdev` call is recorded in `~/.specdev/logs/calls-YYYY-MM.jsonl` (see [
 
 ```toml
 [tui]
-confirm_delete = true   # ask y/n before `d` deletes a ^^^ remark
-confirm_quit = true     # ask y/n before `q` or Esc quits
+# ask y/n before `d` deletes a ^^^ remark
+confirm_delete = true
+# ask y/n before `q` or Esc quits
+confirm_quit = true
 
 [tui.palette]
-heading = "#ffd75f"           # headings and group headers
-muted = "#9e9e9e"             # chrome, status bar, task ids
+# headings and group headers
+heading = "#ffd75f"
+# chrome, status bar, task ids
+muted = "#9e9e9e"
 frontmatter = "#87afaf"
 code = "#d7afff"
 checkbox_done = "#5fff87"
 checkbox_open = "#ffaf00"
-remark = "#ff875f"            # ^^^ blocks (border and text)
-answer = "#5fd7ff"            # &&& blocks (border and text)
-selection = "#ffd75f"         # cursor bar (black text on it) and focus border
-dialog = "#5fafff"            # the comment modal
-border = "#6c6c6c"            # pane borders
-task_draft = "#9e9e9e"        # stored-task status dots
+# ^^^ blocks (border and text)
+remark = "#ff875f"
+# &&& blocks (border and text)
+answer = "#5fd7ff"
+# cursor bar (black text on it) and focus border
+selection = "#ffd75f"
+# the comment modal
+dialog = "#5fafff"
+# pane borders
+border = "#6c6c6c"
+# stored-task status dots
+task_draft = "#9e9e9e"
 task_ready = "#5f87ff"
 task_in_progress = "#ffd75f"
 task_approval = "#ff5fd7"
 task_blocked = "#ff5f5f"
-task_done = "#9e9e9e"         # done and dropped dots are also dimmed
+# done and dropped dots are also dimmed
+task_done = "#9e9e9e"
 task_dropped = "#6c6c6c"
 ```
 

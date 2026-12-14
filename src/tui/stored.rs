@@ -271,12 +271,13 @@ impl StoredTaskView {
             .collect();
         let zone = local_zone();
         let shown = self.timeline.len();
+        let events = if total == 1 { "event" } else { "events" };
         let detail = match (total, hidden_lines) {
             (0, _) => "no events".to_string(),
-            (_, 0) if shown == total => format!("{total} events · {zone}"),
+            (_, 0) if shown == total => format!("{total} {events} · {zone}"),
             (_, 0) => {
                 let unit = if shown == 1 { "line" } else { "lines" };
-                format!("{shown} {unit} · {total} events · {zone}")
+                format!("{shown} {unit} · {total} {events} · {zone}")
             }
             _ => format!(
                 "last {shown} of {total} · {hidden_events} earlier · {zone}"

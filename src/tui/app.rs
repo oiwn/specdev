@@ -653,8 +653,10 @@ impl Model {
                 (_, false) => format!("saving {pending}…"),
             };
             spans.push(Span::styled(status, theme.heading));
-        } else if saved.is_some() {
-            spans.push(Span::styled(saved.unwrap_or_default(), theme.heading));
+        } else if let Some(saved) = saved
+            && saved != notice
+        {
+            spans.push(Span::styled(saved, theme.heading));
         }
         if !notice.is_empty() {
             if !spans.is_empty() {

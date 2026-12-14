@@ -18,6 +18,9 @@ site-dev:
 site-check:
     sh website/scripts/build.sh check
 
+site-frames:
+    TZ=UTC cargo test -p specdev site_frames -- --ignored
+
 
 # Score how much an open (or done) task should be prioritized: just jev-priority 0012
 jev-priority n:
