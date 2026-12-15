@@ -11,6 +11,21 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-12-16 — Export one project by name
+
+- `specdev service export --project <slug>` exports any one stored project by name, not only the caller's, so a whole project can be backed up from anywhere and restored with the existing `specdev service import`.
+- Task `vwce`
+
+## 2026-12-16 — Make the embedded SurrealKV store the server default, remote store behind --no-default-features
+
+- Make the embedded SurrealKV store the default in specdev-server, behind a default cargo feature `embedded`, and keep a remote-only build for advanced users: `cargo install specdev-server --no-default-features` builds the small server that talks to a remote SurrealDB over the network.
+- Task `2zgr`
+
+## 2026-12-16 — Check SurrealDB embedded in specdev-server: build cost and whether it works
+
+- Find out what it costs to run SurrealDB embedded inside specdev-server (`kv-surrealkv` only) instead of the remote SurrealDB server: build time, binary size, crate count, whether the current schema and queries work unchanged, and whether `surrealkit` migrations still apply. This is one candidate of `embedded-store-research` (Fjall is that task's baseline) and feeds its comparison.
+- Task `yfb2`; source: specs/tracks/workflow.md
+
 ## 2026-12-15 — Approve with a, drop TUI task comments, show approval clearly
 
 - In the TUI, `a` approves a stored draft after an informative confirmation, the TUI no longer writes task timeline comments (remarks go into the task with `c` as `^^^`), and an approved draft is visibly marked in the TUI list and header and in CLI `task show` and `task list`.
