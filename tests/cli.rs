@@ -2045,6 +2045,72 @@ fn service_export_names_one_project_and_refuses_bad_scopes_before_the_server() {
     }
 }
 
+/// `--all`, `--project`, and `import` are sent from a folder that is no
+/// project: the CLI refuses none of them before the request, and each
+/// request still names that folder as its root for the server to pass over.
+#[test]
+fn service_export_scopes_and_import_are_sent_from_a_folder_that_is_no_project() {
+    let tmp = TempDir::new().unwrap();
+    // A folder like a home directory: no `.git`, and inside no project.
+    let home = tmp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", transfer_document().to_string()),
+            ("200 OK", transfer_document().to_string()),
+            ("200 OK", transfer_reply(true)),
+        ],
+    );
+
+    let backup = home.join("backup.json");
+    let (_, err, code) = run_with_socket(
+        &home,
+        &socket,
+        &[
+            "service",
+            "export",
+            "--project",
+            "beta",
+            "-o",
+            backup.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(backup.is_file(), "the request was answered");
+
+    let (out, err, code) =
+        run_with_socket(&home, &socket, &["service", "export", "--all"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"projects\""), "{out}");
+
+    let (out, err, code) = run_with_socket(
+        &home,
+        &socket,
+        &["service", "import", backup.to_str().unwrap()],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("alpha: "), "{out}");
+
+    let requests = server.join().unwrap();
+    let root = home.canonicalize().unwrap();
+    for request in &requests {
+        assert!(
+            request.contains(&format!("specdev-root: {}\r\n", root.display())),
+            "{request}"
+        );
+    }
+    assert!(
+        requests[0].starts_with("GET /export?project=beta HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+    assert!(requests[1].starts_with("GET /export?all=true HTTP/1.1\r\n"));
+    assert!(requests[2].starts_with("POST /import HTTP/1.1\r\n"));
+}
+
 #[test]
 fn service_import_round_trips_an_export_file_and_renders_the_reply() {
     let tmp = TempDir::new().unwrap();

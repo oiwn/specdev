@@ -490,15 +490,16 @@ fn task_identity(
     Ok((known_project(app, headers)?, task_actor(headers)?))
 }
 
-/// The scope `GET /export` asks for.
+/// The scope `GET /export` asks for. Only the caller's own project is scoped
+/// by the caller's folder; the other two are read from any folder, trusted
+/// or not.
 #[derive(Debug, PartialEq, Eq)]
 enum ExportScope {
     /// The trusted caller's project.
     Caller,
     /// `?all=true`: every stored project.
     All,
-    /// `?project=<slug>`: one stored project, whichever project the caller
-    /// is.
+    /// `?project=<slug>`: one stored project.
     Project(String),
 }
 
@@ -897,33 +898,39 @@ async fn rename_project(
     Ok(app.projects.rename(from, to, dry_run).await?)
 }
 
-/// `GET /export`: the caller's project by default, every project only when
-/// the trusted caller explicitly asks for `?all=true`, or the one stored
-/// project that `?project=<slug>` names.
+/// `GET /export`: the caller's project by default, every stored project
+/// only when asked for `?all=true`, or the one stored project that
+/// `?project=<slug>` names. Only the first is scoped by the caller's
+/// folder, so only there is a trusted root required. The other two are the
+/// scope by themselves and are read from any folder: the socket is the
+/// user's own, and they ask for nothing of the caller's.
 async fn export_route(
     State(app): State<App>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Json<Export>, ApiError> {
-    let project = known_project(&app, &headers)?;
     match export_query(uri.query())? {
-        ExportScope::Caller => export_scope(&app, &project.id, false).await,
-        ExportScope::All => export_scope(&app, &project.id, true).await,
+        ExportScope::Caller => {
+            let project = known_project(&app, &headers)?;
+            export_scope(&app, &project.id).await
+        }
+        ExportScope::All => export_all(&app).await,
         ExportScope::Project(slug) => export_project(&app, &slug).await,
     }
 }
 
-/// The route operation once identity is resolved. Keeping this separate lets
-/// the scenario test the same scoping path without process-global trust state.
-async fn export_scope(
-    app: &App,
-    project: &str,
-    all: bool,
-) -> Result<Json<Export>, ApiError> {
+/// The caller's project: the route operation once identity is resolved.
+/// Keeping this separate lets the scenario test the same scoping path
+/// without process-global trust state.
+async fn export_scope(app: &App, project: &str) -> Result<Json<Export>, ApiError> {
     app.ensure_project(project).await?;
-    Ok(Json(
-        export_store(&app.database, (!all).then_some(project)).await?,
-    ))
+    Ok(Json(export_store(&app.database, Some(project)).await?))
+}
+
+/// `?all=true`: every stored project. Like a named export, a pure read that
+/// creates no record: a backup is no reason for one.
+async fn export_all(app: &App) -> Result<Json<Export>, ApiError> {
+    Ok(Json(export_store(&app.database, None).await?))
 }
 
 /// `?project=<slug>`: a pure read of one stored project. The slug is checked
@@ -936,14 +943,14 @@ async fn export_project(app: &App, slug: &str) -> Result<Json<Export>, ApiError>
     Ok(Json(export_store(&app.database, Some(slug)).await?))
 }
 
-/// `POST /import`: restore a portable backup. Identity is required, but the
-/// caller's project is not ensured: a dry run must not create even that row.
+/// `POST /import`: restore a portable backup. The file names every project
+/// it writes, so the caller's folder is no part of the request and no root
+/// is resolved: the import runs from any folder, as the socket is the user's
+/// own. No project record is ensured either, so a dry run creates no row.
 async fn import_route(
     State(app): State<App>,
-    headers: HeaderMap,
     body: Result<Json<ImportRequest>, JsonRejection>,
 ) -> Result<Json<ImportResponse>, ApiError> {
-    known_project(&app, &headers)?;
     let Json(request) = body?;
     Ok(Json(import_store(&app.database, &request).await?))
 }
@@ -2332,8 +2339,10 @@ mod tests {
         });
     }
 
+    /// The caller's export is that project alone, ensured first; `all` is
+    /// every stored project and a pure read.
     #[test]
-    fn export_route_without_all_returns_only_the_callers_project() {
+    fn the_callers_export_is_its_project_alone_and_all_is_every_project() {
         scenario(async {
             let (app, _) = memory_app_and_db().await;
             app.projects.ensure("caller", "Caller").await.unwrap();
@@ -2347,13 +2356,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            let scoped = export_scope(&app, "caller", false).await.unwrap().0;
+            let scoped = export_scope(&app, "caller").await.unwrap().0;
             assert_eq!(scoped.projects.len(), 1);
             assert_eq!(scoped.projects[0].project.slug, "caller");
             assert_eq!(scoped.projects[0].tasks.len(), 1);
             assert_eq!(scoped.projects[0].tasks[0].task.title, "Caller task");
 
-            let all = export_scope(&app, "caller", true).await.unwrap().0;
+            let all = export_all(&app).await.unwrap().0;
             assert_eq!(
                 all.projects
                     .iter()

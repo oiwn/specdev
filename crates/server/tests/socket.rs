@@ -525,6 +525,96 @@ fn a_named_export_round_trips_into_a_fresh_embedded_store() {
     );
 }
 
+/// `all`, a named project, and an import need no trusted root: the request
+/// or the file names every project involved, so the caller's folder is no
+/// part of them. All three work from a folder in no git repository, as a
+/// home directory is, from a git root that was never trusted, and with no
+/// root header at all, and give the same answers as from a trusted root.
+/// The caller's own export is refused from both folders as before, and
+/// none of it creates a record.
+#[cfg(feature = "embedded")]
+#[test]
+fn all_named_and_import_need_no_trusted_root() {
+    let source_home = tempfile::TempDir::new().unwrap();
+    let target_home = tempfile::TempDir::new().unwrap();
+    let source_data = tempfile::TempDir::new().unwrap();
+    let target_data = tempfile::TempDir::new().unwrap();
+    let roots = trusted_projects(source_home.path(), &["proj", "later"]);
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let source = embedded(source_home.path(), source_data.path());
+
+    let new =
+        r#"{"title":"Exported task","slug":"exported-task","kind":"feature"}"#;
+    let (status, _, task) =
+        source.call("POST", "/tasks", &for_root(&roots[0]), new);
+    assert_eq!(status, 200, "{task}");
+
+    let outside = source_home.path().join("home");
+    std::fs::create_dir(&outside).unwrap();
+    let untrusted = source_home.path().join("other");
+    std::fs::create_dir_all(untrusted.join(".git")).unwrap();
+
+    // The caller's own export is still refused from a folder in no git
+    // repository and from a git root that was never trusted.
+    for from in [&outside, &untrusted] {
+        let (status, reply) = source.get("/export", &for_root(from));
+        assert_eq!(
+            (status, error_code(&reply)),
+            (403, "untrusted"),
+            "from {}",
+            from.display()
+        );
+    }
+    let (_, reply) = source.get("/export", &for_root(&outside));
+    assert_eq!(
+        reply["error"]["message"],
+        json!(format!(
+            "not in a project: {} is not inside a git repository",
+            outside.display()
+        ))
+    );
+
+    // `all` asked from the trusted root of a project with no record yet is
+    // the same document as the named export, and creates no record.
+    let (status, named) = source.get("/export?project=proj", &for_root(&roots[0]));
+    assert_eq!(status, 200, "{named}");
+    let (status, all) = source.get("/export?all=true", &for_root(&roots[1]));
+    assert_eq!(status, 200, "{all}");
+    let slugs: Vec<&str> = all["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|project| project["project"]["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(slugs, ["proj"], "nothing was created by asking");
+    assert_eq!(all["projects"][0], named["projects"][0]);
+
+    // From anywhere else, and with no root header, both read the same.
+    let callers = [for_root(&outside), for_root(&untrusted), String::new()];
+    for headers in &callers {
+        let (status, reply) = source.get("/export?project=proj", headers);
+        assert_eq!((status, reply), (200, named.clone()), "named, {headers:?}");
+        let (status, reply) = source.get("/export?all=true", headers);
+        assert_eq!((status, reply), (200, all.clone()), "all, {headers:?}");
+    }
+
+    // The file restores from each of them. `replace` lets it restore again
+    // over the rows the restore before wrote; a second plain one would
+    // clash with them.
+    let target = embedded(target_home.path(), target_data.path());
+    let request = json!({"export": all, "dry_run": false, "replace": true});
+    for headers in &callers {
+        let (status, _, report) =
+            target.call("POST", "/import", headers, &request.to_string());
+        assert_eq!(status, 200, "{report}");
+        assert_eq!(report["projects"][0]["project"], "proj");
+        assert_eq!(report["projects"][0]["counts"]["task"], 1);
+        assert_eq!(report["projects"][0]["written"], true);
+    }
+    let (status, restored) = target.get("/export?all=true", &for_root(&outside));
+    assert_eq!((status, restored), (200, all), "exported again identically");
+}
+
 /// A trusted project under `home`, for routes that need one.
 fn trusted_project(home: &Path) -> PathBuf {
     let root = home.join("proj");
@@ -659,14 +749,21 @@ fn project_rename_checks_the_caller_and_slugs_and_names_a_missing_store() {
     );
 }
 
-/// Transfer routes require the trusted root. Only import raises the body
-/// limit, including when call logging buffers the request before extraction.
+/// Only the caller's own export needs the trusted root: without one it is
+/// refused, and with one it names the missing store. `all`, a named
+/// project, and an import ask nothing of the caller, so from a folder that
+/// is no project, or with no root header, each is checked for what it asks
+/// and then names the missing store too. Only import raises the body limit,
+/// including when call logging buffers the request before extraction.
 #[test]
-fn transfer_routes_scope_identity_and_give_import_its_own_body_limit() {
+fn the_callers_export_needs_the_trusted_root_and_import_the_body_limit() {
     let home = tempfile::TempDir::new().unwrap();
     let root = trusted_project(home.path());
     let server = Server::start_with(home.path(), &[("SPECDEV_CALL_LOG", "1")]);
-    let for_root = format!("specdev-root: {}\r\n", root.display());
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let outside = home.path().join("home");
+    let outside_root = for_root(&outside);
+    let missing = (503, "store_unconfigured");
     let backup = json!({
         "export": {"format": 1, "exported_at": 0, "projects": []}
     })
@@ -674,15 +771,45 @@ fn transfer_routes_scope_identity_and_give_import_its_own_body_limit() {
 
     let (status, _, reply) = server.call("GET", "/export", "", "");
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
-    let (status, _, reply) = server.call("GET", "/export", &for_root, "");
-    assert_eq!((status, error_code(&reply)), (503, "store_unconfigured"));
+    let (status, _, reply) = server.call("GET", "/export", &outside_root, "");
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+    let (status, _, reply) = server.call("GET", "/export", &for_root(&root), "");
+    assert_eq!((status, error_code(&reply)), missing);
+
+    for path in ["/export?all=true", "/export?project=alpha"] {
+        for headers in [outside_root.as_str(), ""] {
+            let (status, _, reply) = server.call("GET", path, headers, "");
+            assert_eq!(
+                (status, error_code(&reply)),
+                missing,
+                "{path} with {headers:?}"
+            );
+        }
+    }
+
+    // An import with a project to write names the store the same way; one
+    // with nothing to write is accepted without asking it.
+    let mut one = serde_json::from_str::<Value>(&backup).unwrap();
+    one["export"]["projects"] = json!([{
+        "project": {
+            "slug": "alpha", "name": "Alpha", "description": "",
+            "status": "active", "created": 0, "updated": 0
+        },
+        "tasks": [], "task_events": [], "task_links": [],
+        "threads": [], "messages": [], "cursors": []
+    }]);
+    for headers in [outside_root.as_str(), ""] {
+        let (status, _, reply) =
+            server.call("POST", "/import", headers, &one.to_string());
+        assert_eq!((status, error_code(&reply)), missing, "{headers:?}");
+    }
     let (status, _, reply) = server.call("POST", "/import", "", &backup);
-    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    assert_eq!((status, &reply["projects"]), (200, &json!([])), "{reply:?}");
 
     let mut large = serde_json::from_str::<Value>(&backup).unwrap();
     large["padding"] = json!("x".repeat(70 * 1024));
     let (status, _, reply) =
-        server.call("POST", "/import", &for_root, &large.to_string());
+        server.call("POST", "/import", &for_root(&root), &large.to_string());
     assert_eq!((status, &reply["projects"]), (200, &json!([])), "{reply:?}");
 
     // The call-log middleware still enforces 64 KiB everywhere else.
