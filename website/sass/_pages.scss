@@ -19,7 +19,7 @@
 .hero { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 48px; align-items: center; padding-top: 72px; padding-bottom: 64px; }
 .hero::before { content: ""; position: absolute; z-index: -1; inset: -40px 30% 0 0; pointer-events: none; background: radial-gradient(closest-side, var(--hero-pink-glow), transparent), radial-gradient(closest-side at 70% 60%, var(--hero-cyan-glow), transparent); }
 /* Homepage: text on top (the torus beside it), the TUI demo full width below so its 100 columns stay readable. */
-.hero-stacked { grid-template-columns: minmax(0, 1fr); gap: 40px; }
+.hero-stacked { grid-template-columns: minmax(0, 1fr); gap: 40px; padding-top: 32px; }
 .hero-stacked .hero-text { max-width: 680px; }
 .hero-stacked pre.tui { --tui-max-size: 18px; }
 .hero-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-bottom: 14px; }

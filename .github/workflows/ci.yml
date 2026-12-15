@@ -34,7 +34,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The default members are the CLI; the server is linted in both of its
+      # builds, with and without the embedded store.
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked -p specdev-server --all-targets -- -D warnings
+      - run: cargo clippy --locked -p specdev-server --no-default-features --all-targets -- -D warnings
 
   typos:
     name: Typos
@@ -54,4 +58,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The server's own tests: with the embedded store, and the small
+      # remote-only build that `--no-default-features` installs.
       - run: cargo test --locked
+      - run: cargo test --locked -p specdev-server
+      - run: cargo test --locked -p specdev-server --no-default-features

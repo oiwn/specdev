@@ -21,6 +21,18 @@ site-check:
 site-frames:
     TZ=UTC cargo test -p specdev site_frames -- --ignored
 
+# Install the CLI and the server with the embedded SurrealKV store (the
+# default; the clean server build takes several minutes).
+install-embedded:
+    cargo install --locked --path .
+    cargo install --locked --path crates/server
+
+# Install the CLI and the small remote-only server, for a remote SurrealDB
+# set with SURREALDB_* (advanced setup, docs/server.md).
+install-remote:
+    cargo install --locked --path .
+    cargo install --locked --path crates/server --no-default-features
+
 
 # Score how much an open (or done) task should be prioritized: just jev-priority 0012
 jev-priority n:

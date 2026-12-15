@@ -19,6 +19,9 @@ fn command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_specdev-server"));
     command
         .env("SPECDEV_HOME", home)
+        // An embedded build would otherwise give every test server a store
+        // in `home`; the tests that need one opt in.
+        .env("SPECDEV_DB_PATH", "off")
         .env_remove("SPECDEV_SERVER_SOCKET")
         .env_remove("SPECDEV_CALL_LOG")
         // The server loads `.env` from its working directory; keep it in the
@@ -41,9 +44,15 @@ impl Server {
     }
 
     fn start_with(home: &Path, env: &[(&str, &str)]) -> Self {
+        let mut command = command(home);
+        command.envs(env.iter().copied());
+        Self::launch(home, command)
+    }
+
+    /// Start `command` on `home/specdev-server.sock`, once it listens.
+    fn launch(home: &Path, mut command: Command) -> Self {
         let log = home.join("server.log");
-        let child = command(home)
-            .envs(env.iter().copied())
+        let child = command
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
@@ -191,6 +200,8 @@ fn status_decide_errors_and_clean_shutdown_without_a_key() {
     assert!(!socket.exists(), "shutdown removes the socket");
 }
 
+/// No store settings: unconfigured in every build, since `command` turns the
+/// embedded store off for tests that expect this.
 #[test]
 fn health_without_store_settings_is_unconfigured() {
     let home = tempfile::TempDir::new().unwrap();
@@ -220,6 +231,183 @@ fn health_loads_store_settings_from_the_home_env_file() {
     assert_eq!(body["store"]["state"], "error");
     let message = body["store"]["message"].as_str().unwrap();
     assert!(!message.contains("not-a-real-secret"), "{message}");
+}
+
+/// A server whose task store is the embedded one in `data`.
+#[cfg(feature = "embedded")]
+fn embedded(home: &Path, data: &Path) -> Server {
+    Server::start_with(home, &[("SPECDEV_DB_PATH", data.to_str().unwrap())])
+}
+
+/// A server on the embedded store at its default place: `db` in its home,
+/// which the test keeps temporary.
+#[cfg(feature = "embedded")]
+fn embedded_by_default(home: &Path) -> Server {
+    let mut command = command(home);
+    command.env_remove("SPECDEV_DB_PATH");
+    Server::launch(home, command)
+}
+
+/// Without `SURREALDB_HOST` or `SPECDEV_DB_PATH`, an embedded build keeps
+/// its store in `db` under its home, for this user alone. The server reports
+/// where, stores a task, and lists it again after a restart on the same
+/// directory, whose schema is then applied over existing rows.
+#[cfg(feature = "embedded")]
+#[test]
+fn an_embedded_server_serves_tasks_and_keeps_them_across_a_restart() {
+    let home = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    let mut server = embedded_by_default(home.path());
+    let for_root = format!("specdev-root: {}\r\n", root.display());
+    let data = home.path().join("db");
+    let endpoint = format!("surrealkv://{}", data.display());
+
+    // The first reply comes once the server serves, so the store is open.
+    let (status, body) = server.get("/health", "");
+    assert_eq!(status, 200, "{body}");
+    let store = &body["store"];
+    assert_eq!(store["state"], "connected", "{store}");
+    assert_eq!(store["endpoint"], endpoint);
+    assert_eq!(store["namespace"], "specdev");
+    assert!(
+        store["version"].as_str().unwrap().starts_with('4'),
+        "{store}"
+    );
+    let mode = std::fs::metadata(&data).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "the store is this user's alone");
+    let (_, body) = server.get("/status", "");
+    assert_eq!(body["store"]["endpoint"], endpoint, "without probing");
+
+    let new =
+        r#"{"title":"Embedded task","slug":"embedded-task","kind":"feature"}"#;
+    let (status, _, task) = server.call("POST", "/tasks", &for_root, new);
+    assert_eq!(status, 200, "{task}");
+    assert_eq!(task["title"], "Embedded task");
+    assert_eq!(task["project"], "proj");
+    let id = task["id"].as_str().unwrap().to_string();
+    let (status, list) = server.get("/tasks", &for_root);
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["tasks"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["tasks"][0]["id"], id);
+
+    server.terminate();
+    let server = embedded_by_default(home.path());
+    let (_, body) = server.get("/health", "");
+    assert_eq!(body["store"]["state"], "connected", "{body}");
+    let (status, list) = server.get("/tasks", &for_root);
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["tasks"][0]["id"], id, "{list}");
+    assert_eq!(list["tasks"][0]["title"], "Embedded task");
+}
+
+/// A second server on the same data directory has a socket of its own, so
+/// the instance lock lets it start; the embedded store does not. The server
+/// exits at startup with the reason, leaves no socket behind, and the first
+/// one keeps serving. Once that one is gone, even after a crash, the
+/// directory opens again.
+#[cfg(feature = "embedded")]
+#[test]
+fn a_second_server_on_the_same_data_directory_is_refused() {
+    let first_home = tempfile::TempDir::new().unwrap();
+    let second_home = tempfile::TempDir::new().unwrap();
+    let data = tempfile::TempDir::new().unwrap();
+    let mut first = embedded(first_home.path(), data.path());
+    let (_, body) = first.get("/health", "");
+    assert_eq!(body["store"]["state"], "connected", "{body}");
+
+    let mut second = command(second_home.path())
+        .env("SPECDEV_DB_PATH", data.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match second.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = second.kill();
+                let _ = second.wait();
+                panic!("the second server kept running on a held data directory");
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    assert!(!status.success(), "exit status {status}");
+    let mut stderr = String::new();
+    second
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("already open in another process"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&data.path().display().to_string()),
+        "{stderr}"
+    );
+    assert!(
+        !second_home.path().join("specdev-server.sock").exists(),
+        "no socket is left behind"
+    );
+    assert_eq!(
+        first.get("/status", "").0,
+        200,
+        "the first server is unaffected"
+    );
+
+    let mut crashed = first.child.take().unwrap();
+    crashed.kill().unwrap();
+    crashed.wait().unwrap();
+    let second = embedded(second_home.path(), data.path());
+    let (_, body) = second.get("/health", "");
+    assert_eq!(body["store"]["state"], "connected", "{body}");
+}
+
+/// Export and import run against the embedded store: a backup of one
+/// embedded server restores into another and reads back the same.
+#[cfg(feature = "embedded")]
+#[test]
+fn export_and_import_work_against_the_embedded_store() {
+    let source_home = tempfile::TempDir::new().unwrap();
+    let target_home = tempfile::TempDir::new().unwrap();
+    let source_data = tempfile::TempDir::new().unwrap();
+    let target_data = tempfile::TempDir::new().unwrap();
+    let source_root = trusted_project(source_home.path());
+    let target_root = trusted_project(target_home.path());
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let source = embedded(source_home.path(), source_data.path());
+
+    let new =
+        r#"{"title":"Exported task","slug":"exported-task","kind":"feature"}"#;
+    let (status, _, task) =
+        source.call("POST", "/tasks", &for_root(&source_root), new);
+    assert_eq!(status, 200, "{task}");
+    let (status, backup) = source.get("/export?all=true", &for_root(&source_root));
+    assert_eq!(status, 200, "{backup}");
+    let projects = backup["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1, "{backup}");
+    assert_eq!(projects[0]["project"]["slug"], "proj");
+    assert_eq!(projects[0]["tasks"].as_array().unwrap().len(), 1);
+
+    let target = embedded(target_home.path(), target_data.path());
+    let request = json!({"export": backup, "dry_run": false, "replace": false});
+    let (status, _, report) = target.call(
+        "POST",
+        "/import",
+        &for_root(&target_root),
+        &request.to_string(),
+    );
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["projects"][0]["project"], "proj");
+    assert_eq!(report["projects"][0]["counts"]["task"], 1);
+    assert_eq!(report["projects"][0]["written"], true);
+    let (status, restored) =
+        target.get("/export?all=true", &for_root(&target_root));
+    assert_eq!((status, restored), (200, backup));
 }
 
 /// A trusted project under `home`, for routes that need one.
@@ -1024,12 +1212,18 @@ fn mail_operations_are_events_that_hold_no_body() {
 
     let requests = of_kind(&log, "server.request");
     assert_eq!(requests.len(), 3, "{log:?}");
+    // Lines are appended off the request path, so their order is not fixed:
+    // the first send is found by its body's size, which the others lack.
+    let first_send = requests
+        .iter()
+        .find(|event| event["data"]["body_bytes"] == body.len())
+        .unwrap_or_else(|| panic!("{log:?}"));
     assert_eq!(
-        requests[0]["data"],
+        first_send["data"],
         json!({"method": "POST", "path": "/mail/send", "status": 503, "body_bytes": body.len()})
     );
     assert_eq!(
-        requests[0]["summary"],
+        first_send["summary"],
         "POST /mail/send → 503 store_unconfigured"
     );
 

@@ -42,7 +42,15 @@ Environment:
   SPECDEV_SERVER_QUEUE_CAPACITY  waiting decide requests, default 8 (1..1024)
   SPECDEV_SERVER_TIMEOUT_SECONDS decide deadline, default 30 (1..3600)
   SPECDEV_SERVER_LOG             stderr log filter, default info
-  SPECDEV_CALL_LOG               0 turns off the call log ($SPECDEV_HOME/logs/calls-YYYY-MM.jsonl)";
+  SPECDEV_CALL_LOG               0 turns off the call log ($SPECDEV_HOME/logs/calls-YYYY-MM.jsonl)
+";
+
+/// The line for the embedded store, which only a build with it has.
+#[cfg(feature = "embedded")]
+const EMBEDDED_HELP: &str = "  SPECDEV_DB_PATH                embedded task store directory (default $SPECDEV_HOME/db); off for no store\n";
+
+#[cfg(not(feature = "embedded"))]
+const EMBEDDED_HELP: &str = "";
 
 pub async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,7 +58,7 @@ pub async fn run() -> Result<()> {
         return Err("expected a single command; use --help".into());
     }
     match args.first().map(String::as_str) {
-        Some("--help" | "-h") => println!("{HELP}"),
+        Some("--help" | "-h") => print!("{HELP}{EMBEDDED_HELP}"),
         Some("--version" | "-V") => {
             println!("specdev-server {}", env!("CARGO_PKG_VERSION"));
         }
@@ -137,6 +145,16 @@ async fn serve() -> Result<()> {
     let configured = decider.is_some();
     let database = Database::from_env();
     let store_configured = database.configured();
+    // The embedded store opens before anything is served. A directory that
+    // another process holds, or one that cannot be read, stops the server
+    // here with its reason instead of failing every store route later.
+    #[cfg(feature = "embedded")]
+    if let Err(error) = database.open().await {
+        remove_own_socket(&path, bound.inode);
+        // The instance lock goes last, once our socket is gone.
+        drop(bound);
+        return Err(error.into());
+    }
     if configured {
         tracing::info!(model = MODEL, "decider configured");
     } else {

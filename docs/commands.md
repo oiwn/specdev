@@ -52,7 +52,7 @@ specdev events reindex
 specdev service stop
 ```
 
-`service health` prints one line for the server and one for the store. The store line says `connected` with the SurrealDB version and round-trip time, `unconfigured` when the `SURREALDB_*` settings are missing, or `error` with the failure. It exits non-zero unless both are connected; with no server it prints one line naming `specdev service start`. `--format json` returns the same component states, including when the server is absent.
+`service health` prints one line for the server and one for the store. The store line says `connected` with the SurrealDB version and round-trip time, `unconfigured` when there is no store (`SPECDEV_DB_PATH=off`, or a `--no-default-features` server without `SURREALDB_*` settings), or `error` with the failure. It exits non-zero unless both are connected; with no server it prints one line naming `specdev service start`. `--format json` returns the same component states, including when the server is absent.
 
 `stats` takes files or directories inside the project, relative to the current directory (default: the current directory). The server parses and caches the metrics per file; the CLI flags hotspots against `[stats.rust]` in `specdev.toml` and prints them as `name:line`. Hotspots are inspection candidates, not automatic refactoring decisions; they and parse errors never fail the command. The project must be trusted (`specdev init`).
 

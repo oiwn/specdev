@@ -1,9 +1,21 @@
-//! Lazy remote SurrealDB connection. The server owns the credentials; the
-//! CLI only sees health. A failed connection or probe drops the client so
-//! the next request retries.
+//! The task store: a remote SurrealDB, or the embedded SurrealKV engine on
+//! disk (`embedded` builds, when `SURREALDB_HOST` is unset). The server owns
+//! the credentials; the CLI only sees health.
+//!
+//! The remote store connects lazily. A failed connection or probe drops the
+//! client so the next request retries. The embedded store is different: it
+//! opens once, before the socket is served, with the schema applied
+//! (`Database::open`), and is never dropped, since SurrealKV locks its
+//! directory until its engine has wound down and a reopen would fail on this
+//! process's own lock.
 
 use std::future::Future;
+use std::path::Path;
+#[cfg(feature = "embedded")]
+use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "embedded")]
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,6 +25,30 @@ use surrealdb::engine::any::{Any, connect};
 use surrealdb::opt::auth::{Database as DatabaseAuth, Namespace, Root};
 use surrealdb::types::{NotFoundError, QueryError};
 use tokio::sync::{Mutex, Semaphore};
+
+/// The schema files, exactly as `surrealkit sync` applies them to a remote
+/// store. The server applies them itself only to the embedded store it
+/// owns; the tests apply them to their in-memory engines.
+#[cfg(any(test, feature = "embedded"))]
+pub(crate) const PROJECT_SCHEMA: &str =
+    include_str!("../../../database/schema/project.surql");
+#[cfg(any(test, feature = "embedded"))]
+pub(crate) const TASK_SCHEMA: &str =
+    include_str!("../../../database/schema/task.surql");
+#[cfg(any(test, feature = "embedded"))]
+pub(crate) const MAIL_SCHEMA: &str =
+    include_str!("../../../database/schema/mail.surql");
+#[cfg(any(test, feature = "embedded"))]
+pub(crate) const EVENT_SCHEMA: &str =
+    include_str!("../../../database/schema/event.surql");
+
+/// Every schema file, applied when the embedded store opens. The remote
+/// store keeps `surrealkit sync`; the server changes no schema but its own.
+/// Task before mail: a thread's task field names the task table.
+#[cfg(feature = "embedded")]
+static EMBEDDED_SCHEMA: LazyLock<String> = LazyLock::new(|| {
+    format!("{PROJECT_SCHEMA}\n{TASK_SCHEMA}\n{MAIL_SCHEMA}\n{EVENT_SCHEMA}")
+});
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const STORE_ATTEMPTS: usize = 5;
@@ -70,6 +106,9 @@ struct Settings {
     username: String,
     password: String,
     auth_level: AuthLevel,
+    /// The directory of the embedded store; `None` for a remote one.
+    #[cfg(feature = "embedded")]
+    embedded: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,11 +118,49 @@ enum AuthLevel {
     Database,
 }
 
+/// Why the embedded store could not be opened at startup. The server
+/// refuses to start rather than serve without its own store.
+#[cfg(feature = "embedded")]
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(
+        "the embedded store at {} is already open in another process; stop that server, or set SPECDEV_DB_PATH to another directory",
+        .0.display()
+    )]
+    Locked(PathBuf),
+    #[error(
+        "the embedded store at {} did not open within {} s",
+        .0.display(),
+        PROBE_TIMEOUT.as_secs()
+    )]
+    TimedOut(PathBuf),
+    #[error("the embedded store at {} could not be opened: {}", .0.display(), .1)]
+    Failed(PathBuf, String),
+}
+
+#[cfg(feature = "embedded")]
+impl OpenError {
+    /// The failure of opening `path`, naming the one condition a second
+    /// server on the same directory can act on.
+    fn open(path: PathBuf, error: &surrealdb::Error) -> Self {
+        let locked = error_chain(error).any(|error| {
+            error
+                .to_string()
+                .contains("already locked by another process")
+        });
+        if locked {
+            Self::Locked(path)
+        } else {
+            Self::Failed(path, error.to_string())
+        }
+    }
+}
+
 impl Database {
     pub fn from_env() -> Self {
         let configuration = match Settings::from_env() {
             Ok(Some(settings)) => Configuration::Ready(settings),
-            Ok(None) => Configuration::Missing,
+            Ok(None) => Self::default_store(),
             Err(message) => Configuration::Invalid(message),
         };
         Self {
@@ -91,6 +168,58 @@ impl Database {
             client: Arc::new(Mutex::new(None)),
             writes: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// The store no remote settings name: the embedded one where this build
+    /// has it, and none otherwise.
+    #[cfg(not(feature = "embedded"))]
+    fn default_store() -> Configuration {
+        Configuration::Missing
+    }
+
+    #[cfg(feature = "embedded")]
+    fn default_store() -> Configuration {
+        match Settings::embedded_from_env() {
+            Ok(Some(settings)) => Configuration::Ready(settings),
+            Ok(None) => Configuration::Missing,
+            Err(message) => Configuration::Invalid(message),
+        }
+    }
+
+    /// Open the embedded store now and keep it for this process: connect,
+    /// apply the schema, and cache the client. A remote, absent, or invalid
+    /// store is left alone. Runs on a worker thread, whose stack the embedded
+    /// engine needs (see `main`). Calling it again is harmless.
+    #[cfg(feature = "embedded")]
+    pub async fn open(&self) -> Result<(), OpenError> {
+        let settings = match &self.configuration {
+            Configuration::Ready(settings) if settings.embedded.is_some() => {
+                settings.clone()
+            }
+            _ => return Ok(()),
+        };
+        let path = settings
+            .embedded
+            .clone()
+            .expect("an embedded configuration carries its path");
+        let mut cached = self.client.lock().await;
+        if cached.is_some() {
+            return Ok(());
+        }
+        let opening = tokio::spawn(async move { connect_to(&settings).await });
+        let db = match tokio::time::timeout(PROBE_TIMEOUT, opening).await {
+            Ok(Ok(Ok(db))) => db,
+            Ok(Ok(Err(error))) => return Err(OpenError::open(path, &error)),
+            Ok(Err(error)) => {
+                return Err(OpenError::Failed(
+                    path,
+                    format!("the opening task failed: {error}"),
+                ));
+            }
+            Err(_) => return Err(OpenError::TimedOut(path)),
+        };
+        *cached = Some(db);
+        Ok(())
     }
 
     /// A lazy database facade over an already connected in-memory client.
@@ -106,6 +235,8 @@ impl Database {
                 username: String::new(),
                 password: String::new(),
                 auth_level: AuthLevel::Root,
+                #[cfg(feature = "embedded")]
+                embedded: None,
             }),
             client: Arc::new(Mutex::new(Some(client))),
             writes: Arc::new(Semaphore::new(1)),
@@ -251,9 +382,17 @@ impl Database {
         retry_store(&mut operation, client.clone(), "read").await
     }
 
-    /// Drop the cached client; the next operation reconnects.
+    /// Drop the cached client; the next operation reconnects. Never the
+    /// embedded store: SurrealKV keeps its directory locked until its engine
+    /// has wound down, which a dropped client does only on a background
+    /// task, so a reopen at once fails on this process's own lock and every
+    /// later operation with it. A store error there is a failed operation,
+    /// not a dead connection.
     pub async fn disconnect(&self) {
-        *self.client.lock().await = None;
+        let mut cached = self.client.lock().await;
+        if let Configuration::Ready(settings) = &self.configuration {
+            forget(&mut cached, settings);
+        }
     }
 
     /// A database for the cloud tests, which run only when `SURREALDB_HOST`
@@ -324,13 +463,13 @@ impl Database {
                 }
             }
             Ok(Err(error)) => {
-                *cached = None;
+                forget(&mut cached, settings);
                 StoreHealth::Error {
                     message: redact_error(&error.to_string(), settings),
                 }
             }
             Err(_) => {
-                *cached = None;
+                forget(&mut cached, settings);
                 StoreHealth::Error {
                     message: format!(
                         "database did not answer within {} s",
@@ -339,6 +478,13 @@ impl Database {
                 }
             }
         }
+    }
+}
+
+/// Clear a cached client that failed, unless the store must stay open.
+fn forget(cached: &mut Option<Surreal<Any>>, settings: &Settings) {
+    if settings.embedded_path().is_none() {
+        *cached = None;
     }
 }
 
@@ -452,7 +598,7 @@ fn jitter_ms(span: u64) -> u64 {
 impl Settings {
     fn identity(&self) -> StoreIdentity {
         StoreIdentity {
-            endpoint: sanitize_endpoint(&self.host),
+            endpoint: self.endpoint(),
             namespace: self.namespace.clone(),
             database: self.database.clone(),
             auth_level: match self.auth_level {
@@ -460,6 +606,29 @@ impl Settings {
                 AuthLevel::Namespace => StoreAuthLevel::Namespace,
                 AuthLevel::Database => StoreAuthLevel::Database,
             },
+        }
+    }
+
+    /// The directory of the embedded store, when this setting is one.
+    #[cfg(feature = "embedded")]
+    fn embedded_path(&self) -> Option<&Path> {
+        self.embedded.as_deref()
+    }
+
+    #[cfg(not(feature = "embedded"))]
+    fn embedded_path(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Where the store lives, as the CLI shows it: a remote endpoint
+    /// without its credentials, path, or query; an embedded store's whole
+    /// address, since a local directory is no secret and is what an
+    /// operator needs to see.
+    fn endpoint(&self) -> String {
+        if self.embedded_path().is_some() {
+            self.host.clone()
+        } else {
+            sanitize_endpoint(&self.host)
         }
     }
 
@@ -525,11 +694,63 @@ impl Settings {
             username,
             password,
             auth_level,
+            #[cfg(feature = "embedded")]
+            embedded: None,
+        }))
+    }
+
+    /// The embedded store, where no remote one is named. A set
+    /// `SURREALDB_HOST` asks for a remote store, complete or not, so an
+    /// incomplete remote configuration stays unconfigured as it always was
+    /// instead of quietly writing tasks to a local directory.
+    #[cfg(feature = "embedded")]
+    fn embedded_from_env() -> Result<Option<Self>, String> {
+        Self::embedded_at(
+            std::env::var("SURREALDB_HOST").ok().as_deref(),
+            std::env::var_os("SPECDEV_DB_PATH"),
+        )
+    }
+
+    /// The embedded store at `SPECDEV_DB_PATH` (default `db` in the specdev
+    /// home, so a relocated home keeps its own store). `off` asks for no
+    /// store at all. The path must be absolute: the server's working
+    /// directory is no place to guess one from.
+    #[cfg(feature = "embedded")]
+    fn embedded_at(
+        host: Option<&str>,
+        db_path: Option<std::ffi::OsString>,
+    ) -> Result<Option<Self>, String> {
+        if host.is_some_and(|host| !host.trim().is_empty()) {
+            return Ok(None);
+        }
+        let path = match db_path {
+            Some(path) if path == "off" => return Ok(None),
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => specdev_api::paths::home().join("db"),
+        };
+        if !path.is_absolute() {
+            return Err(format!(
+                "SPECDEV_DB_PATH must be an absolute path; got {}",
+                path.display()
+            ));
+        }
+        Ok(Some(Self {
+            host: format!("surrealkv://{}", path.display()),
+            namespace: "specdev".into(),
+            database: "specdev".into(),
+            username: String::new(),
+            password: String::new(),
+            auth_level: AuthLevel::Root,
+            embedded: Some(path),
         }))
     }
 }
 
 async fn connect_to(settings: &Settings) -> surrealdb::Result<Surreal<Any>> {
+    #[cfg(feature = "embedded")]
+    if let Some(path) = settings.embedded_path() {
+        return connect_embedded(settings, path).await;
+    }
     let db = connect(&settings.host).await?;
     match settings.auth_level {
         AuthLevel::Root => {
@@ -563,6 +784,30 @@ async fn connect_to(settings: &Settings) -> surrealdb::Result<Surreal<Any>> {
     Ok(db)
 }
 
+/// Open the embedded store. A local engine starts with authentication
+/// disabled, so there is no sign-in; its directory is this user's alone. The
+/// schema is applied on every open, since the store outlives schema changes
+/// and every `DEFINE` in it uses `OVERWRITE`.
+#[cfg(feature = "embedded")]
+async fn connect_embedded(
+    settings: &Settings,
+    path: &Path,
+) -> surrealdb::Result<Surreal<Any>> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let db = connect(&settings.host).await?;
+    db.use_ns(&settings.namespace)
+        .use_db(&settings.database)
+        .await?;
+    db.query(&*EMBEDDED_SCHEMA).await?.check()?;
+    tracing::info!(path = %path.display(), "embedded store opened and schema applied");
+    Ok(db)
+}
+
 /// Keep only the URL scheme and authority, and remove any user info. The
 /// connection settings still require `ws://` or `wss://`, but accepting a bare
 /// host here keeps this sanitizer safe for every value it may be given.
@@ -584,7 +829,7 @@ fn sanitize_endpoint(host: &str) -> String {
 }
 
 fn redact_error(message: &str, settings: &Settings) -> String {
-    let endpoint = sanitize_endpoint(&settings.host);
+    let endpoint = settings.endpoint();
     let message = message.replace(&settings.host, &endpoint);
     let mut secrets = [settings.username.as_str(), settings.password.as_str()];
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
@@ -897,6 +1142,55 @@ mod tests {
                 "{host}"
             );
         }
+    }
+
+    /// Where the embedded store lives and what it reports: `db` in the home
+    /// by default, `SPECDEV_DB_PATH` elsewhere, none at all for `off`, and
+    /// never in place of a remote host that is set.
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn the_embedded_store_follows_the_home_unless_moved_or_turned_off() {
+        let at = |db_path: &str| Settings::embedded_at(None, Some(db_path.into()));
+        let default = Settings::embedded_at(None, None).unwrap().unwrap();
+        assert_eq!(
+            default.embedded.as_deref(),
+            Some(specdev_api::paths::home().join("db").as_path())
+        );
+        // An empty value is an unset one.
+        assert_eq!(
+            at("").unwrap().unwrap().host,
+            format!(
+                "surrealkv://{}",
+                specdev_api::paths::home().join("db").display()
+            )
+        );
+
+        let moved = at("/srv/specdev-db").unwrap().unwrap();
+        assert_eq!(
+            moved.embedded.as_deref(),
+            Some(Path::new("/srv/specdev-db"))
+        );
+        assert_eq!(moved.host, "surrealkv:///srv/specdev-db");
+        let identity = moved.identity();
+        assert_eq!(identity.endpoint, "surrealkv:///srv/specdev-db");
+        assert_eq!(
+            (identity.namespace.as_str(), identity.database.as_str()),
+            ("specdev", "specdev")
+        );
+        assert_eq!(identity.auth_level, StoreAuthLevel::Root);
+
+        assert!(matches!(at("off"), Ok(None)));
+        assert!(matches!(
+            Settings::embedded_at(
+                Some("ws://db.example:8000"),
+                Some("/srv/db".into())
+            ),
+            Ok(None)
+        ));
+        let error = at("db")
+            .err()
+            .expect("a relative SPECDEV_DB_PATH is refused");
+        assert!(error.contains("absolute"), "{error}");
     }
 
     #[tokio::test]

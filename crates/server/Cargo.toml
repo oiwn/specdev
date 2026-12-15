@@ -10,8 +10,11 @@ keywords = ["specs", "agent", "code-metrics", "local-server"]
 categories = ["command-line-utilities", "development-tools"]
 
 [features]
-default = ["decide"]
+default = ["decide", "embedded"]
 decide = []
+# The embedded SurrealKV store, the default when no SURREALDB_HOST is set.
+# Without it the server only has the remote store, and the build stays small.
+embedded = ["surrealdb/kv-surrealkv"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

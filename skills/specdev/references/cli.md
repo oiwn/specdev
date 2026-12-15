@@ -5,7 +5,7 @@ Every command and flag of the `specdev` CLI, for agents. `SKILL.md` says when to
 ## Conventions
 
 - Run every command from the project root (the directory holding `specs/` and `specdev.toml`). Tasks and the caller's project identity use that root's trusted slug; mail addresses qualify names with a project slug.
-- Stored tasks, projects, and mail need a running `specdev-server` and a configured SurrealDB store. Start the server with `specdev service start`; apply the schema as described in `docs/server.md`.
+- Stored tasks, projects, and mail need a running `specdev-server`. Start it with `specdev service start`. By default it keeps them in an embedded store in `~/.specdev/db`; a remote SurrealDB is the advanced setup in `docs/server.md`.
 - `--format text|json|toon` works on every command; default `text`. Use `json` or `toon` when you parse the output. `init`, `skill`, and `tui` accept only `text`.
 - Exit codes: `0` success; `1` error, refusal, or `check`/`fmt --check` failure. Errors go to stderr as `error: …`.
 - Task ids are four lowercase base32 characters (`a-z2-7`), such as `k7f3`, unique within one project. Every task command accepts an id or the task's project-scoped slug. Task slugs are 5–40 lowercase letters and digits with single hyphens between nonempty parts, such as `sync-pi-store`; choose 2–4 words describing the work, not its number. Project slugs are 1–32 lowercase letters, digits, or hyphens, without edge hyphens. Mail ids are `t` or `m` plus five base32 characters.

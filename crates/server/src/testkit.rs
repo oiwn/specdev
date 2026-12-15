@@ -7,21 +7,10 @@ use std::future::Future;
 use surrealdb::Surreal;
 use surrealdb::engine::any::{Any, connect};
 
-/// The mail schema, exactly as `surrealkit sync` applies it.
-pub(crate) const MAIL_SCHEMA: &str =
-    include_str!("../../../database/schema/mail.surql");
-
-/// The project schema, exactly as `surrealkit sync` applies it.
-pub(crate) const PROJECT_SCHEMA: &str =
-    include_str!("../../../database/schema/project.surql");
-
-/// The task schema, exactly as `surrealkit sync` applies it.
-pub(crate) const TASK_SCHEMA: &str =
-    include_str!("../../../database/schema/task.surql");
-
-/// The event schema, exactly as `surrealkit sync` applies it.
-pub(crate) const EVENT_SCHEMA: &str =
-    include_str!("../../../database/schema/event.surql");
+/// The schema files, shared with the embedded store's startup.
+pub(crate) use crate::database::{
+    EVENT_SCHEMA, MAIL_SCHEMA, PROJECT_SCHEMA, TASK_SCHEMA,
+};
 
 /// A fresh SurrealDB in memory, with `schema` applied.
 pub(crate) async fn memory_db(schema: &str) -> Surreal<Any> {

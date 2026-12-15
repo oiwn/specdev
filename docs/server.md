@@ -1,12 +1,15 @@
 # Local server
 
-`specdev-server` serves the `specdev` CLI over HTTP + JSON on a Unix socket that only your user can open. Stored tasks, projects, and agent mail require it; the same service also provides Rust code stats, parsed with syn and cached per file, decisions from the hosted Jev model on OpenRouter with the API key held only by the server, and health for the remote SurrealDB store.
+`specdev-server` serves the `specdev` CLI over HTTP + JSON on a Unix socket that only your user can open. Stored tasks, projects, and agent mail require it; the same service also provides Rust code stats, parsed with syn and cached per file, decisions from the hosted Jev model on OpenRouter with the API key held only by the server, and health for the task store.
 
 ## Install and start
 
 ```sh
 # or, from a checkout: cargo install --path crates/server
 cargo install specdev-server
+
+# advanced: a small server for a remote SurrealDB only (see Task store)
+cargo install specdev-server --no-default-features
 
 # or ~/.specdev/.env for every project
 printf 'OPENROUTER_API_KEY=...\n' > .env
@@ -37,11 +40,17 @@ Decision support is **experimental**. Results are probabilities and confidence, 
 
 ## Task store
 
-The store is a remote SurrealDB v4 instance reached over `ws://` or `wss://`; there is no embedded engine. The server reads `SURREALDB_HOST`, `SURREALDB_NAMESPACE`, `SURREALDB_NAME`, `SURREALDB_USER`, and `SURREALDB_PASSWORD` from the environment files above. `SURREALDB_AUTH_LEVEL` selects `root` (the default), `namespace`, or `database` sign-in. The namespace and database are selected after sign-in.
+By default the store is embedded: SurrealDB v4 running inside the server on SurrealKV, in `~/.specdev/db` (`$SPECDEV_HOME/db`), created with mode 0700. There is nothing to set up: the server opens it at startup and applies the schema from `database/schema/*.surql`, which is built into the binary. `SPECDEV_DB_PATH` moves it to another absolute directory; `SPECDEV_DB_PATH=off` runs the server without a store. Only one server can open the directory: a second one exits at startup and says the store is already open in another process.
 
-The connection is lazy: startup does not contact SurrealDB, and the first store operation connects. A failed connection, sign-in, selection, or probe drops the client so the next operation retries. Missing settings report `unconfigured`; they never stop the server. The server never applies schema changes; those are applied separately with SurrealKit.
+The embedded engine has a cost: a clean release build of the server takes several minutes instead of about one, and the binary is about 53 MB instead of 7 MB. Numbers: `specs/research/embedded-store.md`.
 
-### Schema
+### Remote store (advanced)
+
+When `SURREALDB_HOST` is set, the server uses a remote SurrealDB v4 instance instead, reached over `ws://` or `wss://`. Every build can do this; `cargo install specdev-server --no-default-features` builds a server that can only do this, without the embedded engine, which builds fast and stays small. The server reads `SURREALDB_HOST`, `SURREALDB_NAMESPACE`, `SURREALDB_NAME`, `SURREALDB_USER`, and `SURREALDB_PASSWORD` from the environment files above. `SURREALDB_AUTH_LEVEL` selects `root` (the default), `namespace`, or `database` sign-in. The namespace and database are selected after sign-in.
+
+The connection is lazy: startup does not contact SurrealDB, and the first store operation connects. A failed connection, sign-in, selection, or probe drops the client so the next operation retries. Without `SURREALDB_HOST`, a `--no-default-features` build reports the store as `unconfigured`; that never stops the server. The server never applies schema changes to a remote store; those are applied separately with SurrealKit.
+
+### Schema (remote store)
 
 The schema lives in `database/schema/*.surql` at the repository root, SurrealKit's default layout, and is applied with the SurrealKit CLI. Run it from the repository root: it reads the same `SURREALDB_*` settings, from `.env` in the current directory or from the environment.
 
@@ -244,7 +253,8 @@ An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. That deadline is th
 ## Settings
 
 - `OPENROUTER_API_KEY`: hosted Jev key. `.env` in the server's working directory and `~/.specdev/.env` are loaded at startup; a variable already in the environment wins.
-- `SURREALDB_HOST`: remote SurrealDB `ws://` or `wss://` endpoint.
+- `SPECDEV_DB_PATH`: the embedded store's directory, an absolute path, default `$SPECDEV_HOME/db`; `off` runs without a store. Not in `--no-default-features` builds.
+- `SURREALDB_HOST`: remote SurrealDB `ws://` or `wss://` endpoint; when set, it replaces the embedded store.
 - `SURREALDB_NAMESPACE`, `SURREALDB_NAME`: namespace and database selected after sign-in.
 - `SURREALDB_USER`, `SURREALDB_PASSWORD`: sign-in credentials, held only by the server.
 - `SURREALDB_AUTH_LEVEL`: `root` (default), `namespace`, or `database`.

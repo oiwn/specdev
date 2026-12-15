@@ -64,7 +64,7 @@ Tracks are the lighter way to run longer work: the agent works the current unit,
 
 **`specdev`** works on local files without a server or a key. The bundled skill teaches agents how to work with those specs and tasks.
 
-**`specdev-server`** runs separately. It computes per-function Rust code stats (complexity, nesting, length), cached per file, and sends decisions to hosted Jev on OpenRouter. The CLI talks to it over HTTP + JSON on a Unix socket that only your user can open; there is no network port. The server holds the API key from `.env` in the directory where `specdev service start` runs; nothing downloads and there is no `prepare` step. Without a key, code stats still work and `decide` answers `decider_unconfigured`.
+**`specdev-server`** runs separately. It computes per-function Rust code stats (complexity, nesting, length), cached per file, and sends decisions to hosted Jev on OpenRouter. The CLI talks to it over HTTP + JSON on a Unix socket that only your user can open; there is no network port. The server holds the API key from `.env` in the directory where `specdev service start` runs; nothing downloads and there is no `prepare` step. Without a key, code stats still work and `decide` answers `decider_unconfigured`. Stored tasks, projects, and mail live in an embedded SurrealDB store in `~/.specdev/db`, with nothing to set up; a remote SurrealDB is the advanced setup, and `cargo install specdev-server --no-default-features` builds the small server for it.
 
 Jev decisions are **experimental** and advisory only: results include probabilities and confidence, never approve or change a task, and we are still finding where they fit into the workflow.
 
