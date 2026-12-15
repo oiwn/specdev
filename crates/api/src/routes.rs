@@ -17,7 +17,9 @@
 //! - `POST /shutdown` → [`Shutdown`]: the server stops gracefully
 //! - `POST /events/reindex` → [`Reindex`]: rebuilds the event table
 //!   from the JSONL files; needs no header
-//! - `GET /export` → [`Export`](crate::export::Export), optionally `?all=true`
+//! - `GET /export` → [`Export`](crate::export::Export): the trusted root's
+//!   project, or every project with `?all=true`, or one stored project with
+//!   `?project=<slug>`
 //! - `POST /import` [`ImportRequest`](crate::export::ImportRequest) →
 //!   [`ImportResponse`](crate::export::ImportResponse)
 //! - the task routes ([`TASKS`] and the constants after it): stored tasks,
@@ -52,8 +54,9 @@ pub const CODE_STATS: &str = "/code/stats";
 pub const SHUTDOWN: &str = "/shutdown";
 /// `POST`: rebuild the event table from the JSONL files in `~/.specdev/logs/`.
 pub const EVENTS_REINDEX: &str = "/events/reindex";
-/// `GET`: a portable store backup. Without `?all=true`, only the trusted
-/// root's project is included.
+/// `GET`: a portable store backup. By default only the trusted root's
+/// project is included; `?all=true` takes every project and
+/// `?project=<slug>` one stored project by name.
 pub const EXPORT: &str = "/export";
 /// `POST`: restore an [`Export`](crate::export::Export), with optional
 /// `dry_run` and `replace` controls.

@@ -220,16 +220,23 @@ enum ServiceCommands {
     Health,
     /// Back up projects as portable JSON
     ///
-    /// Exports the caller's project, or every project with --all.
+    /// Exports the caller's project, every project with --all, or one
+    /// stored project with --project.
     Export {
         /// Include every stored project instead of only the caller's
         #[arg(long)]
         all: bool,
+        /// Export this stored project instead of the caller's
+        #[arg(long, value_name = "SLUG", conflicts_with = "all")]
+        project: Option<String>,
         /// Write the backup atomically to this file instead of stdout
         #[arg(short = 'o', long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
     /// Import a portable JSON backup from a file, or stdin with `-`
+    ///
+    /// A project the store already has is kept as it is and only its rows
+    /// are imported, unless --replace is given.
     Import {
         /// Export file, or `-` for stdin
         file: PathBuf,
@@ -341,8 +348,12 @@ fn main() {
             ServiceCommands::Stop => service::stop(format),
             ServiceCommands::Status => service::status(format),
             ServiceCommands::Health => service::health(format),
-            ServiceCommands::Export { all, output } => {
-                service::export(all, output.as_deref(), format)
+            ServiceCommands::Export {
+                all,
+                project,
+                output,
+            } => {
+                service::export(all, project.as_deref(), output.as_deref(), format)
             }
             ServiceCommands::Import {
                 file,
@@ -553,24 +564,38 @@ mod tests {
 
     #[test]
     fn parses_service_export() {
-        assert_eq!(
-            cli(&["service", "export"]).unwrap(),
+        let export = |args: &[&str]| match cli(args).unwrap() {
             Commands::Service {
-                command: ServiceCommands::Export {
-                    all: false,
-                    output: None,
-                }
+                command: command @ ServiceCommands::Export { .. },
+            } => command,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            export(&["service", "export"]),
+            ServiceCommands::Export {
+                all: false,
+                project: None,
+                output: None,
             }
         );
         assert_eq!(
-            cli(&["service", "export", "--all", "-o", "backup.json"]).unwrap(),
-            Commands::Service {
-                command: ServiceCommands::Export {
-                    all: true,
-                    output: Some("backup.json".into()),
-                }
+            export(&["service", "export", "--all", "-o", "backup.json"]),
+            ServiceCommands::Export {
+                all: true,
+                project: None,
+                output: Some("backup.json".into()),
             }
         );
+        assert_eq!(
+            export(&["service", "export", "--project", "beta"]),
+            ServiceCommands::Export {
+                all: false,
+                project: Some("beta".into()),
+                output: None,
+            }
+        );
+        // Every project and one named project are different scopes.
+        assert!(cli(&["service", "export", "--all", "--project", "beta"]).is_err());
     }
 
     #[test]

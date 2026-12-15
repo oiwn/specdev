@@ -1997,6 +1997,55 @@ fn service_export_writes_json_to_stdout_or_an_atomic_file() {
 }
 
 #[test]
+fn service_export_names_one_project_and_refuses_bad_scopes_before_the_server() {
+    let tmp = TempDir::new().unwrap();
+    // Only the second project of the usual document, as `--project beta` asks.
+    let document = transfer_document();
+    let beta = serde_json::json!({
+        "format": 1,
+        "exported_at": 2,
+        "projects": [document["projects"][1]]
+    });
+    let served = serde_json::to_string_pretty(&beta).unwrap();
+    let (socket, server) = fake_server(tmp.path(), vec![("200 OK", served)]);
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "export", "--project", "beta"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out).unwrap(),
+        beta
+    );
+    let requests = server.join().unwrap();
+    assert!(
+        requests[0].starts_with("GET /export?project=beta HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+
+    // Every project and one named project are different scopes, and a slug
+    // is checked here: both fail while the server's socket points at
+    // nothing, so no request was made. (A value that starts with `-` has
+    // to be spelled `--project=<slug>`; apart from that, clap refuses it.)
+    let (_, err, code) = run(
+        tmp.path(),
+        &["service", "export", "--all", "--project", "beta"],
+    );
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("cannot be used with"), "{err}");
+    for slug in ["", "Bad", "-beta", "beta-", "beta two", "beta&all=true"] {
+        let flag = format!("--project={slug}");
+        let (_, err, code) = run(tmp.path(), &["service", "export", &flag]);
+        assert_eq!(code, 1, "{slug:?}: {err}");
+        assert!(err.contains("invalid project slug"), "{slug:?}: {err}");
+        assert!(!err.contains("not running"), "{slug:?}: {err}");
+    }
+}
+
+#[test]
 fn service_import_round_trips_an_export_file_and_renders_the_reply() {
     let tmp = TempDir::new().unwrap();
     let document = transfer_document();
@@ -2084,6 +2133,40 @@ fn service_import_reads_stdin_and_passes_dry_run_and_replace() {
     assert_eq!(body["export"], document);
     assert_eq!(body["dry_run"], true);
     assert_eq!(body["replace"], true);
+}
+
+/// A project the store already had is kept; the server's reply says so and
+/// the text line repeats it after the counts.
+#[test]
+fn service_import_text_says_when_an_existing_project_was_kept() {
+    let tmp = TempDir::new().unwrap();
+    let backup = tmp.path().join("backup.json");
+    fs::write(&backup, transfer_document().to_string()).unwrap();
+    let reply = serde_json::json!({
+        "projects": [{
+            "project": "alpha",
+            "counts": {
+                "project": 0, "task": 2, "task_event": 1,
+                "task_link": 1, "thread": 1, "message": 1, "cursor": 1
+            },
+            "written": true,
+            "project_kept": true
+        }]
+    })
+    .to_string();
+    let (socket, server) = fake_server(tmp.path(), vec![("200 OK", reply)]);
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["service", "import", backup.to_str().unwrap()],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "alpha: 2 tasks, 1 event, 1 link, 1 thread, 1 message, 1 cursor written; existing project kept"
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
 }
 
 #[test]

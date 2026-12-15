@@ -490,28 +490,66 @@ fn task_identity(
     Ok((known_project(app, headers)?, task_actor(headers)?))
 }
 
-/// `GET /export` includes every project only for `?all=true`. The closed
-/// query vocabulary catches a typo that would otherwise widen a backup.
-fn export_all_param(query: Option<&str>) -> Result<bool, ApiError> {
+/// The scope `GET /export` asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum ExportScope {
+    /// The trusted caller's project.
+    Caller,
+    /// `?all=true`: every stored project.
+    All,
+    /// `?project=<slug>`: one stored project, whichever project the caller
+    /// is.
+    Project(String),
+}
+
+/// The scope `GET /export` names: the caller's project by default, every
+/// project only for `?all=true`, or one project for `?project=<slug>`. The
+/// closed query vocabulary catches a typo that would otherwise widen a
+/// backup; the two selectors are refused together rather than resolved one
+/// way or the other.
+fn export_query(query: Option<&str>) -> Result<ExportScope, ApiError> {
     let mut all = None;
+    let mut project = None;
     for (name, value) in query_pairs(query)? {
-        if name != "all" {
-            return Err(bad_query(format!(
-                "unknown query parameter `{name}`; export takes `all` only"
-            )));
-        }
-        if all.is_some() {
-            return Err(bad_query("`all` is given more than once"));
-        }
-        all = Some(match value.as_str() {
-            "true" => true,
-            "false" => false,
-            _ => {
-                return Err(bad_query("`all` must be `true` or `false`"));
+        match name.as_str() {
+            "all" => {
+                if all.is_some() {
+                    return Err(bad_query("`all` is given more than once"));
+                }
+                all = Some(match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(bad_query("`all` must be `true` or `false`"));
+                    }
+                });
             }
-        });
+            "project" => {
+                if project.is_some() {
+                    return Err(bad_query("`project` is given more than once"));
+                }
+                project = Some(value);
+            }
+            _ => {
+                return Err(bad_query(format!(
+                    "unknown query parameter `{name}`; export takes `all` and `project` only"
+                )));
+            }
+        }
     }
-    Ok(all.unwrap_or(false))
+    match (project, all) {
+        (Some(_), Some(true)) => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code::INVALID,
+            "`project` and `all=true` name different scopes; pass one of them",
+        )),
+        (Some(slug), _) => Ok(ExportScope::Project(slug)),
+        (None, all) => Ok(if all.unwrap_or(false) {
+            ExportScope::All
+        } else {
+            ExportScope::Caller
+        }),
+    }
 }
 
 /// `?fields=a,b` on a task read. Unknown query parameters are refused rather
@@ -860,15 +898,19 @@ async fn rename_project(
 }
 
 /// `GET /export`: the caller's project by default, every project only when
-/// the trusted caller explicitly asks for `?all=true`.
+/// the trusted caller explicitly asks for `?all=true`, or the one stored
+/// project that `?project=<slug>` names.
 async fn export_route(
     State(app): State<App>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Result<Json<Export>, ApiError> {
     let project = known_project(&app, &headers)?;
-    let all = export_all_param(uri.query())?;
-    export_scope(&app, &project.id, all).await
+    match export_query(uri.query())? {
+        ExportScope::Caller => export_scope(&app, &project.id, false).await,
+        ExportScope::All => export_scope(&app, &project.id, true).await,
+        ExportScope::Project(slug) => export_project(&app, &slug).await,
+    }
 }
 
 /// The route operation once identity is resolved. Keeping this separate lets
@@ -882,6 +924,16 @@ async fn export_scope(
     Ok(Json(
         export_store(&app.database, (!all).then_some(project)).await?,
     ))
+}
+
+/// `?project=<slug>`: a pure read of one stored project. The slug is checked
+/// before the store is named, and the record must exist: an unknown project
+/// is 404, never an empty export. Nothing is created, neither the named
+/// project nor the caller's: a backup is no reason for a record.
+async fn export_project(app: &App, slug: &str) -> Result<Json<Export>, ApiError> {
+    check_slug(slug)?;
+    app.projects.get(slug).await?;
+    Ok(Json(export_store(&app.database, Some(slug)).await?))
 }
 
 /// `POST /import`: restore a portable backup. Identity is required, but the
@@ -2312,21 +2364,91 @@ mod tests {
         });
     }
 
+    /// `?project=<slug>` reads that one stored project, whichever project
+    /// the caller is, and is a pure read: an unknown project is 404 and
+    /// stays missing, an invalid slug is refused before the store.
+    #[test]
+    fn a_named_export_is_that_project_alone_and_creates_nothing() {
+        scenario(async {
+            let (app, _) = memory_app_and_db().await;
+            app.projects.ensure("caller", "Caller").await.unwrap();
+            app.projects.ensure("other", "Other").await.unwrap();
+            app.tasks
+                .create("caller", "orch", task_new("Caller task", "api"))
+                .await
+                .unwrap();
+            app.tasks
+                .create("other", "orch", task_new("Other task", "api"))
+                .await
+                .unwrap();
+            let named = export_project(&app, "other").await.unwrap().0;
+            let only = named.projects.as_slice();
+            assert_eq!(only.len(), 1);
+            assert_eq!(only[0].project.slug, "other");
+            assert_eq!(only[0].tasks.len(), 1);
+            assert_eq!(only[0].tasks[0].task.title, "Other task");
+
+            let error = export_project(&app, "missing").await.unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::NOT_FOUND, code::NOT_FOUND)
+            );
+            assert!(error.message.contains("missing"), "{}", error.message);
+            let stored: Vec<String> = app
+                .projects
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|project| project.slug)
+                .collect();
+            assert_eq!(
+                stored,
+                ["caller", "other"],
+                "asking for a project must not create it"
+            );
+
+            let error = export_project(&app, "Not_Slug").await.unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+        });
+    }
+
     #[test]
     fn export_query_is_closed_and_defaults_to_the_callers_project() {
-        assert!(!export_all_param(None).unwrap());
-        assert!(!export_all_param(Some("all=false")).unwrap());
-        assert!(export_all_param(Some("all=true")).unwrap());
+        assert_eq!(export_query(None).unwrap(), ExportScope::Caller);
+        assert_eq!(
+            export_query(Some("all=false")).unwrap(),
+            ExportScope::Caller
+        );
+        assert_eq!(export_query(Some("all=true")).unwrap(), ExportScope::All);
+        for query in ["project=beta", "project=beta&all=false", "project=be%74a"] {
+            assert_eq!(
+                export_query(Some(query)).unwrap(),
+                ExportScope::Project("beta".into()),
+                "{query}"
+            );
+        }
         for query in [
             "all",
             "all=yes",
             "all=1",
             "all=true&all=false",
             "projects=all",
+            "project",
+            "project=alpha&project=beta",
         ] {
-            let error = export_all_param(Some(query)).unwrap_err();
+            let error = export_query(Some(query)).unwrap_err();
             assert_eq!(error.status, StatusCode::BAD_REQUEST, "{query}");
         }
+        // Two scopes in one request are refused, not resolved one way.
+        let error = export_query(Some("project=beta&all=true")).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+        );
     }
 
     #[test]

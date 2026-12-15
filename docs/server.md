@@ -75,13 +75,22 @@ The endpoint never includes credentials, a path, or a query. Without a decider k
 
 ### Export and import
 
-`specdev service export` writes a portable JSON backup of the caller's project; `--all` includes every stored project. Without `-o <FILE>` the document goes to stdout, pretty-printed with a trailing newline. With `-o`, the file is replaced atomically and text output is a one-line count summary. `--format json` always prints the document itself; `--format toon` emits the document in TOON.
+`specdev service export` writes a portable JSON backup of the caller's project; `--all` includes every stored project, and `--project <SLUG>` takes one stored project by name instead of the caller's, from any trusted project. The two flags cannot be combined; an invalid slug is refused before any request, an unknown project is 404, and nothing is created by asking. Without `-o <FILE>` the document goes to stdout, pretty-printed with a trailing newline. With `-o`, the file is replaced atomically and text output is a one-line count summary. `--format json` always prints the document itself; `--format toon` emits the document in TOON.
 
 The file contains the format version and export watermark, plus each project's metadata, tasks, task events, task links, mail threads, messages, and read cursors. Task, event, and cursor record keys, thread and message ids, and task-link endpoints are preserved so an import can recreate the rows and their links exactly. It does not contain call-log JSONL files, code-stat caches, or trusted filesystem roots, and it includes message bodies, so keep it private.
 
-`specdev service import <FILE|->` reads a backup from a file or stdin (`-`) and sends it to the new store. `--dry-run` validates the whole restore and reports counts without writing; `--replace` overwrites records with the same keys. Without `--replace`, a clash refuses the import and names the first existing key. Text output has one line per project; `--format json` prints the server's reply. Both transfer commands allow ten minutes for the server to answer.
+`specdev service import <FILE|->` reads a backup from a file or stdin (`-`) and sends it to the new store. `--dry-run` validates the whole restore and reports counts without writing; `--replace` overwrites records with the same keys, a project's metadata included. Without `--replace`, a project the store already has is kept as it is and only its rows are imported, beside the tasks, events, links, and mail already there; the result says `existing project kept`. Any other clash refuses the import and names the first existing key, and nothing is written: a task, event, link, thread, message, or cursor key already present, or a short id or slug that another task of the project uses. Text output has one line per project; `--format json` prints the server's reply. Both transfer commands allow ten minutes for the server to answer.
 
-To move a store, for example from SurrealDB Cloud to a Raspberry Pi:
+To move one project's tasks to another machine, export it by name and import the file there. If the other machine already has the project, with a task made there, that record is kept and gains the imported rows:
+
+```sh
+specdev service export --project alpha -o alpha-export.json
+
+# On the other machine, with its server running:
+specdev service import alpha-export.json
+```
+
+To move a whole store, for example from SurrealDB Cloud to a Raspberry Pi:
 
 ```sh
 specdev service export --all -o store-export.json
@@ -216,8 +225,8 @@ Routes:
 - `POST /tasks/{id}/link` `{"version", "to", "kind", "remove"?}`: adds or removes a directed link and returns the source task at its new version. Versioned task writes return 409 `conflict` with the current version on a stale write.
 - `POST /tasks/{id}/comment` `{"kind", "body"}` returns the timeline event; `GET /tasks/{id}/events` returns `{"events"}`, oldest first.
 - `POST /events/reindex`: rebuilds the `event` table from the JSONL files and returns the counts loaded, skipped and failed.
-- `GET /export[?all=true]`: a portable backup of the trusted caller's project, or every stored project with `all=true`.
-- `POST /import` `{"export", "dry_run"?, "replace"?}`: validates and restores a backup, returning per-project counts and whether rows were written.
+- `GET /export[?all=true | ?project=<slug>]`: a portable backup of the trusted caller's project, every stored project with `all=true`, or the one stored project that `project` names. The two scopes together or an invalid slug are 422, an unknown project is 404, and asking creates no record.
+- `POST /import` `{"export", "dry_run"?, "replace"?}`: validates and restores a backup, returning per-project counts, whether rows were written, and `project_kept` when a project the store already had was kept as it is.
 
 Check it by hand with curl:
 

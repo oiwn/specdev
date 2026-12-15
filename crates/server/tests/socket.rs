@@ -410,6 +410,121 @@ fn export_and_import_work_against_the_embedded_store() {
     assert_eq!((status, restored), (200, backup));
 }
 
+/// `GET /export?project=<slug>` exports one stored project at the request
+/// of any trusted root, and only it: a backup of the second project
+/// restores into a fresh embedded server and exports again identically, and
+/// into one that already has the project, where it is kept and the backup's
+/// rows join the task made there. An invalid slug, the two scopes together,
+/// and a missing project are refused, and nothing is created by asking, not
+/// even for the asking root.
+#[cfg(feature = "embedded")]
+#[test]
+fn a_named_export_round_trips_into_a_fresh_embedded_store() {
+    let source_home = tempfile::TempDir::new().unwrap();
+    let target_home = tempfile::TempDir::new().unwrap();
+    let source_data = tempfile::TempDir::new().unwrap();
+    let target_data = tempfile::TempDir::new().unwrap();
+    let roots = trusted_projects(source_home.path(), &["alpha", "beta", "gamma"]);
+    let target_root = trusted_project(target_home.path());
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let source = embedded(source_home.path(), source_data.path());
+
+    for (root, slug) in [(&roots[0], "alpha"), (&roots[1], "beta")] {
+        let new = format!(
+            r#"{{"title":"Task of {slug}","slug":"{slug}-task","kind":"feature"}}"#
+        );
+        let (status, _, task) =
+            source.call("POST", "/tasks", &for_root(root), &new);
+        assert_eq!(status, 200, "{task}");
+    }
+
+    // From alpha's root: beta alone, neither the caller's nor the store.
+    let (status, backup) = source.get("/export?project=beta", &for_root(&roots[0]));
+    assert_eq!(status, 200, "{backup}");
+    let projects = backup["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1, "{backup}");
+    assert_eq!(projects[0]["project"]["slug"], "beta");
+    assert_eq!(projects[0]["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(projects[0]["tasks"][0]["project"], "beta");
+
+    let (status, reply) =
+        source.get("/export?project=Not_Slug", &for_root(&roots[0]));
+    assert_eq!((status, error_code(&reply)), (422, "invalid_request"));
+    let (status, reply) =
+        source.get("/export?project=beta&all=true", &for_root(&roots[0]));
+    assert_eq!((status, error_code(&reply)), (422, "invalid_request"));
+    // gamma's root makes its first store request here.
+    let (status, reply) = source.get("/export?project=delta", &for_root(&roots[2]));
+    assert_eq!((status, error_code(&reply)), (404, "not_found"));
+    let (status, all) = source.get("/export?all=true", &for_root(&roots[0]));
+    assert_eq!(status, 200, "{all}");
+    let slugs: Vec<&str> = all["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|project| project["project"]["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(slugs, ["alpha", "beta"], "nothing was created by asking");
+
+    let target = embedded(target_home.path(), target_data.path());
+    let request = json!({"export": backup, "dry_run": false, "replace": false});
+    let (status, _, report) = target.call(
+        "POST",
+        "/import",
+        &for_root(&target_root),
+        &request.to_string(),
+    );
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["projects"][0]["project"], "beta");
+    let (status, restored) =
+        target.get("/export?project=beta", &for_root(&target_root));
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored, backup, "exported again identically");
+
+    // The other laptop may already have made a task in that project. Its
+    // project record is kept, the backup's rows join that task, and the
+    // reply says so.
+    let late_home = tempfile::TempDir::new().unwrap();
+    let late_data = tempfile::TempDir::new().unwrap();
+    let late_root = trusted_projects(late_home.path(), &["beta"]).pop().unwrap();
+    let late = embedded(late_home.path(), late_data.path());
+    let new = r#"{"title":"Made here","slug":"made-here","kind":"feature"}"#;
+    let (status, _, task) = late.call("POST", "/tasks", &for_root(&late_root), new);
+    assert_eq!(status, 200, "{task}");
+    let (status, before) = late.get("/export?project=beta", &for_root(&late_root));
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(
+        before["projects"][0]["tasks"].as_array().unwrap().len(),
+        1,
+        "{before}"
+    );
+    let (status, _, report) = late.call(
+        "POST",
+        "/import",
+        &for_root(&late_root),
+        &request.to_string(),
+    );
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["projects"][0]["project_kept"], true, "{report}");
+    assert_eq!(report["projects"][0]["counts"]["project"], 0, "{report}");
+    let (status, merged) = late.get("/export?project=beta", &for_root(&late_root));
+    assert_eq!(status, 200, "{merged}");
+    let tasks = merged["projects"][0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{merged}");
+    assert!(
+        tasks.contains(&before["projects"][0]["tasks"][0]),
+        "{tasks:?}"
+    );
+    assert!(
+        tasks.contains(&backup["projects"][0]["tasks"][0]),
+        "{tasks:?}"
+    );
+    assert_eq!(
+        merged["projects"][0]["project"], before["projects"][0]["project"],
+        "the project record is the one that was kept"
+    );
+}
+
 /// A trusted project under `home`, for routes that need one.
 fn trusted_project(home: &Path) -> PathBuf {
     let root = home.join("proj");
@@ -423,6 +538,27 @@ fn trusted_project(home: &Path) -> PathBuf {
     )
     .unwrap();
     root
+}
+
+/// Trusted projects under `home`, one folder per name, all in its trust
+/// file.
+#[cfg(feature = "embedded")]
+fn trusted_projects(home: &Path, names: &[&str]) -> Vec<PathBuf> {
+    let mut trust = String::new();
+    let roots = names
+        .iter()
+        .map(|name| {
+            let root = home.join(name);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            trust.push_str(&format!(
+                "[[root]]\npath = \"{}\"\nadded = \"2026-11-25\"\n",
+                root.display()
+            ));
+            root
+        })
+        .collect();
+    std::fs::write(home.join("trusted.toml"), trust).unwrap();
+    roots
 }
 
 /// The project routes use the same trusted root as every scoped call, need no

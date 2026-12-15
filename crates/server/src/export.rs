@@ -1,6 +1,8 @@
 //! Portable store export and import. Export reads every project row in a
 //! deterministic order. Import validates references and clashes, then writes
-//! one project in one explicit SurrealDB transaction. Record keys and all
+//! one project in one explicit SurrealDB transaction. A project record that
+//! exists already is kept as it is unless `replace` is set: only its rows
+//! are imported, beside the rows already there. Record keys and all
 //! caller values are bound; only fixed SQL fragments and generated variable
 //! names are formatted.
 
@@ -92,7 +94,7 @@ pub(crate) async fn import_store(
     let projects = ordered_projects(&request.export)?;
     let mut reports = Vec::with_capacity(projects.len());
     for project in &projects {
-        let counts = database
+        let (counts, project_kept) = database
             .write(|db| async move {
                 Ok(
                     import_project(&db, project, request.dry_run, request.replace)
@@ -105,6 +107,7 @@ pub(crate) async fn import_store(
             project: project.project.slug.clone(),
             counts,
             written: !request.dry_run,
+            project_kept,
         });
     }
     Ok(ImportResponse { projects: reports })
@@ -456,14 +459,17 @@ fn invalid(message: impl Into<String>) -> TransferError {
     TransferError::Invalid(message.into())
 }
 
+/// One project in one explicit transaction. Returns the counts of what the
+/// import writes and whether the project record was kept: an existing record
+/// is left as it is unless `replace` is set.
 async fn import_project(
     db: &Surreal<Any>,
     project: &ProjectExport,
     dry_run: bool,
     replace: bool,
-) -> Result<ImportCounts, TransferError> {
-    preflight(db, project, replace).await?;
-    let (sql, vars) = import_query(project, dry_run, replace);
+) -> Result<(ImportCounts, bool), TransferError> {
+    let kept = preflight(db, project, replace).await?;
+    let (sql, vars) = import_query(project, dry_run, replace, kept);
     let attempted = db.query(sql).bind(Value::Object(vars)).await;
     let response = match attempted {
         Ok(response) => response,
@@ -477,22 +483,33 @@ async fn import_project(
             && error.to_string()
                 == "The query was not executed due to a cancelled transaction"
         {
-            return Ok(project.counts());
+            return Ok(imported(project, kept));
         }
         let _ = db.query("CANCEL").await;
         return Err(query_error(error));
     }
-    Ok(project.counts())
+    Ok(imported(project, kept))
+}
+
+/// The report of one imported project: its rows, and no project row when
+/// the existing record was kept.
+fn imported(project: &ProjectExport, kept: bool) -> (ImportCounts, bool) {
+    let counts = ImportCounts {
+        project: u64::from(!kept),
+        ..project.counts()
+    };
+    (counts, kept)
 }
 
 /// Check exact keys before writing, plus the logical unique indexes whose
 /// existing row may have a different key. Checks run under the database write
 /// gate; the transaction still protects against another server racing us.
+/// Returns whether the project record exists and is kept.
 async fn preflight(
     db: &Surreal<Any>,
     project: &ProjectExport,
     replace: bool,
-) -> Result<(), TransferError> {
+) -> Result<bool, TransferError> {
     let task_keys: Vec<&str> =
         project.tasks.iter().map(|row| row.key.as_str()).collect();
     let shorts: Vec<&str> = project
@@ -583,9 +600,12 @@ async fn preflight(
     let task_slugs: Vec<Value> = response.take(9).map_err(store_error)?;
     let slug = project.project.slug.as_str();
 
-    if !replace && projects.iter().any(|row| text(row, "key") == Some(slug)) {
-        return Err(clash(slug, "project", slug));
-    }
+    // A project that exists already is kept as it is unless replace is set:
+    // the operator may have made tasks in it on this machine already. Its
+    // rows are still checked one by one below, against the rows already
+    // there.
+    let kept =
+        !replace && projects.iter().any(|row| text(row, "key") == Some(slug));
     for row in &projects {
         if text(row, "slug") == Some(slug) && text(row, "key") != Some(slug) {
             return Err(TransferError::Conflict(format!(
@@ -712,7 +732,7 @@ async fn preflight(
             )));
         }
     }
-    Ok(())
+    Ok(kept)
 }
 
 fn text<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
@@ -725,14 +745,19 @@ fn clash(project: &str, table: &str, key: &str) -> TransferError {
     ))
 }
 
+/// The statements of one import. A kept project record is not written at
+/// all: no statement touches it, so its metadata stays as it is.
 fn import_query(
     project: &ProjectExport,
     dry_run: bool,
     replace: bool,
+    kept: bool,
 ) -> (String, Map<String, Value>) {
     let mut sql = String::from("BEGIN;");
     let mut vars = Map::new();
-    push_project(&mut sql, &mut vars, "p", project, replace);
+    if !kept {
+        push_project(&mut sql, &mut vars, "p", project, replace);
+    }
     for (index, task) in project.tasks.iter().enumerate() {
         push_task(&mut sql, &mut vars, &format!("t{index}"), task, replace);
     }
@@ -1034,7 +1059,7 @@ fn finish_error(error: Refusal) -> TransferError {
 
 #[cfg(test)]
 mod tests {
-    use specdev_api::project::ProjectStatus;
+    use specdev_api::project::{ProjectPatch, ProjectStatus};
     use specdev_api::routes::MessageKind;
     use specdev_api::task::{Kind, LinkKind as ApiLinkKind, Priority, Risk};
 
@@ -1176,6 +1201,37 @@ mod tests {
         }
     }
 
+    /// One more task in a project, as the operator would make it.
+    async fn create_task(
+        db: &Surreal<Any>,
+        slug: &str,
+        task_slug: &str,
+        title: &str,
+    ) {
+        SurrealTasks::on(db.clone())
+            .create(
+                slug,
+                "orch",
+                specdev_api::task::NewTask {
+                    title: title.into(),
+                    slug: task_slug.into(),
+                    kind: Kind::Feature,
+                    priority: Priority::P2,
+                    risk: Risk::Safe,
+                    labels: Vec::new(),
+                    parent: None,
+                    source: None,
+                    scope: Vec::new(),
+                    body: String::new(),
+                    goal: String::new(),
+                    plan: String::new(),
+                    acceptance: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn a_round_trip_preserves_two_projects_and_every_row() {
         scenario(async {
@@ -1276,6 +1332,137 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(export_store(&target, None).await.unwrap(), backup);
+        });
+    }
+
+    /// A project the target store has already is kept as it is: the import
+    /// adds the backup's rows beside the ones already there and says so. A
+    /// clash with one of those rows still refuses the whole project.
+    #[test]
+    fn an_existing_project_is_kept_and_the_backup_rows_join_what_is_there() {
+        scenario(async {
+            let (source_db, source) = store().await;
+            seed(&source_db, "beta-two").await;
+            let backup = export_store(&source, Some("beta-two")).await.unwrap();
+            let imported = &backup.projects[0];
+            assert_eq!(imported.project.name, "beta-two");
+            assert_eq!(imported.counts().task, 2);
+
+            // The other laptop: the same project, with metadata of its own
+            // and a task made there.
+            let (target_db, target) = store().await;
+            let projects = SurrealProjects::on(target_db.clone());
+            projects.ensure("beta-two", "Kept name").await.unwrap();
+            projects
+                .update(
+                    "beta-two",
+                    ProjectPatch {
+                        name: None,
+                        description: Some("Kept description".into()),
+                        status: Some(ProjectStatus::Paused),
+                        remote: None,
+                    },
+                )
+                .await
+                .unwrap();
+            create_task(&target_db, "beta-two", "other-task", "Other task").await;
+            let before = export_store(&target, Some("beta-two")).await.unwrap();
+            let existing = &before.projects[0];
+            assert_eq!(existing.project.name, "Kept name");
+            assert_eq!(existing.project.status, ProjectStatus::Paused);
+            assert_eq!(existing.tasks.len(), 1);
+            assert_eq!(existing.counts().task_event, 1);
+
+            // A dry run reports the kept project and writes nothing.
+            let report =
+                import_store(&target, &request(backup.clone(), true, false))
+                    .await
+                    .unwrap();
+            assert!(report.projects[0].project_kept);
+            assert!(!report.projects[0].written);
+            assert_eq!(
+                export_store(&target, Some("beta-two")).await.unwrap(),
+                before
+            );
+
+            let report =
+                import_store(&target, &request(backup.clone(), false, false))
+                    .await
+                    .unwrap();
+            assert_eq!(report.projects.len(), 1);
+            assert!(report.projects[0].project_kept, "{report:?}");
+            assert!(report.projects[0].written);
+            assert_eq!(report.projects[0].counts.project, 0);
+            assert_eq!(report.projects[0].counts.task, 2);
+
+            // Three tasks: the existing one as it was, the two imported as
+            // exported; the project record is the one that was kept.
+            let after = export_store(&target, Some("beta-two")).await.unwrap();
+            let merged = &after.projects[0];
+            assert_eq!(merged.project, existing.project, "metadata unchanged");
+            assert_eq!(merged.tasks.len(), 3);
+            assert!(merged.tasks.contains(&existing.tasks[0]), "{merged:?}");
+            for task in &imported.tasks {
+                assert!(merged.tasks.contains(task), "{task:?}");
+            }
+            assert_eq!(merged.counts().task_event, 4);
+            assert_eq!(merged.counts().task_link, 1);
+            assert_eq!(merged.counts().thread, 2);
+            assert_eq!(merged.counts().message, 3);
+            assert_eq!(merged.counts().cursor, 1);
+
+            // A kept project with nothing in the backup changes nothing.
+            let mut empty = backup.clone();
+            let rows = &mut empty.projects[0];
+            rows.tasks.clear();
+            rows.task_events.clear();
+            rows.task_links.clear();
+            rows.threads.clear();
+            rows.messages.clear();
+            rows.cursors.clear();
+            let report = import_store(&target, &request(empty, false, false))
+                .await
+                .unwrap();
+            assert!(report.projects[0].project_kept);
+            assert_eq!(report.projects[0].counts.task, 0);
+            assert_eq!(
+                export_store(&target, Some("beta-two")).await.unwrap(),
+                after
+            );
+
+            // A short id the backup uses is taken by a task of the kept
+            // project: refused by name, and nothing is written.
+            let (clash_db, clash) = store().await;
+            SurrealProjects::on(clash_db.clone())
+                .ensure("beta-two", "Kept name")
+                .await
+                .unwrap();
+            let short = imported.tasks[0].task.id.clone();
+            clash_db
+                .query(
+                    "CREATE type::record('task', $key) SET short = $short, \
+                     project = 'beta-two', title = 'Occupied', kind = 'feature', \
+                     status = 'draft', priority = 'p2', risk = 'safe', labels = [], \
+                     scope = [], body = '', created = 1, updated = 1, version = 1",
+                )
+                .bind(json!({ "key": "occupied-task", "short": short }))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let error = import_store(&clash, &request(backup, false, false))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, TransferError::Conflict(_)), "{error}");
+            assert!(
+                error.to_string().contains("by short id")
+                    && error.to_string().contains(&short),
+                "{error}"
+            );
+            let after = export_store(&clash, Some("beta-two")).await.unwrap();
+            assert_eq!(after.projects[0].project.name, "Kept name");
+            assert_eq!(after.projects[0].tasks.len(), 1);
+            assert_eq!(after.projects[0].tasks[0].task.title, "Occupied");
         });
     }
 

@@ -12,7 +12,7 @@ use crate::task::{EventKind, LinkKind, Task};
 pub const FORMAT: u32 = 1;
 
 /// A complete store backup, or one project's rows when `GET /export` is
-/// scoped by the trusted root header.
+/// scoped by the trusted root header or by `?project=<slug>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Export {
     pub format: u32,
@@ -141,8 +141,14 @@ pub struct ImportCounts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectImport {
     pub project: String,
+    /// The rows written. A kept project contributes no project row, so its
+    /// `project` count is 0.
     pub counts: ImportCounts,
     pub written: bool,
+    /// The project record already existed and was kept as it is; its rows
+    /// were still imported. `false` and absent from servers that predate it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_kept: bool,
 }
 
 /// `POST /import`: one result per project, ordered by project key.
