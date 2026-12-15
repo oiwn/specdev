@@ -22,12 +22,15 @@ use tuirealm::state::{State, StateValue};
 use specdev_api::task::{Stage, Status};
 
 use super::app::{Msg, pane_block, quit_now};
-use super::browser::{Browser, FlatItem, Group, Heading};
+use super::browser::{Browser, Entry, FlatItem, Group, Heading};
 use super::theme::Theme;
 
 const SCROLL_MARGIN: usize = 2;
 /// Columns of indent per folder.
 const INDENT: usize = 2;
+/// What a row says of a draft the operator approved; the dot alone is color.
+/// Nine columns, so it still fits the pane on an 80-column screen.
+const APPROVED: &str = " approved";
 
 pub struct FilesPane {
     props: Props,
@@ -240,13 +243,20 @@ impl FilesPane {
                 if let Some(entry) = &row.entry {
                     let stage =
                         stage_letter(entry.status.as_deref()).map_or(0, |_| 2);
-                    // Stored rows add a dot and space, the id, and an optional stage.
+                    // Stored rows add a dot and space, the id, an optional
+                    // stage, and the approval mark of a draft.
                     let dot = entry.status.as_ref().map_or(0, |_| 2);
                     let id = entry.task_id.as_deref().map_or(0, |id| {
                         id.chars().count() + usize::from(!entry.label.is_empty())
                     });
+                    let approved = approved_width(entry);
                     return Some(
-                        indent + entry.label.chars().count() + id + dot + stage,
+                        indent
+                            + entry.label.chars().count()
+                            + id
+                            + dot
+                            + stage
+                            + approved,
                     );
                 }
                 // A fold row at its widest: the arrow and a space, the name,
@@ -468,22 +478,32 @@ impl Component for FilesPane {
                             look.accent(theme, theme.muted),
                         ));
                         if !entry.label.is_empty() {
-                            line.push(Span::styled(" ", style));
                             let stage = stage_letter(entry.status.as_deref());
+                            // The mark stays on the row: the slug gives way.
                             let fixed = look.pointer.chars().count()
                                 + INDENT * item.depth
                                 + 2
                                 + id.chars().count()
                                 + 1
-                                + stage.map_or(0, |_| 2);
+                                + stage.map_or(0, |_| 2)
+                                + approved_width(entry);
                             let label = ellipsize(
                                 &entry.label,
                                 row_width.saturating_sub(fixed),
                             );
-                            line.push(Span::styled(label, style));
+                            if !label.is_empty() {
+                                line.push(Span::styled(" ", style));
+                                line.push(Span::styled(label, style));
+                            }
                         }
                     } else {
                         line.push(Span::styled(entry.label.clone(), style));
+                    }
+                    if entry.approved_draft {
+                        line.push(Span::styled(
+                            APPROVED,
+                            look.accent(theme, theme.checkbox_done),
+                        ));
                     }
                     if let Some(letter) = stage_letter(entry.status.as_deref()) {
                         line.push(Span::styled(" ", style));
@@ -581,8 +601,7 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
             }
             Key::Char('c') => Some(Msg::ComposeCursor),
             Key::Char('e') => Some(Msg::EditCursor),
-            Key::Char('a') => Some(Msg::CommentTask),
-            Key::Char('A') => Some(Msg::ApproveTask),
+            Key::Char('a') => Some(Msg::ApproveTask),
             Key::Char('d') if self.selected_task_id().is_some() => {
                 Some(Msg::DeleteTask)
             }
@@ -672,6 +691,11 @@ fn stage_letter(status: Option<&str>) -> Option<char> {
     })
 }
 
+/// Columns the approval mark of this row takes; none without one.
+fn approved_width(entry: &Entry) -> usize {
+    usize::from(entry.approved_draft) * APPROVED.chars().count()
+}
+
 fn ellipsize(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
@@ -688,7 +712,6 @@ fn ellipsize(text: &str, width: usize) -> String {
 mod tests {
     use super::*;
     use crate::config::Palette;
-    use crate::tui::browser::Entry;
     use std::path::PathBuf;
     use tuirealm::event::KeyEvent;
     use tuirealm::ratatui::Terminal;
@@ -711,6 +734,7 @@ mod tests {
                 .map(str::to_string)
                 .collect(),
             status: None,
+            approved_draft: false,
             read_only: group == Group::Tasks,
         }
     }
@@ -724,6 +748,7 @@ mod tests {
             group: Group::Tasks,
             folders: Vec::new(),
             status: Some(status.to_string()),
+            approved_draft: false,
             read_only: false,
         }
     }
@@ -823,11 +848,12 @@ mod tests {
             (Key::Char('g'), Some(Msg::FocusView)),
             (Key::Char('c'), Some(Msg::ComposeCursor)),
             (Key::Char('e'), Some(Msg::EditCursor)),
+            (Key::Char('a'), Some(Msg::ApproveTask)),
         ];
         for (code, expected) in cases {
             assert_eq!(pane.on(&key(code)), expected, "{code:?}");
         }
-        // Nothing to act on for this spec row.
+        // Nothing to act on for this spec row; the uppercase key is a letter.
         for code in [
             Key::Char('>'),
             Key::Char('<'),
@@ -835,6 +861,7 @@ mod tests {
             Key::Char('h'),
             Key::Char('d'),
             Key::Char('m'),
+            Key::Char('A'),
         ] {
             assert_eq!(pane.on(&key(code)), None, "{code:?}");
         }
@@ -1196,6 +1223,64 @@ mod tests {
         }
         assert_eq!(stage_letter(Some("ready")), None);
         assert_eq!(stage_letter(Some("approval/review")), None);
+    }
+
+    #[test]
+    fn approved_drafts_say_so_in_their_row() {
+        let mut approved = task_with_slug("a101", "add-search-filters", "draft");
+        approved.approved_draft = true;
+        // Unfocused, so every row shows its own colors.
+        let mut pane = focused_pane(vec![
+            approved,
+            task_with_slug("a102", "fresh-draft", "draft"),
+        ]);
+        pane.attr(Attribute::Focus, AttrValue::Flag(false));
+        let (buffer, rows) = drawn(&mut pane, 60, 12);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("● a101 add-search-filters approved"),
+            "{screen}"
+        );
+        assert!(screen.contains("● a102 fresh-draft"), "{screen}");
+        assert_eq!(screen.matches(" approved").count(), 1, "{screen}");
+        let row = rows.iter().position(|r| r.contains("a101")).unwrap();
+        let x = column(&rows[row], "approved");
+        assert_eq!(
+            buffer[(x, row as u16)].fg,
+            pane.theme.checkbox_done.fg.unwrap()
+        );
+        // The pane grows for it: pointer, borders, a column of air, the dot,
+        // the id, and the word.
+        assert_eq!(
+            pane.width(200),
+            5 + 2
+                + "a101".len() as u16
+                + 1
+                + "add-search-filters".len() as u16
+                + APPROVED.len() as u16
+        );
+
+        // Focused: on the bar, the word takes the bar's text color.
+        pane.attr(Attribute::Focus, AttrValue::Flag(true));
+        let (buffer, rows) = drawn(&mut pane, 60, 12);
+        let row = rows.iter().position(|r| r.contains("a101")).unwrap();
+        let x = column(&rows[row], "approved");
+        assert_eq!(
+            buffer[(x, row as u16)].fg,
+            pane.theme.selection_bar.fg.unwrap()
+        );
+
+        // A narrow pane keeps the word and shortens the slug instead.
+        let (_, rows) = drawn(&mut pane, 36, 12);
+        let row = rows.iter().position(|r| r.contains("a101")).unwrap();
+        assert!(
+            rows[row].contains("● a101 add-search-filt… approved"),
+            "{rows:#?}"
+        );
+        // The pane of an 80-column screen: the slug is gone, the word stays.
+        let (_, rows) = drawn(&mut pane, 20, 12);
+        let row = rows.iter().position(|r| r.contains("a101")).unwrap();
+        assert!(rows[row].contains("● a101 approved"), "{rows:#?}");
     }
 
     #[test]

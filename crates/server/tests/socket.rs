@@ -274,6 +274,67 @@ fn project_routes_require_a_trusted_root_and_name_a_missing_store() {
     assert_eq!((status, error_code(&reply)), (400, "bad_request"));
 }
 
+/// `POST /projects/{slug}/rename` trusts the same root as the other project
+/// routes, checks the body and both slugs before the store, and then names
+/// a missing store. The move itself runs in the handler tests on `mem://`.
+#[test]
+fn project_rename_checks_the_caller_and_slugs_and_names_a_missing_store() {
+    let home = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    let server = Server::start(home.path());
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let rename = |to: &str| format!(r#"{{"to":"{to}"}}"#);
+
+    let (status, _, reply) =
+        server.call("POST", "/projects/old/rename", "", &rename("new"));
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    let other = home.path().join("other");
+    let (status, _, reply) = server.call(
+        "POST",
+        "/projects/old/rename",
+        &for_root(&other),
+        &rename("new"),
+    );
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+
+    // Checked before the store: the body, both slugs, and a same-slug rename.
+    let (status, _, reply) = server.call(
+        "POST",
+        "/projects/old/rename",
+        &for_root(&root),
+        "{not json",
+    );
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    for (path, body) in [
+        ("/projects/old/rename", r#"{"dry_run":true}"#.to_string()),
+        ("/projects/Bad/rename", rename("new")),
+        ("/projects/old/rename", rename("Bad")),
+        ("/projects/old/rename", rename("old")),
+    ] {
+        let (status, _, reply) = server.call("POST", path, &for_root(&root), &body);
+        assert_eq!(
+            (status, error_code(&reply)),
+            (422, "invalid_request"),
+            "{path} {body}"
+        );
+    }
+
+    // With everything in place, the route says the store is missing.
+    let (status, _, reply) = server.call(
+        "POST",
+        "/projects/old/rename",
+        &for_root(&root),
+        &rename("new"),
+    );
+    assert_eq!((status, error_code(&reply)), (503, "store_unconfigured"));
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SURREALDB_HOST")
+    );
+}
+
 /// Transfer routes require the trusted root. Only import raises the body
 /// limit, including when call logging buffers the request before extraction.
 #[test]

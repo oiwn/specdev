@@ -23,6 +23,10 @@ pub struct Entry {
     pub folders: Vec<String>,
     /// `in-progress/verify` style, for stored tasks.
     pub status: Option<String>,
+    /// A draft the operator approved: the one task whose row shows the word.
+    /// Every task past draft was approved to get there, so the mark would
+    /// otherwise sit on every row.
+    pub approved_draft: bool,
     pub read_only: bool,
 }
 
@@ -386,6 +390,8 @@ impl Browser {
                             Some(stage) => format!("{}/{}", task.status, stage),
                             None => task.status.to_string(),
                         }),
+                        approved_draft: task.approved
+                            && task.status == Status::Draft,
                         read_only: false,
                     })
                     .collect()
@@ -465,6 +471,7 @@ fn entry(path: &Path, group: Group) -> Entry {
         group,
         folders: Vec::new(),
         status: None,
+        approved_draft: false,
         read_only: false,
     }
 }
@@ -496,6 +503,7 @@ mod tests {
                 .map(str::to_string)
                 .collect(),
             status: None,
+            approved_draft: false,
             read_only: false,
         }
     }
@@ -508,6 +516,7 @@ mod tests {
             group: Group::Tasks,
             folders: Vec::new(),
             status: Some(status.to_string()),
+            approved_draft: false,
             read_only: false,
         }
     }

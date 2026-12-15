@@ -81,14 +81,12 @@ enum Commands {
     ///
     /// Scaffolds the specs/ directory with the core spec files, then offers to
     /// trust this git root for specdev-server (recorded in
-    /// ~/.specdev/trusted.toml) so the store accepts its tasks.
+    /// ~/.specdev/trusted.toml) so the store accepts its tasks. The folder
+    /// names the project.
     Init {
         /// Trust this directory for specdev-server without asking
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Stored project slug ([a-z0-9-]{1,32}); default: the folder name
-        #[arg(long, value_name = "SLUG")]
-        slug: Option<String>,
     },
     /// List unresolved ^^^ remarks in specs/
     Scan,
@@ -306,8 +304,9 @@ fn main() {
         _ => None,
     };
     let result = match cli.command {
-        Commands::Init { yes, slug } => output::require_text("init", format)
-            .and_then(|()| init::run(yes, slug.as_deref())),
+        Commands::Init { yes } => {
+            output::require_text("init", format).and_then(|()| init::run(yes))
+        }
         Commands::Scan => scan::run(Path::new(""), format),
         Commands::Status => status::run(Path::new(""), format),
         Commands::Check { verbose, staged } => {
@@ -406,19 +405,48 @@ mod tests {
 
     #[test]
     fn parses_init() {
+        assert_eq!(cli(&["init"]).unwrap(), Commands::Init { yes: false });
+        assert_eq!(cli(&["init", "-y"]).unwrap(), Commands::Init { yes: true });
         assert_eq!(
-            cli(&["init"]).unwrap(),
-            Commands::Init {
-                yes: false,
-                slug: None
+            cli(&["init", "--yes"]).unwrap(),
+            Commands::Init { yes: true }
+        );
+        // The folder names the project: there is no slug to set.
+        for rejected in [
+            vec!["init", "--slug", "stable-project"],
+            vec!["init", "--slug=stable-project"],
+        ] {
+            assert!(cli(&rejected).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn parses_project_rename() {
+        let project = |args: &[&str]| match cli(args).unwrap() {
+            Commands::Project { command } => command,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            project(&["project", "rename", "alpha"]),
+            project::ProjectCommands::Rename {
+                old: "alpha".into(),
+                new: None
             }
         );
         assert_eq!(
-            cli(&["init", "-y", "--slug", "stable-project"]).unwrap(),
-            Commands::Init {
-                yes: true,
-                slug: Some("stable-project".into())
+            project(&["project", "rename", "alpha", "beta"]),
+            project::ProjectCommands::Rename {
+                old: "alpha".into(),
+                new: Some("beta".into())
             }
+        );
+        assert!(
+            cli(&["project", "rename"]).is_err(),
+            "the stored slug is needed"
+        );
+        assert!(
+            cli(&["project", "rename", "alpha", "--yes"]).is_err(),
+            "no flag answers the confirmation"
         );
     }
 

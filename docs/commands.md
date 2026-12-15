@@ -17,6 +17,8 @@ specdev skill update
 
 When the directory is a git root that `specdev-server` doesn't trust yet, `init` asks `Trust <root> for specdev-server? [y/N]`; y records it in `~/.specdev/trusted.toml` (created on first use; `SPECDEV_HOME` moves it), n writes nothing. `init -y` trusts without asking. Without a terminal and without `-y`, `init` prints a hint instead of asking, and an already trusted project is not asked again. See [Project identity](server.md#project-identity).
 
+The project's name in the store is its folder name. After renaming the folder, run `specdev project rename <old-name>` in it; it asks before moving the tasks and mail to the new name (see [Moving or renaming a project](server.md#moving-or-renaming-a-project)).
+
 Omit `--local` to install skills globally. `skill install` installs the bundled skills (the main skill plus `decide`, `code-health`, `orchestrator`, `crew`, and `workspace`) and reports each as installed, updated, or unchanged, with its version.
 
 Inside a git repository, `skill install --local` and `skill update` also keep the installed skills visible to git when `.agents/.gitignore` ignores them (a plugin manager can leave a bare `*` there). They add exceptions for the bundled skills in a `# BEGIN specdev` to `# END specdev` block that specdev owns and rewrites in place; every other line of the file stays as it is, and the report says so in one line. Nothing happens when the file is missing, already lets the skills through, or when a root `.gitignore` ignores `.agents/` as a whole, which can't be undone from inside.
@@ -163,7 +165,7 @@ It requires the `herdr` cargo feature (on by default) and herdr itself. The core
 The happy path is `draft -> ready -> implement -> verify -> review -> approval -> done`.
 
 1. Create a draft with `specdev task new <slug>`. Declare scope, write the plan and acceptance checks, and review it with the human.
-2. The human approves the draft: `A` on it in `specdev tui`, or a yes in chat, after which the agent runs `specdev task approve <id>`. Then advance to ready. Open human remarks prevent this transition. Approval is a state; the task body is the record of what was approved.
+2. The human approves the draft: `a` on it in `specdev tui`, or a yes in chat, after which the agent runs `specdev task approve <id>`. Then advance to ready. Open human remarks prevent this transition. Approval is a state; the task body is the record of what was approved.
 3. Advance again to implement. One task may be in progress at a time; tasks awaiting final approval do not prevent another from starting.
 4. Implement within scope and tick completed Plan items. Add newly needed paths with `task scope` before editing them.
 5. Run the Acceptance commands and tick only checks that passed. The agent runs commands; specdev checks the recorded results.

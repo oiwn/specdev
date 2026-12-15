@@ -19,9 +19,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, DeleteReply, DeleteRequest, Kind, Priority,
-    Risk, SetRequest, Stage, Status, Task, TaskEvent, TaskEvents, TaskList,
-    TaskView,
+    ApproveRequest, DeleteReply, DeleteRequest, EventKind, Kind, Priority, Risk,
+    SetRequest, Stage, Status, Task, TaskEvent, TaskEvents, TaskList, TaskView,
 };
 
 use super::app::{Model, to_event};
@@ -34,8 +33,8 @@ const FILES_HINT: &str =
     "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
 const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit";
 const ITEM_HINT: &str = "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit";
-const TASK_BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · q quit";
-const TASK_ITEM_HINT: &str = "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · ← or Esc leave list · q quit";
+const TASK_BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a approve · q quit";
+const TASK_ITEM_HINT: &str = "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a approve · ← or Esc leave list · q quit";
 
 /// The terminal the tests draw on: wide enough for every hint behind a
 /// notice, tall enough for a page of blocks and the whole composer.
@@ -227,22 +226,6 @@ impl StoreClient for MemoryStore {
                 state.task.body = body;
             }
             json!({ "task": state.task.clone() })
-        } else if path
-            == specdev_api::routes::TASK_COMMENT.replace("{id}", &state.task.id)
-        {
-            let request: CommentRequest = serde_json::from_value(body).unwrap();
-            state.task.updated += 1;
-            let event = TaskEvent {
-                id: format!("event-{}", state.events.len() + 1),
-                task: state.task.id.clone(),
-                at: state.task.updated,
-                actor: "operator".into(),
-                kind: request.kind,
-                body: request.body,
-                data: Value::Null,
-            };
-            state.events.push(event.clone());
-            json!(event)
         } else if path
             == specdev_api::routes::TASK_APPROVE.replace("{id}", &state.task.id)
         {
@@ -1008,13 +991,15 @@ fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
 
 #[test]
 fn stored_task_header_says_what_the_task_waits_for() {
+    // (status, stage, blocked reason, approved, wait line, status in the header)
     let cases = [
         (
             Status::Draft,
             None,
             None,
             false,
-            "waits for your approval (A)",
+            "waits for your approval (a)",
+            "draft",
         ),
         (
             Status::Draft,
@@ -1022,14 +1007,16 @@ fn stored_task_header_says_what_the_task_waits_for() {
             None,
             true,
             "approved: waits for the agent",
+            "draft · approved",
         ),
-        (Status::Ready, None, None, false, "waits to start"),
+        (Status::Ready, None, None, false, "waits to start", "ready"),
         (
             Status::InProgress,
             Some(Stage::Verify),
             None,
             false,
             "in progress (verify)",
+            "in-progress/verify",
         ),
         (
             Status::Approval,
@@ -1037,6 +1024,7 @@ fn stored_task_header_says_what_the_task_waits_for() {
             None,
             false,
             "waits for your acceptance",
+            "approval",
         ),
         (
             Status::Blocked,
@@ -1044,9 +1032,10 @@ fn stored_task_header_says_what_the_task_waits_for() {
             Some("waiting for api"),
             false,
             "blocked: waiting for api",
+            "blocked",
         ),
     ];
-    for (status, stage, reason, approved, expected) in cases {
+    for (status, stage, reason, approved, expected, shown) in cases {
         let project = Project::new(&[]);
         let mut task = task_with("k7f3", Some("wait-task"), status, stage, 2);
         task.blocked_reason = reason.map(str::to_string);
@@ -1059,6 +1048,8 @@ fn stored_task_header_says_what_the_task_waits_for() {
         let screen = h.screen();
         assert!(screen.contains(expected), "`{expected}` missing:\n{screen}");
         assert_eq!(h.fg_of(expected), Some(h.model.theme.muted.fg.unwrap()));
+        let header = format!("k7f3 · wait-task · {shown} · feature · p1 · v3");
+        assert!(screen.contains(&header), "`{header}` missing:\n{screen}");
     }
 }
 
@@ -1496,35 +1487,99 @@ fn two_quick_stored_ticks_queue_and_rebase_in_order() {
 }
 
 #[test]
-fn a_stored_comment_uses_the_comment_composer_and_timeline() {
+fn a_never_opens_a_comment_composer_or_writes_a_timeline_comment() {
     let project = grouped();
     let browser = online_browser(&project, stored_task());
     let store = MemoryStore::new(stored_task());
+    // A comment an agent left before stays in the timeline.
+    store.state.lock().unwrap().events = vec![TaskEvent {
+        id: "event-1".into(),
+        task: "k7f3".into(),
+        at: chrono::Utc::now().timestamp_millis(),
+        actor: "agent".into(),
+        kind: EventKind::Comment,
+        body: "starting on the list".into(),
+        data: Value::Null,
+    }];
     let mut h = Harness::start_with_store(project, browser, store.clone());
     h.ch(']');
     h.settle_store();
     h.key(KeyCode::Right);
+    assert!(
+        h.screen().contains("agent comment: starting on the list"),
+        "{}",
+        h.screen()
+    );
 
+    // On a task that is no draft, `a` only says so: no composer, no write.
     h.ch('a');
-    assert!(h.shows_box("task comment"));
-    assert!(h.screen().contains("Enter adds comment"));
+    assert!(!h.composing());
+    assert!(!h.shows_box("task comment"));
+    assert!(!h.shows_box("approve draft"));
+    assert!(
+        h.bar()
+            .contains("only a draft is approved; k7f3 is in-progress"),
+        "{}",
+        h.bar()
+    );
+    assert!(store.posts().is_empty());
+
+    // A note on a task is a `^^^` remark in its body: `c` still writes one.
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Right);
+    h.ch('c');
+    assert!(h.shows_box("comment on item"));
     h.type_text("looks good");
     h.key(KeyCode::Enter);
     h.settle_store();
-
     let posts = store.posts();
     assert_eq!(posts.len(), 1);
     assert_eq!(
         posts[0].0,
-        specdev_api::routes::TASK_COMMENT.replace("{id}", "k7f3")
+        specdev_api::routes::TASK_SET.replace("{id}", "k7f3")
     );
-    assert_eq!(posts[0].1["kind"], "comment");
-    assert_eq!(posts[0].1["body"], "looks good");
-    assert!(h.screen().contains("operator comment: looks good"));
+    assert!(store.body().contains("  ^^^ looks good\n"));
+    assert!(h.screen().contains("^^^ looks good"));
+}
+
+#[test]
+fn approved_drafts_are_marked_in_the_tasks_list() {
+    let project = grouped();
+    let mut approved =
+        task_with("b222", Some("add-search-filters"), Status::Draft, None, 10);
+    approved.approved = true;
+    let mut started = task_with(
+        "c333",
+        Some("retry-uploads"),
+        Status::InProgress,
+        Some(Stage::Implement),
+        20,
+    );
+    // True in the store, but the task is past draft: no mark.
+    started.approved = true;
+    let tasks = vec![
+        started,
+        task_with("a444", Some("fresh-draft"), Status::Draft, None, 30),
+        approved,
+    ];
+    let browser = browser_with_cached_tasks(&project, tasks);
+    let mut h = Harness::start_with_browser(project, browser);
+    let screen = h.screen();
     assert!(
-        h.screen().contains("Timeline · 1 event ·"),
-        "{}",
-        h.screen()
+        screen.contains("● b222 add-search-filters approved"),
+        "{screen}"
+    );
+    assert!(screen.contains("● a444 fresh-draft"), "{screen}");
+    assert!(screen.contains("● c333 retry-uploads i"), "{screen}");
+    assert_eq!(screen.matches(" approved").count(), 1, "{screen}");
+    // The dot keeps the draft color: the word, not the color, says approved.
+    assert_eq!(
+        h.fg_of("● b222"),
+        Some(h.model.theme.task_draft.fg.unwrap())
+    );
+    assert_eq!(
+        h.fg_of("● a444"),
+        Some(h.model.theme.task_draft.fg.unwrap())
     );
 }
 
@@ -1532,26 +1587,52 @@ fn stored_draft() -> Task {
     Task {
         status: Status::Draft,
         stage: None,
+        slug: Some("approve-draft".into()),
         ..stored_task()
     }
 }
 
 #[test]
-fn shift_a_approves_a_draft_after_a_yes() {
+fn a_approves_a_draft_after_a_yes() {
     let project = grouped();
     let browser = online_browser(&project, stored_draft());
     let store = MemoryStore::new(stored_draft());
     let mut h = Harness::start_with_store(project, browser, store.clone());
     h.ch(']');
     h.settle_store();
-    assert!(h.screen().contains("waits for your approval (A)"));
+    let screen = h.screen();
+    assert!(screen.contains("waits for your approval (a)"), "{screen}");
+    assert!(
+        screen.contains("k7f3 · approve-draft · draft · feature · p1 · v3"),
+        "{screen}"
+    );
+    assert!(!screen.contains("approved"), "{screen}");
 
-    // `n` and Esc leave it a draft and send nothing.
+    // The key that used to approve is gone: nothing opens, nothing is sent.
+    let before = h.bar();
+    h.ch('A');
+    assert!(!h.shows_box("approve draft"));
+    assert!(!h.composing());
+    assert_eq!(h.bar(), before);
+    assert!(store.posts().is_empty());
+
+    // `n` and Esc leave it a draft and send nothing; the box says what
+    // approving does.
     for answer in [KeyCode::Char('n'), KeyCode::Esc] {
-        h.ch('A');
+        h.ch('a');
         assert!(h.shows_box("approve draft"));
-        assert!(h.screen().contains("Approve k7f3?"));
-        assert!(h.screen().contains("Show stored tasks"));
+        assert!(h.has_line("Approve k7f3?"));
+        assert!(h.has_line("Show stored tasks"));
+        assert!(h.has_line(
+            "Records your approval. The agent may then move it draft → ready and start the work."
+        ));
+        assert!(h.has_line("Open ^^^ remarks still block that move."));
+        assert!(h.has_line("y yes   n no   esc cancel"));
+        assert!(!h.composing(), "`a` opens no comment composer");
+        assert_eq!(
+            h.bar(),
+            bar("approve k7f3?", "y approve · n or Esc leaves it a draft")
+        );
         h.key(answer);
         assert!(!h.shows_box("approve draft"));
         assert!(h.bar().contains("still a draft"), "{}", h.bar());
@@ -1560,8 +1641,9 @@ fn shift_a_approves_a_draft_after_a_yes() {
 
     // From the view too: `y` approves at the version on screen.
     h.key(KeyCode::Right);
-    h.ch('A');
+    h.ch('a');
     h.ch('y');
+    assert!(h.bar().contains("saving 1…"), "{}", h.bar());
     h.settle_store();
     let posts = store.posts();
     assert_eq!(posts.len(), 1);
@@ -1571,12 +1653,28 @@ fn shift_a_approves_a_draft_after_a_yes() {
     );
     assert_eq!(posts[0].1, json!({ "version": 3 }));
     assert!(h.model.stored_view().unwrap().task.approved);
-    assert!(h.screen().contains("approved: waits for the agent"));
-    assert!(h.bar().starts_with("saved  — "), "{}", h.bar());
+    // The approval shows: a notice, the header, and the task's row.
+    assert_eq!(
+        h.bar(),
+        bar("k7f3 approved: the agent can now start it", TASK_BLOCK_HINT)
+    );
+    let screen = h.screen();
+    assert!(
+        screen.contains(
+            "k7f3 · approve-draft · draft · approved · feature · p1 · v4"
+        ),
+        "{screen}"
+    );
+    assert!(screen.contains("approved: waits for the agent"), "{screen}");
+    assert!(screen.contains("● k7f3 approve-draft approved"), "{screen}");
 
-    h.ch('A');
+    // Again: refused, and nothing more is sent.
+    h.ch('a');
     assert!(!h.shows_box("approve draft"));
     assert!(h.bar().contains("k7f3 is already approved"), "{}", h.bar());
+    h.ch('A');
+    assert!(!h.shows_box("approve draft"));
+    assert!(!h.composing());
     assert_eq!(store.posts().len(), 1);
 }
 
@@ -1719,14 +1817,14 @@ fn files_delete_refuses_an_offline_task() {
 }
 
 #[test]
-fn shift_a_refuses_a_non_draft_or_open_remarks() {
+fn a_refuses_a_non_draft_or_open_remarks() {
     let project = grouped();
     let browser = online_browser(&project, stored_task());
     let store = MemoryStore::new(stored_task());
     let mut h = Harness::start_with_store(project, browser, store.clone());
     h.ch(']');
     h.settle_store();
-    h.ch('A');
+    h.ch('a');
     assert!(!h.shows_box("approve draft"));
     assert!(
         h.bar()
@@ -1743,7 +1841,7 @@ fn shift_a_refuses_a_non_draft_or_open_remarks() {
     let mut h = Harness::start_with_store(project, browser, store.clone());
     h.ch(']');
     h.settle_store();
-    h.ch('A');
+    h.ch('a');
     assert!(!h.shows_box("approve draft"));
     assert!(
         h.bar()
@@ -2462,7 +2560,7 @@ fn help_opens_on_question_and_any_key_closes_it() {
         "  c          add a new ^^^ to the block or item",
         "  d          delete the newest unanswered ^^^ (confirms)",
         "  space      stored task: tick / untick a checkbox",
-        "  a          stored task: add a timeline comment",
+        "  a          stored draft: approve it (confirms)",
         "  r / s      jump to tracks / specs",
         "  Esc        keep draft · leave list · back to files · quit",
         "  q          quit: asks y / n (Ctrl-C quits at once)",

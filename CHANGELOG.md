@@ -11,6 +11,21 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-12-15 — Approve with a, drop TUI task comments, show approval clearly
+
+- In the TUI, `a` approves a stored draft after an informative confirmation, the TUI no longer writes task timeline comments (remarks go into the task with `c` as `^^^`), and an approved draft is visibly marked in the TUI list and header and in CLI `task show` and `task list`.
+- Task `fsp5`; source: operator, 2026-12-14
+
+## 2026-12-15 — Rename a project in the store after its folder is renamed
+
+- Add `specdev project rename <old> [<new>]`: after a project folder is renamed, the user runs it in the new folder, confirms in the terminal, and the stored project with all its tasks and mail moves to the new slug in one transaction. The slug is always the folder name; `--slug` goes away.
+- Task `p2bp`; source: operator, 2026-12-15
+
+## 2026-12-15 — Website rework: homepage sections and a glowing 3D torus backdrop
+
+- The website's homepage was reworked from the operator's review: a hero line about executable Markdown, a "Built with Rust" badge, Features with a task-store card, a full-width readable TUI demo, a Workflow list, crew layout sketches that name herdr, clearer install steps, and no Principles section. The flat polygon gave way to a glowing CSS 3D torus over a faint Voronoi texture with no parallax; TUI demo frames now line up like a real terminal; the Workflow page shows the pipeline as responsive blocks; docs code blocks fit without sideways scrolling.
+- Task `scgu`; source: specs/website.md
+
 ## 2026-12-14 — Website: new pages, generated TUI demos, crew demo, ai-fancy look
 
 - Website rebuilt from `specs/website.md`: a new Home, plus Workflow, TUI and Crew pages, with the docs restyled. The TUI demos are generated from the real TUI (`just site-frames` writes the frames from a test-only exporter) and played by a small vanilla-JS player. The Crew page has a scripted herdr demo. The new look adds a layered backdrop and a slowly morphing polygon figure. The Sass is split into partials, `check.rb` allows local scripts and checks the demo files, and `pages.yml` uses current actions. Also fixed the TUI timeline plural ("1 event") and a doubled save notice.

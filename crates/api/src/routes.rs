@@ -43,6 +43,10 @@ pub const PROJECTS: &str = "/projects";
 pub const PROJECT_RECORD: &str = "/projects/{slug}";
 /// `POST`: patch one stored project's editable metadata.
 pub const PROJECT_SET: &str = "/projects/{slug}/set";
+/// `POST`: rename one stored project
+/// ([`RenameProject`](crate::project::RenameProject) →
+/// [`ProjectRenamed`](crate::project::ProjectRenamed)).
+pub const PROJECT_RENAME: &str = "/projects/{slug}/rename";
 pub const DECIDE: &str = "/decide";
 pub const CODE_STATS: &str = "/code/stats";
 pub const SHUTDOWN: &str = "/shutdown";

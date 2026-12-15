@@ -1,11 +1,12 @@
 //! Trusted project roots for `specdev-server`, kept in `~/.specdev/trusted.toml`
-//! (`SPECDEV_HOME` moves `~/.specdev`). `init` is the only writer; the
-//! server reads the file and serves only the roots listed there.
+//! (`SPECDEV_HOME` moves `~/.specdev`). `init` and `project rename` are the
+//! only writers; the server reads the file and serves only the roots listed
+//! there. A project is named by its folder, so new entries carry no `slug`
+//! line; the ones older versions wrote are still read.
 //!
 //! ```toml
 //! [[root]]
 //! path = "/Users/me/code/project"
-//! slug = "project"
 //! added = "2026-11-10"
 //! ```
 
@@ -22,7 +23,6 @@ use crate::Error;
 pub enum Outcome {
     AlreadyTrusted,
     Added,
-    Updated,
     Declined,
     NotGitRoot,
     NoTerminal,
@@ -53,12 +53,12 @@ pub fn project_root() -> Result<PathBuf, Error> {
 
 /// Trust `root` for specdev-server unless it already is. `yes` trusts without
 /// asking; otherwise `input` answers the y/N prompt, and `None` (no terminal)
-/// skips with a hint, so agents running `init` never hang. An explicit slug
-/// changes an already trusted root without another trust prompt.
+/// skips with a hint, so agents running `init` never hang. A folder that was
+/// renamed since it was trusted shows up as a trusted path that no longer
+/// exists; `offer` prints the `project rename` that moves its stored project.
 pub fn offer(
     root: &Path,
     dir: &Path,
-    slug: Option<&str>,
     yes: bool,
     input: Option<&mut dyn BufRead>,
 ) -> Result<Outcome, Error> {
@@ -70,27 +70,12 @@ pub fn offer(
         return Ok(Outcome::NotGitRoot);
     }
     let file = dir.join(FILE);
-    let trusted = specdev_api::trust::load_trusted(&file)
-        .map_err(|err| Error::Config(err.to_string()))?;
-    let current = trusted.iter().find(|entry| entry.path == root);
-    let slug = match slug {
-        Some(slug) => check_slug(slug, root)?,
-        None => current
-            .and_then(|entry| entry.slug.clone())
-            .map_or_else(|| derived_slug(root), Ok)?,
-    };
-    if let Some(entry) = current {
-        if entry.slug.as_deref() == Some(slug.as_str()) {
-            return Ok(Outcome::AlreadyTrusted);
-        }
-        let previous = entry.slug.as_deref().unwrap_or("(derived)");
-        println!(
-            "Updating project slug for {}: {previous} → {slug}.",
-            root.display()
-        );
-        update_slug(root, &file, &slug)?;
-        println!("Updated {} (in {}).", root.display(), file.display());
-        return Ok(Outcome::Updated);
+    let trusted = load(&file)?;
+    if trusted.iter().any(|entry| entry.path == root) {
+        return Ok(Outcome::AlreadyTrusted);
+    }
+    for hint in gone_folders(&trusted) {
+        println!("{hint}");
     }
     if !yes {
         let Some(input) = input else {
@@ -102,16 +87,51 @@ pub fn offer(
         };
         print!("Trust {} for specdev-server? [y/N] ", root.display());
         std::io::stdout().flush()?;
-        let mut answer = String::new();
-        input.read_line(&mut answer)?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        if !answer_yes(input)? {
             println!("Not trusted.");
             return Ok(Outcome::Declined);
         }
     }
-    add(root, &slug, dir, &file)?;
+    add(root, dir, &file)?;
     println!("Trusted {} (in {}).", root.display(), file.display());
     Ok(Outcome::Added)
+}
+
+/// The answer to a y/N prompt on the next line of `input`: only `y` or
+/// `yes` (in any case) accepts; anything else, an empty line included, declines.
+pub(crate) fn answer_yes(input: &mut dyn BufRead) -> Result<bool, Error> {
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// One line per trusted folder that no longer exists, naming the rename that
+/// moves its stored project, for whoever now sits in that folder under a new
+/// name. Printed only: `init` trusts what it is asked to trust.
+fn gone_folders(trusted: &[TrustedRoot]) -> Vec<String> {
+    trusted
+        .iter()
+        .filter(|entry| !entry.path.exists())
+        .filter_map(|entry| slug_of(entry).map(|slug| (entry, slug)))
+        .map(|(entry, slug)| {
+            format!(
+                "trusted folder {} no longer exists; if this folder is it, run `specdev project rename {slug}`",
+                entry.path.display()
+            )
+        })
+        .collect()
+}
+
+/// A trusted entry's project: its explicit slug, or the one its folder name
+/// gives it. `None` when the folder name gives no valid slug.
+fn slug_of(entry: &TrustedRoot) -> Option<String> {
+    entry
+        .slug
+        .clone()
+        .or_else(|| derived_slug(&entry.path).ok())
 }
 
 /// The current project's slug, including when called from a subfolder of a
@@ -119,8 +139,7 @@ pub fn offer(
 /// folder-name fallback used for call logging.
 pub fn project_slug(root: &Path) -> Result<String, Error> {
     let file = home().join(FILE);
-    let trusted = specdev_api::trust::load_trusted(&file)
-        .map_err(|err| Error::Config(err.to_string()))?;
+    let trusted = load(&file)?;
     project_slug_at(root, &trusted)
 }
 
@@ -135,9 +154,15 @@ fn project_slug_at(root: &Path, trusted: &[TrustedRoot]) -> Result<String, Error
     }
 }
 
+fn load(file: &Path) -> Result<Vec<TrustedRoot>, Error> {
+    specdev_api::trust::load_trusted(file)
+        .map_err(|err| Error::Config(err.to_string()))
+}
+
 /// Append one `[[root]]` entry, creating `dir` (mode 0700) when missing.
-/// Appending keeps any comments or entries already in the file.
-fn add(root: &Path, slug: &str, dir: &Path, file: &Path) -> Result<(), Error> {
+/// Appending keeps any comments or entries already in the file. The entry has
+/// no `slug` line: the folder names the project.
+fn add(root: &Path, dir: &Path, file: &Path) -> Result<(), Error> {
     use std::os::unix::fs::DirBuilderExt;
     if !dir.is_dir() {
         fs::DirBuilder::new()
@@ -149,9 +174,8 @@ fn add(root: &Path, slug: &str, dir: &Path, file: &Path) -> Result<(), Error> {
         Error::Usage(format!("{} is not valid UTF-8", root.display()))
     })?;
     let entry = format!(
-        "[[root]]\npath = {}\nslug = {}\nadded = \"{}\"\n",
+        "[[root]]\npath = {}\nadded = \"{}\"\n",
         toml::Value::String(path.to_string()),
-        toml::Value::String(slug.to_string()),
         chrono::Local::now().format("%Y-%m-%d")
     );
     let existing = fs::read_to_string(file).unwrap_or_default();
@@ -165,24 +189,94 @@ fn add(root: &Path, slug: &str, dir: &Path, file: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Change only the matching root's slug line, preserving comments and every
-/// other byte in the trust file.
-fn update_slug(root: &Path, file: &Path, slug: &str) -> Result<(), Error> {
+/// `project rename` moved the stored project `old` to the name of `root`'s
+/// folder: make the trust file follow. A root without an entry takes over the
+/// entry left behind under a path that no longer exists and named `old`, or
+/// gets a plain one when there is none. A root that `init` already trusted
+/// keeps its entry, which loses its `slug` line, and the one left behind
+/// goes. Comment lines and every byte outside the entries touched stay.
+pub fn renamed(root: &Path, dir: &Path, old: &str) -> Result<(), Error> {
+    let file = dir.join(FILE);
+    let trusted = load(&file)?;
+    let gone = trusted.iter().find(|entry| {
+        !entry.path.exists() && slug_of(entry).as_deref() == Some(old)
+    });
+    if !trusted.iter().any(|entry| entry.path == root) {
+        return match gone {
+            Some(gone) => {
+                edit(&file, |text| repointed(text, &gone.path, Some(root)))
+            }
+            None => add(root, dir, &file),
+        };
+    }
+    edit(&file, |text| {
+        let text = repointed(text, root, None)?;
+        match gone {
+            Some(gone) => without_entry(&text, &gone.path),
+            None => Ok(text),
+        }
+    })
+}
+
+/// Apply `change` to the trust file's text and write it back when it changed.
+fn edit(
+    file: &Path,
+    change: impl FnOnce(&str) -> Result<String, Error>,
+) -> Result<(), Error> {
     let text = fs::read_to_string(file)?;
-    let Some((start, end)) = root_section(&text, root)? else {
-        return Err(Error::Config(format!(
-            "{} disappeared from {} while updating its slug",
-            root.display(),
-            file.display()
-        )));
-    };
-    let section = &text[start..end];
-    let replacement = insert_or_replace_slug(section, slug)?;
-    fs::write(
-        file,
-        format!("{}{}{}", &text[..start], replacement, &text[end..]),
-    )?;
+    let changed = change(&text)?;
+    if changed != text {
+        fs::write(file, changed)?;
+    }
     Ok(())
+}
+
+/// The start and end of the root `root`'s section in the trust file's text.
+fn section_of(text: &str, root: &Path) -> Result<(usize, usize), Error> {
+    root_section(text, root)?.ok_or_else(|| {
+        Error::Config(format!(
+            "{} is no longer in the trust file, which changed while it was renamed",
+            root.display()
+        ))
+    })
+}
+
+/// `text` with the section of the root `root` rewritten: its `path` becomes
+/// `new` when one is given, and its `slug` line goes. Nothing else changes.
+fn repointed(text: &str, root: &Path, new: Option<&Path>) -> Result<String, Error> {
+    let (start, end) = section_of(text, root)?;
+    let replacement = rewrite_section(&text[start..end], new)?;
+    Ok(format!("{}{}{}", &text[..start], replacement, &text[end..]))
+}
+
+/// `text` without the section of the root `root`. The entry's own lines go
+/// with it, its header and `key = value` lines (a note on one of them
+/// included); a comment line could belong to a neighbouring entry, so every
+/// comment line stays. The gap the entry leaves closes: the blank lines after
+/// it go, or the ones before it when it was the last entry.
+fn without_entry(text: &str, root: &Path) -> Result<String, Error> {
+    let (start, end) = section_of(text, root)?;
+    let mut kept: Vec<&str> = text[start..end]
+        .split_inclusive('\n')
+        .skip(1)
+        .filter(|line| key_of(line).is_none())
+        .collect();
+    while kept.first().is_some_and(|line| line.trim().is_empty()) {
+        kept.remove(0);
+    }
+    let mut before: Vec<&str> = text[..start].split_inclusive('\n').collect();
+    if kept.is_empty() && text[end..].is_empty() {
+        // The last entry went: the file ends right after the one before it.
+        while before.last().is_some_and(|line| line.trim().is_empty()) {
+            before.pop();
+        }
+    }
+    Ok(format!(
+        "{}{}{}",
+        before.concat(),
+        kept.concat(),
+        &text[end..]
+    ))
 }
 
 fn root_section(text: &str, root: &Path) -> Result<Option<(usize, usize)>, Error> {
@@ -220,54 +314,97 @@ fn section_root(section: &str) -> Result<Option<PathBuf>, Error> {
         .map(PathBuf::from))
 }
 
-fn insert_or_replace_slug(section: &str, slug: &str) -> Result<String, Error> {
-    let value = toml::Value::String(slug.to_string()).to_string();
-    let mut offset = 0;
-    let mut path_end = None;
+/// One `[[root]]` section with its `path` line set to `new` (when given) and
+/// its `slug` line removed. Every other line is kept as it is; a comment that
+/// shared the `slug` line stays as a comment line of its own.
+fn rewrite_section(section: &str, new: Option<&Path>) -> Result<String, Error> {
+    let path = new.map(toml_string).transpose()?;
+    let mut out = String::with_capacity(section.len());
+    let mut path_written = false;
     for line in section.split_inclusive('\n') {
-        if let Some((key, _)) = line.split_once('=')
-            && key.trim() == "slug"
-        {
-            let indent = &line[..line.len() - line.trim_start().len()];
-            let comment = line.split_once('#').map(|(_, comment)| {
-                format!(" #{}", comment.trim_end_matches(['\r', '\n']))
-            });
-            let ending = if line.ends_with("\r\n") {
-                "\r\n"
-            } else if line.ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
-            let mut replacement = format!("{indent}slug = {value}");
-            if let Some(comment) = comment {
-                replacement.push_str(&comment);
+        match key_of(line) {
+            Some("slug") => out.push_str(&comment_only(line)),
+            Some("path") if path.is_some() && !path_written => {
+                out.push_str(&key_line(
+                    "path",
+                    path.as_deref().unwrap_or_default(),
+                    line,
+                ));
+                path_written = true;
             }
-            replacement.push_str(ending);
-            return Ok(format!(
-                "{}{}{}",
-                &section[..offset],
-                replacement,
-                &section[offset + line.len()..]
-            ));
+            _ => out.push_str(line),
         }
-        if line
-            .split_once('=')
-            .is_some_and(|(key, _)| key.trim() == "path")
-        {
-            path_end = Some(offset + line.len());
-        }
-        offset += line.len();
     }
-    let insert_at = path_end.ok_or_else(|| {
-        Error::Config("trusted root has no path; run `specdev init` again".into())
-    })?;
-    let prefix = &section[..insert_at];
-    let separator = if prefix.ends_with('\n') { "" } else { "\n" };
-    Ok(format!(
-        "{prefix}{separator}slug = {value}\n{}",
-        &section[insert_at..]
-    ))
+    Ok(out)
+}
+
+/// The key of a `key = value` line; `None` for any other line, a comment or
+/// a blank one included.
+fn key_of(line: &str) -> Option<&str> {
+    let (key, _) = line.split_once('=')?;
+    let key = key.trim();
+    (!key.is_empty() && !key.starts_with('#')).then_some(key)
+}
+
+/// `root` as a TOML string value.
+fn toml_string(root: &Path) -> Result<String, Error> {
+    root.to_str()
+        .map(|root| toml::Value::String(root.to_string()).to_string())
+        .ok_or_else(|| {
+            Error::Usage(format!("{} is not valid UTF-8", root.display()))
+        })
+}
+
+/// `key = value` on `line`'s indentation, line ending, and trailing comment.
+fn key_line(key: &str, value: &str, line: &str) -> String {
+    let comment = trailing_comment(line).map_or(String::new(), |at| {
+        format!(" {}", line[at..].trim_end_matches(['\r', '\n']))
+    });
+    format!(
+        "{}{key} = {value}{comment}{}",
+        indent_of(line),
+        line_ending(line)
+    )
+}
+
+/// `line` reduced to its trailing comment, so a `slug` line that carried a
+/// note keeps it; nothing when the line has none.
+fn comment_only(line: &str) -> String {
+    trailing_comment(line).map_or(String::new(), |at| {
+        format!("{}{}", indent_of(line), &line[at..])
+    })
+}
+
+fn indent_of(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// Where the `# ...` comment at the end of a `key = value` line starts,
+/// outside its strings.
+fn trailing_comment(line: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, character) in line.char_indices() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            Some(_) => {}
+            None if character == '"' || character == '\'' => {
+                quote = Some(character)
+            }
+            None if character == '#' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+fn line_ending(line: &str) -> &str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
 }
 
 fn check_slug(slug: &str, root: &Path) -> Result<String, Error> {
@@ -284,7 +421,7 @@ fn check_slug(slug: &str, root: &Path) -> Result<String, Error> {
 /// Lowercase the folder name, collapse every run outside `[a-z0-9]` to one
 /// hyphen, trim edge hyphens, and cut to the slug limit. This intentionally
 /// mirrors `specdev_api::trust::derived_slug`.
-fn derived_slug(root: &Path) -> Result<String, Error> {
+pub(crate) fn derived_slug(root: &Path) -> Result<String, Error> {
     let name = root
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -312,13 +449,18 @@ mod tests {
         tmp
     }
 
+    /// `path` the way the trust file spells it.
+    fn quoted(path: &Path) -> String {
+        toml::Value::String(path.to_string_lossy().into_owned()).to_string()
+    }
+
     #[test]
     fn yes_creates_dir_and_file_then_stays_idempotent() {
         let root = project();
         let home = TempDir::new().unwrap();
         let dir = home.path().join(".specdev");
         assert_eq!(
-            offer(root.path(), &dir, None, true, None).unwrap(),
+            offer(root.path(), &dir, true, None).unwrap(),
             Outcome::Added
         );
         use std::os::unix::fs::PermissionsExt;
@@ -327,15 +469,27 @@ mod tests {
             0o700
         );
         assert_eq!(
-            offer(root.path(), &dir, None, true, None).unwrap(),
+            offer(root.path(), &dir, true, None).unwrap(),
             Outcome::AlreadyTrusted
         );
         let text = fs::read_to_string(dir.join(FILE)).unwrap();
         assert_eq!(text.matches("[[root]]").count(), 1);
-        let trusted = specdev_api::trust::load_trusted(&dir.join(FILE)).unwrap();
+        assert!(
+            text.starts_with(&format!(
+                "[[root]]\npath = {}\nadded = ",
+                quoted(root.path())
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains("slug"),
+            "the folder names the project: {text}"
+        );
+        let trusted = load(&dir.join(FILE)).unwrap();
+        assert_eq!(trusted[0].slug, None);
         assert_eq!(
-            trusted[0].slug.as_deref(),
-            Some(derived_slug(root.path()).unwrap().as_str())
+            project_slug_at(root.path(), &trusted).unwrap(),
+            derived_slug(root.path()).unwrap()
         );
     }
 
@@ -348,18 +502,19 @@ mod tests {
         fs::write(dir.join(FILE), "# my roots\n").unwrap();
         let mut no: &[u8] = b"n\n";
         assert_eq!(
-            offer(first.path(), &dir, None, false, Some(&mut no)).unwrap(),
+            offer(first.path(), &dir, false, Some(&mut no)).unwrap(),
             Outcome::Declined
         );
         let mut yes: &[u8] = b"Y\n";
         assert_eq!(
-            offer(first.path(), &dir, None, false, Some(&mut yes)).unwrap(),
+            offer(first.path(), &dir, false, Some(&mut yes)).unwrap(),
             Outcome::Added
         );
-        offer(second.path(), &dir, None, true, None).unwrap();
+        offer(second.path(), &dir, true, None).unwrap();
         let text = fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(text.starts_with("# my roots\n"));
-        let trusted = specdev_api::trust::load_trusted(&dir.join(FILE)).unwrap();
+        assert!(!text.contains("slug"), "{text}");
+        let trusted = load(&dir.join(FILE)).unwrap();
         assert_eq!(trusted.len(), 2);
     }
 
@@ -369,57 +524,234 @@ mod tests {
         let dir = home.path().join(".specdev");
         let root = project();
         assert_eq!(
-            offer(root.path(), &dir, None, false, None).unwrap(),
+            offer(root.path(), &dir, false, None).unwrap(),
             Outcome::NoTerminal
         );
         let plain = TempDir::new().unwrap();
         assert_eq!(
-            offer(plain.path(), &dir, None, true, None).unwrap(),
+            offer(plain.path(), &dir, true, None).unwrap(),
             Outcome::NotGitRoot
         );
         assert!(!dir.exists());
     }
 
     #[test]
-    fn an_explicit_slug_updates_one_entry_without_losing_comments() {
+    fn only_y_or_yes_accepts() {
+        for (answer, expected) in [
+            ("y\n", true),
+            (" Yes \n", true),
+            ("Y", true),
+            ("n\n", false),
+            ("", false),
+            ("ye\n", false),
+            ("yes please\n", false),
+        ] {
+            let mut input: &[u8] = answer.as_bytes();
+            assert_eq!(answer_yes(&mut input).unwrap(), expected, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn gone_folders_point_at_the_rename_of_their_project() {
+        let live = project();
+        let trusted = [
+            TrustedRoot {
+                path: PathBuf::from("/gone/alpha"),
+                slug: Some("alpha".into()),
+            },
+            TrustedRoot {
+                path: PathBuf::from("/gone/Project.Name"),
+                slug: None,
+            },
+            TrustedRoot {
+                path: live.path().to_path_buf(),
+                slug: Some("live".into()),
+            },
+            TrustedRoot {
+                path: PathBuf::from("/gone/é"),
+                slug: None,
+            },
+        ];
+        assert_eq!(
+            gone_folders(&trusted),
+            [
+                "trusted folder /gone/alpha no longer exists; if this folder is it, run `specdev project rename alpha`",
+                "trusted folder /gone/Project.Name no longer exists; if this folder is it, run `specdev project rename project-name`",
+            ]
+        );
+        assert!(gone_folders(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_renamed_folder_takes_over_the_entry_left_under_its_old_path() {
         let root = project();
         let other = project();
         let dir = TempDir::new().unwrap();
         let file = dir.path().join(FILE);
         let other_entry = format!(
-            "[[root]]\npath = {}\nslug = \"other\"\nadded = \"2026-11-01\"\n",
-            toml::Value::String(other.path().to_string_lossy().into_owned())
+            "[[root]]\npath = {}\nslug = \"other\" # another note\nadded = \"2026-11-01\"\n",
+            quoted(other.path())
         );
         fs::write(
             &file,
             format!(
-                "# keep this comment\n[[root]]\npath = {}\nslug = \"old\" # keep this note\nadded = \"2026-11-02\"\n\n{other_entry}",
-                toml::Value::String(root.path().to_string_lossy().into_owned())
+                "# keep this comment\n[[root]]\npath = \"/gone/alpha\" # my main project\nslug = \"alpha\" # keep this note\nadded = \"2026-11-02\"\n\n{other_entry}"
             ),
         )
         .unwrap();
 
-        assert_eq!(
-            offer(root.path(), dir.path(), Some("stable-project"), false, None)
-                .unwrap(),
-            Outcome::Updated
-        );
+        renamed(root.path(), dir.path(), "alpha").unwrap();
         let text = fs::read_to_string(&file).unwrap();
-        assert!(text.starts_with("# keep this comment\n"), "{text}");
-        assert!(
-            text.contains("slug = \"stable-project\" # keep this note\n"),
-            "{text}"
-        );
-        assert!(text.ends_with(&other_entry), "{text}");
-        let trusted = specdev_api::trust::load_trusted(&file).unwrap();
-        assert_eq!(trusted[0].slug.as_deref(), Some("stable-project"));
-        assert_eq!(trusted[1].slug.as_deref(), Some("other"));
-
         assert_eq!(
-            offer(root.path(), dir.path(), None, false, None).unwrap(),
-            Outcome::AlreadyTrusted
+            text,
+            format!(
+                "# keep this comment\n[[root]]\npath = {} # my main project\n# keep this note\nadded = \"2026-11-02\"\n\n{other_entry}",
+                quoted(root.path())
+            )
         );
+        let trusted = load(&file).unwrap();
+        assert_eq!(
+            trusted[0],
+            TrustedRoot {
+                path: root.path().to_path_buf(),
+                slug: None
+            }
+        );
+        assert_eq!(trusted[1].slug.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn a_left_behind_entry_is_recognized_by_its_folder_name_too() {
+        let root = project();
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(FILE);
+        fs::write(
+            &file,
+            "[[root]]\npath = \"/gone/Project.Name\"\nadded = \"2026-11-02\"\n",
+        )
+        .unwrap();
+
+        renamed(root.path(), dir.path(), "project-name").unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "[[root]]\npath = {}\nadded = \"2026-11-02\"\n",
+                quoted(root.path())
+            )
+        );
+    }
+
+    #[test]
+    fn entries_that_still_exist_or_name_another_project_stay() {
+        let root = project();
+        let sibling = project();
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(FILE);
+        let before = format!(
+            "[[root]]\npath = {}\nslug = \"alpha\"\nadded = \"2026-11-02\"\n\n[[root]]\npath = \"/gone/gamma\"\nadded = \"2026-11-03\"\n",
+            quoted(sibling.path())
+        );
+        fs::write(&file, &before).unwrap();
+
+        renamed(root.path(), dir.path(), "alpha").unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with(&before), "{text}");
+        let trusted = load(&file).unwrap();
+        assert_eq!(trusted.len(), 3);
+        assert_eq!(trusted[0].slug.as_deref(), Some("alpha"));
+        assert_eq!(
+            trusted[2],
+            TrustedRoot {
+                path: root.path().to_path_buf(),
+                slug: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_trusted_root_only_loses_its_slug_line() {
+        let root = project();
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(FILE);
+        fs::write(
+            &file,
+            format!(
+                "# mine\n[[root]]\npath = '{}'\nslug = \"old\" # keep this note\nadded = \"2026-11-02\"\n",
+                root.path().display()
+            ),
+        )
+        .unwrap();
+
+        renamed(root.path(), dir.path(), "old").unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "# mine\n[[root]]\npath = '{}'\n# keep this note\nadded = \"2026-11-02\"\n",
+                root.path().display()
+            ),
+            "the path line keeps its own spelling"
+        );
+
+        renamed(root.path(), dir.path(), "old").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn a_root_trusted_again_by_init_keeps_its_entry_and_the_one_left_behind_goes() {
+        let root = project();
+        let gamma = project();
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(FILE);
+        fs::write(
+            &file,
+            format!(
+                "# roots\n[[root]]\npath = \"/gone/alpha\"\nslug = \"alpha\" # alpha's note\nadded = \"2026-11-02\"\n\n# gamma, still there\n[[root]]\npath = {}\nslug = \"gamma\" # gamma's note\nadded = \"2026-11-03\"\n\n# trusted again by init\n[[root]]\npath = {}\nslug = \"old\" # the renamed folder\nadded = \"2026-12-15\"\n",
+                quoted(gamma.path()),
+                quoted(root.path())
+            ),
+        )
+        .unwrap();
+
+        renamed(root.path(), dir.path(), "alpha").unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!(
+                "# roots\n# gamma, still there\n[[root]]\npath = {}\nslug = \"gamma\" # gamma's note\nadded = \"2026-11-03\"\n\n# trusted again by init\n[[root]]\npath = {}\n# the renamed folder\nadded = \"2026-12-15\"\n",
+                quoted(gamma.path()),
+                quoted(root.path())
+            )
+        );
+        let trusted = load(&file).unwrap();
+        assert_eq!(trusted.len(), 2);
+        assert_eq!(trusted[1].slug, None);
+        assert_eq!(trusted[1].path, root.path());
+    }
+
+    #[test]
+    fn an_entry_leaves_no_gap_at_the_start_or_the_end_of_the_file() {
+        let root = project();
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(FILE);
+        let mine = format!(
+            "[[root]]\npath = {}\nadded = \"2026-12-15\"\n",
+            quoted(root.path())
+        );
+        let gone = "[[root]]\npath = \"/gone/alpha\"\nadded = \"2026-11-02\"\n";
+
+        // Last entry: the file ends right after the one before it.
+        fs::write(&file, format!("{mine}\n{gone}")).unwrap();
+        renamed(root.path(), dir.path(), "alpha").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+
+        // First entry: the comment above it stays, the gap after it closes.
+        fs::write(&file, format!("# roots\n{gone}\n{mine}")).unwrap();
+        renamed(root.path(), dir.path(), "alpha").unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("# roots\n{mine}")
+        );
     }
 
     #[test]
@@ -462,16 +794,5 @@ mod tests {
             project_slug_at(outside.path(), &trusted).unwrap(),
             derived_slug(outside.path()).unwrap()
         );
-    }
-
-    #[test]
-    fn an_invalid_explicit_slug_never_writes_trust() {
-        let root = project();
-        let dir = TempDir::new().unwrap();
-        let error = offer(root.path(), dir.path(), Some("Not_Valid"), true, None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("invalid project slug"), "{error}");
-        assert!(!dir.path().join(FILE).exists());
     }
 }

@@ -1006,8 +1006,11 @@ fn task_header(task: &Task) -> String {
     let mut lines = vec![
         format!("# {}", task.title),
         format!(
-            "{identity} · {status} · {} · {} · version {}",
-            task.kind, task.priority, task.version
+            "{identity} · {status}{} · {} · {} · version {}",
+            approval_mark(task),
+            task.kind,
+            task.priority,
+            task.version
         ),
     ];
     if !task.labels.is_empty() {
@@ -1020,6 +1023,18 @@ fn task_header(task: &Task) -> String {
         lines.push(format!("scope: {}", task.scope.join(", ")));
     }
     lines.join("\n")
+}
+
+/// What the text reports add to the status of a draft the operator approved:
+/// `draft · approved`, the mark they look for after approving. Approval is
+/// the gate from draft to ready, so only a draft wears it: every task past
+/// draft was approved to get there, and the word would sit on every line.
+fn approval_mark(task: &Task) -> &'static str {
+    if task.approved && task.status == Status::Draft {
+        " · approved"
+    } else {
+        ""
+    }
 }
 
 fn task_markdown(task: &Task) -> String {
@@ -1106,10 +1121,11 @@ impl Report for ListReport {
             .iter()
             .map(|task| {
                 format!(
-                    "{}  {}  {}  {}  {}  {}",
+                    "{}  {}  {}{}  {}  {}  {}",
                     task.id,
                     task.slug.as_deref().unwrap_or("-"),
                     task.status,
+                    approval_mark(task),
                     task.priority,
                     task.kind,
                     task.title
@@ -1674,6 +1690,63 @@ mod tests {
                 .unwrap()
                 .text(),
             "# Ship task commands\nk7f3 · in-progress · feature · p1 · version 3"
+        );
+    }
+
+    #[test]
+    fn an_approved_draft_is_marked_in_show_and_list() {
+        let mut approved = task();
+        approved.id = "a1b2".into();
+        approved.slug = Some("add-search-filters".into());
+        approved.title = "Add search filters".into();
+        approved.status = Status::Draft;
+        approved.stage = None;
+        approved.version = 1;
+        approved.approved = true;
+        let view = TaskView {
+            task: approved.clone(),
+            links: vec![],
+        };
+        let report = ShowReport::new(serde_json::to_value(&view).unwrap()).unwrap();
+        assert!(
+            report.text().starts_with(
+                "# Add search filters\n\
+                 a1b2 · add-search-filters · draft · approved · feature · p1 · version 1\n"
+            ),
+            "{}",
+            report.text()
+        );
+        // The structured formats stay the server's projection: the flag, not the word.
+        let json = serde_json::from_str::<Value>(
+            &output::render(&report, Format::Json).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["task"]["approved"], true);
+        assert_eq!(json["task"]["status"], "draft");
+
+        // A draft not approved yet, and a task past draft, carry no mark.
+        let mut fresh = approved.clone();
+        fresh.id = "c3d4".into();
+        fresh.slug = None;
+        fresh.approved = false;
+        let mut started = task();
+        started.approved = true;
+        let list = TaskList {
+            tasks: vec![approved, fresh, started],
+        };
+        let report = ListReport::new(serde_json::to_value(&list).unwrap()).unwrap();
+        assert_eq!(
+            report.text(),
+            "a1b2  add-search-filters  draft · approved  p1  feature  Add search filters\n\
+             c3d4  -  draft  p1  feature  Add search filters\n\
+             k7f3  -  in-progress  p1  feature  Ship task commands"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                &output::render(&report, Format::Json).unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(&list).unwrap()
         );
     }
 

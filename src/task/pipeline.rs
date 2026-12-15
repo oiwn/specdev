@@ -11,9 +11,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use specdev_api::pipeline::{self, Position};
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, DeleteReply, DeleteRequest, EventKind,
-    ListQuery, MAX_COMMENT, MoveRequest, ScopeRequest, SetIntent, SetRequest,
-    Stage, Status, Task, TaskEvents, TaskList, TaskView,
+    ApproveRequest, DeleteReply, DeleteRequest, ListQuery, MAX_COMMENT,
+    MoveRequest, ScopeRequest, SetIntent, SetRequest, Stage, Status, Task,
+    TaskEvents, TaskList, TaskView,
 };
 
 use crate::changelog::{self, CHANGELOG, changelog_entry, has_entry};
@@ -190,35 +190,6 @@ where
         *intent = Some(remark);
         Ok(changed)
     })
-}
-
-pub(crate) fn comment_stored<C: StoreClient + ?Sized>(
-    client: &C,
-    id: &str,
-    version: u64,
-    kind: EventKind,
-    text: &str,
-) -> Result<Task, String> {
-    let task = fetch_stored(client, id)?;
-    if task.version != version {
-        return Err(
-            super::stale_version_error(id, version, task.version).to_string()
-        );
-    }
-    if !kind.is_comment() {
-        return Err(Error::Usage(format!(
-            "invalid task comment kind '{kind}'; expected one of: comment, report, review, remark"
-        ))
-        .to_string());
-    }
-    let body = super::comment_body(Some(text.to_string()))
-        .map_err(|error| error.to_string())?;
-    let request = CommentRequest { kind, body };
-    client.post::<_, Value>(
-        &specdev_api::routes::TASK_COMMENT.replace("{id}", id),
-        &request,
-    )?;
-    fetch_stored(client, id)
 }
 
 /// Approve the draft the operator read at `version`. A conflict is not

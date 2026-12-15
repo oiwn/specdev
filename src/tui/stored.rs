@@ -401,8 +401,7 @@ impl AppComponent<Msg, NoUserEvent> for StoredTaskView {
         if let Event::Keyboard(key) = ev {
             match key.code {
                 Key::Char(' ') => return Some(Msg::TickCursor),
-                Key::Char('a') => return Some(Msg::CommentTask),
-                Key::Char('A') => return Some(Msg::ApproveTask),
+                Key::Char('a') => return Some(Msg::ApproveTask),
                 _ => {}
             }
         }
@@ -423,10 +422,15 @@ fn header_lines(
     outline: &md::Outline,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let status = task.stage.map_or_else(
+    let mut status = task.stage.map_or_else(
         || task.status.to_string(),
         |stage| format!("{}/{stage}", task.status),
     );
+    // Approval is the gate from draft to ready, so only a draft wears it:
+    // every task past draft was approved to get there.
+    if task.approved && task.status == Status::Draft {
+        status.push_str(" · approved");
+    }
     let labels = if task.labels.is_empty() {
         "-".to_string()
     } else {
@@ -477,7 +481,7 @@ fn wait_line(task: &Task) -> Option<String> {
         Status::Draft if task.approved => {
             Some("approved: waits for the agent".to_string())
         }
-        Status::Draft => Some("waits for your approval (A)".to_string()),
+        Status::Draft => Some("waits for your approval (a)".to_string()),
         Status::Ready => Some("waits to start".to_string()),
         Status::InProgress => Some(task.stage.map_or_else(
             || "in progress".to_string(),
@@ -908,5 +912,54 @@ A paragraph.
         );
         assert!(screen.contains("blocked: waiting for api"), "{screen}");
         assert!(screen.contains("Timeline · no events"), "{screen}");
+    }
+
+    #[test]
+    fn a_asks_to_approve_and_uppercase_a_does_nothing() {
+        let mut view = StoredTaskView::new(theme());
+        view.open(task(), Vec::new());
+        assert_eq!(view.on(&key(Key::Char('a'))), Some(Msg::ApproveTask));
+        // The key that used to approve is a plain letter to the body now.
+        assert_eq!(view.on(&key(Key::Char('A'))), None);
+        assert_eq!(view.target(), Some((0, None)));
+    }
+
+    #[test]
+    fn an_approved_draft_wears_the_mark_in_its_header() {
+        let mut draft = task();
+        draft.status = Status::Draft;
+        draft.stage = None;
+        let mut view = StoredTaskView::new(theme());
+        view.open(draft.clone(), Vec::new());
+        let (_, rows) = drawn(&mut view, 120, 24);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("k7f3 · draft · feature · p1 · v12"),
+            "{screen}"
+        );
+        assert!(screen.contains("waits for your approval (a)"), "{screen}");
+        assert!(!screen.contains("approved"), "{screen}");
+
+        draft.approved = true;
+        view.open(draft, Vec::new());
+        let (_, rows) = drawn(&mut view, 120, 24);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("k7f3 · draft · approved · feature · p1 · v12"),
+            "{screen}"
+        );
+        assert!(screen.contains("approved: waits for the agent"), "{screen}");
+
+        // Past draft the status says it: only a draft wears the mark.
+        let mut started = task();
+        started.approved = true;
+        view.open(started, Vec::new());
+        let (_, rows) = drawn(&mut view, 120, 24);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("k7f3 · in-progress/verify · feature · p1 · v12"),
+            "{screen}"
+        );
+        assert!(!screen.contains("approved"), "{screen}");
     }
 }

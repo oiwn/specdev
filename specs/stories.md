@@ -17,7 +17,7 @@ What the operator can do in the TUI, written as stories: the situation, the keys
 3. **Open a folder.** Specs in subfolders sit under fold rows (`▸ research  12`). On a fold row, Enter, `→`, `l` or Space opens it; the same keys or `←`/`h` close it. On a file inside a folder, `←`/`h` moves up to the folder's row. Folders start folded, except the one holding the cursor's file; fold state lasts for the session.
 4. **See closed tasks.** The `done` row is a fold like a folder: open it to list done and dropped tasks.
 5. **Go to the view.** On a file or task, `→`, `l`, Enter or `g` focuses the view; `Tab` switches panes either way.
-6. **Act on the view from the files pane.** `c` and `e` focus the view and act on its cursor target, as if pressed there (add a remark, continue the thread). `a` adds a timeline comment on the selected stored task. On a stored draft, `A` approves it (asks y/n).
+6. **Act on the view from the files pane.** `c` and `e` focus the view and act on its cursor target, as if pressed there (add a remark, continue the thread). On a stored draft, `a` approves it (asks y/n).
 
 ## 3. Read in the view
 
@@ -37,9 +37,9 @@ What the operator can do in the TUI, written as stories: the situation, the keys
 
 ## 5. Stored tasks
 
-1. **Review a draft.** Select the draft, go to the view, walk the Plan, step into lists to pick items, `c` on anything I disagree with. When everything reads right and my remarks are answered, `A`, then `y`: the header turns to "approved: waits for the agent". `A` is refused while an unanswered `^^^` is left, when the task isn't a draft, or when it is already approved.
+1. **Review a draft.** Select the draft, go to the view, walk the Plan, step into lists to pick items, `c` on anything I disagree with. When everything reads right and my remarks are answered, `a`, then `y` (the popup says what approving does): a notice confirms it, and the header and the task list mark the draft `approved`. `a` is refused while an unanswered `^^^` is left, when the task isn't a draft, or when it is already approved.
 2. **Tick what I checked.** In item mode on a checkbox item (say, a Manual check), Space ticks or unticks it. The tick shows at once in gray and turns normal when the store confirms.
-3. **Leave a note on the task, not on a line.** `a` opens the composer for a timeline comment on the open stored task.
+3. **Leave a note on the task.** `c` on the line it concerns (the title or Summary for the task as a whole) leaves a `^^^` remark in the task itself; the TUI writes no timeline comments.
 4. **Accept a result.** The task is magenta with "waits for your acceptance". Read the Summary and the timeline, then tell the agent; it runs `task done`. The TUI doesn't close tasks.
 5. **Read what happened.** The timeline under the body says who did what, in words: `orch edited Plan (+6 −2 lines)`, `operator ticked Acceptance 2 "cargo test passes"`, `set priority p2 → p1`. A run of my own remarks folds into one dimmed line (`operator 3 remarks on Plan`), so the agent's moves stand out. `specdev task log <id>` prints the same lines.
 6. **Edit while the store is slow.** Edits show at once, queue behind each other (`saving N…`, then `saved`), and roll back with the reason on a refusal. A conflict with someone else's edit reloads the task.

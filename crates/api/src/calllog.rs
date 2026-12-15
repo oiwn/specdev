@@ -18,6 +18,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+/// A line the CLI wrote before it wrote events: one `specdev` invocation.
+#[derive(Debug, Serialize)]
+pub struct CliCall {
+    pub source: &'static str,
+    pub ts_ms: u64,
+    pub ms: u64,
+    pub version: String,
+    pub session: String,
+    pub cwd: String,
+    /// Arguments after the binary name, prose included.
+    pub argv: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
+    pub exit: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
 /// Header carrying the caller's session, so server lines join CLI lines.
 pub const SESSION_HEADER: &str = "specdev-session";
 
@@ -67,26 +87,6 @@ pub fn append(record: &impl Serialize) -> io::Result<()> {
         .mode(0o600)
         .open(&path)?
         .write_all(&line)
-}
-
-/// A line the CLI wrote before it wrote events: one `specdev` invocation.
-#[derive(Debug, Serialize)]
-pub struct CliCall {
-    pub source: &'static str,
-    pub ts_ms: u64,
-    pub ms: u64,
-    pub version: String,
-    pub session: String,
-    pub cwd: String,
-    /// Arguments after the binary name, prose included.
-    pub argv: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stdin: Option<String>,
-    pub exit: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
 }
 
 /// `YYYY-MM` in UTC: the date of the RFC 3339 datetime.

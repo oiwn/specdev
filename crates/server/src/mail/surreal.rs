@@ -106,7 +106,8 @@ impl SurrealMail {
         match self.projects.get(slug).await {
             Ok(_) => Ok(()),
             Err(ProjectError::NotFound(message))
-            | Err(ProjectError::Invalid(message)) => {
+            | Err(ProjectError::Invalid(message))
+            | Err(ProjectError::Conflict(message)) => {
                 Err(MailError::Invalid(message))
             }
             Err(ProjectError::Unconfigured) => Err(MailError::Unconfigured),

@@ -287,16 +287,16 @@ const REVIEW: &[Step] = &[
         ANSWER,
     ),
     Step(
-        &[Key(Char('A'))],
+        &[Key(Char('a'))],
         1600,
-        "Press A to review the approval prompt.",
-        "approve draft",
+        "Press a: the popup says what approving does.",
+        "Records your approval. The agent may then move it draft → ready and start the work.",
     ),
     Step(
         &[Key(Char('y'))],
         2300,
         "Press y to approve the draft.",
-        "approved: waits for the agent",
+        "draft · approved",
     ),
 ];
 
@@ -707,17 +707,30 @@ fn splits_bold_box_drawing_and_pins_fallback_symbols() {
 #[test]
 fn review_story_opens_on_the_draft_task() {
     let story = play(DRAFT, REVIEW);
-    let first: String = story.frames[0]
-        .rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|(text, _)| text.as_str())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = |frame: &Frame| -> String {
+        frame
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let first = text(&story.frames[0]);
     assert!(first.contains("Add search filters"));
     assert!(first.contains("waits for your approval"));
     assert!(first.contains("── tasks"));
+    // Approving shows in the popup, then in the notice and the header.
+    let prompt = text(&story.frames[story.frames.len() - 2]);
+    assert!(prompt.contains(" approve draft "), "{prompt}");
+    assert!(prompt.contains("Approve a101?"), "{prompt}");
+    let last = text(&story.frames[story.frames.len() - 1]);
+    assert!(
+        last.contains("a101 approved: the agent can now start it"),
+        "{last}"
+    );
+    assert!(last.contains("waits for the agent"), "{last}");
 }

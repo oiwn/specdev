@@ -130,7 +130,7 @@ fn init_is_idempotent_no_overwrite() {
 }
 
 #[test]
-fn init_trusts_git_root_only_when_asked_and_updates_an_explicit_slug() {
+fn init_trusts_git_root_only_when_asked() {
     let project = TempDir::new().unwrap();
     fs::create_dir(project.path().join(".git")).unwrap();
     let home = TempDir::new().unwrap();
@@ -144,63 +144,41 @@ fn init_trusts_git_root_only_when_asked_and_updates_an_explicit_slug() {
     assert!(out.contains("is not trusted"), "{out}");
     assert!(!specdev_home.exists());
 
-    let (out, _, code) = run_env(
-        project.path(),
-        &["init", "-y", "--slug", "stable-project"],
-        &env,
-    );
+    let (out, _, code) = run_env(project.path(), &["init", "-y"], &env);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Trusted"), "{out}");
     let root = fs::canonicalize(project.path()).unwrap();
     let text = fs::read_to_string(&file).unwrap();
     assert!(
-        text.contains(&format!("path = \"{}\"", root.display())),
+        text.contains(&format!("path = \"{}\"\n", root.display())),
         "{text}"
     );
+    // The folder names the project: no slug line is written.
+    assert!(!text.contains("slug"), "{text}");
     let trusted = specdev_api::trust::load_trusted(&file).unwrap();
-    assert_eq!(trusted[0].slug.as_deref(), Some("stable-project"));
+    assert_eq!(trusted[0].slug, None);
 
     // Already trusted: no prompt, no second entry.
     let (_, _, code) = run_env(project.path(), &["init", "-y"], &env);
     assert_eq!(code, 0);
-    assert_eq!(
-        fs::read_to_string(&file)
-            .unwrap()
-            .matches("[[root]]")
-            .count(),
-        1
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
 
-    // An explicit change is announced and updates the existing entry. Omitting
-    // --slug later preserves that stable identity.
-    let (out, _, code) = run_env(
+    // There is no --slug any more; the trust file stays as it is.
+    let (_, err, code) = run_env(
         project.path(),
-        &["init", "-y", "--slug", "renamed-project"],
+        &["init", "-y", "--slug", "stable-project"],
         &env,
     );
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("Updating project slug"), "{out}");
-    let trusted = specdev_api::trust::load_trusted(&file).unwrap();
-    assert_eq!(trusted.len(), 1);
-    assert_eq!(trusted[0].slug.as_deref(), Some("renamed-project"));
-    let (_, _, code) = run_env(project.path(), &["init", "-y"], &env);
-    assert_eq!(code, 0);
-    let trusted = specdev_api::trust::load_trusted(&file).unwrap();
-    assert_eq!(trusted[0].slug.as_deref(), Some("renamed-project"));
-
-    let before = fs::read_to_string(&file).unwrap();
-    let (_, err, code) =
-        run_env(project.path(), &["init", "-y", "--slug", "Not_Valid"], &env);
-    assert_eq!(code, 1);
-    assert!(err.contains("invalid project slug"), "{err}");
-    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--slug"), "{err}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
 
     // Not a git root: skipped even with -y.
     let plain = TempDir::new().unwrap();
     let (out, _, code) = run_env(plain.path(), &["init", "-y"], &env);
     assert_eq!(code, 0);
     assert!(out.contains("not a git project root"), "{out}");
-    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
 }
 
 #[test]
@@ -215,8 +193,10 @@ fn init_derives_the_folder_slug_and_shows_a_running_server_project() {
     let (_, err, code) = run_env(&project, &["init", "-y"], &env);
     assert_eq!(code, 0, "{err}");
     let file = specdev_home.join("trusted.toml");
+    // No slug line is written; the project is named by its folder.
     let trusted = specdev_api::trust::load_trusted(&file).unwrap();
-    assert_eq!(trusted[0].slug.as_deref(), Some("project-name"));
+    assert_eq!(trusted[0].slug, None);
+    assert!(!fs::read_to_string(&file).unwrap().contains("slug"));
 
     let record = serde_json::json!({
         "slug": "project-name", "name": "Project.Name", "description": "",
@@ -240,6 +220,38 @@ fn init_derives_the_folder_slug_and_shows_a_running_server_project() {
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with("GET /projects/project-name HTTP/1.1\r\n"));
+}
+
+#[test]
+fn init_points_at_the_rename_of_a_trusted_folder_that_no_longer_exists() {
+    let project = TempDir::new().unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    let home = TempDir::new().unwrap();
+    let specdev_home = home.path().join(".specdev");
+    fs::create_dir(&specdev_home).unwrap();
+    let file = specdev_home.join("trusted.toml");
+    let before = "[[root]]\npath = \"/code/alpha\"\nslug = \"alpha\"\nadded = \"2026-11-02\"\n\n[[root]]\npath = \"/gone/Project.Name\"\nadded = \"2026-11-10\"\n";
+    fs::write(&file, before).unwrap();
+    let env = [("SPECDEV_HOME", specdev_home.as_path())];
+    let hints = [
+        "trusted folder /code/alpha no longer exists; if this folder is it, run `specdev project rename alpha`",
+        "trusted folder /gone/Project.Name no longer exists; if this folder is it, run `specdev project rename project-name`",
+    ];
+
+    // Printed next to the hint and next to the prompt's answer alike; it is
+    // all `init` does about it: the stale entry stays, and only the folder
+    // `init` runs in gets trusted.
+    for (args, entries) in [(vec!["init"], 2), (vec!["init", "-y"], 3)] {
+        let (out, err, code) = run_env(project.path(), &args, &env);
+        assert_eq!(code, 0, "{err}");
+        for hint in hints {
+            assert!(out.contains(&format!("{hint}\n")), "{args:?}: {out}");
+        }
+        assert_eq!(out.matches("no longer exists").count(), 2, "{out}");
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with(before), "{text}");
+        assert_eq!(text.matches("[[root]]").count(), entries, "{text}");
+    }
 }
 
 #[test]
@@ -1633,6 +1645,115 @@ fn project_defaults_to_the_trusted_slug_from_a_subfolder() {
             request.contains(&format!("specdev-root: {}\r\n", sub.display())),
             "{request}"
         );
+    }
+}
+
+/// The slug `specdev` derives from a folder name, the way the API does.
+fn folder_slug(root: &Path) -> String {
+    let mut slug = String::new();
+    for character in root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_lowercase()
+        .chars()
+    {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            slug.push(character);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').chars().take(32).collect()
+}
+
+#[test]
+fn project_rename_needs_a_terminal_and_then_writes_nothing() {
+    let project = TempDir::new().unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    let root = fs::canonicalize(project.path()).unwrap();
+    // The tempdir is the renamed folder, so its name is the default new slug.
+    let mine = folder_slug(&root);
+    let home = TempDir::new().unwrap();
+    let specdev_home = home.path().join(".specdev");
+    fs::create_dir(&specdev_home).unwrap();
+    let file = specdev_home.join("trusted.toml");
+    let before = "[[root]]\npath = \"/gone/alpha\"\nslug = \"alpha\"\nadded = \"2026-11-02\"\n";
+    fs::write(&file, before).unwrap();
+    let env = [("SPECDEV_HOME", specdev_home.to_str().unwrap())];
+    let preview = |to: &str| {
+        serde_json::json!({
+            "from": "alpha", "to": to, "dry_run": true,
+            "tasks": 3, "threads": 1, "messages": 2, "cursors": 1
+        })
+        .to_string()
+    };
+
+    // `y` on a piped stdin is no terminal: the dry run shows what would
+    // move, then the command refuses. One reply is queued per run, so a
+    // write request would take the next run's reply and show in the exit
+    // code, the output, and the request count.
+    let (socket, server) = fake_server(
+        project.path(),
+        vec![("200 OK", preview("beta")), ("200 OK", preview(&mine))],
+    );
+    for (args, to) in [
+        (vec!["project", "rename", "alpha", "beta"], "beta"),
+        (vec!["project", "rename", "alpha"], mine.as_str()),
+    ] {
+        let (out, err, code) =
+            msg_with_env(root.as_path(), &socket, &args, "y\n", &env);
+        assert_eq!(code, 1, "{args:?}: {out}{err}");
+        assert!(
+            out.contains(&format!(
+                "Rename project alpha → {to} (3 tasks, 1 thread, 2 messages)? [y/N] "
+            )),
+            "{args:?}: {out}"
+        );
+        assert!(!out.contains("Renamed alpha"), "{args:?}: {out}");
+        assert!(err.contains("needs a terminal"), "{args:?}: {err}");
+        assert!(!err.contains("not running"), "{args:?}: {err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), before, "{args:?}");
+    }
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2, "dry runs only: {requests:?}");
+    for (request, to) in requests.iter().zip(["beta", mine.as_str()]) {
+        assert!(
+            request.starts_with("POST /projects/alpha/rename HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains(&format!("specdev-root: {}\r\n", root.display())),
+            "{request}"
+        );
+        assert_eq!(
+            task_request_json(request),
+            serde_json::json!({"to": to, "dry_run": true})
+        );
+    }
+
+    // Both slugs are checked before any request; the prompt is text only.
+    let offline = project.path().join("no-server.sock");
+    for (args, expected) in [
+        (
+            vec!["project", "rename", "Not_Valid"],
+            "invalid project slug \"Not_Valid\"",
+        ),
+        (
+            vec!["project", "rename", "alpha", "Bad Slug"],
+            "invalid project slug \"Bad Slug\"",
+        ),
+        (
+            vec!["project", "rename", "alpha", "--format", "json"],
+            "does not support --format",
+        ),
+    ] {
+        let (_, err, code) =
+            msg_with_env(root.as_path(), &offline, &args, "", &env);
+        assert_eq!(code, 1, "{args:?}: {err}");
+        assert!(err.contains(expected), "{args:?}: {err}");
+        assert!(!err.contains("not running"), "{args:?}: {err}");
     }
 }
 
@@ -3998,6 +4119,88 @@ fn task_list_sends_filters_and_prints_one_line_per_task() {
             request.contains("\r\nspecdev-agent: worker-2\r\n"),
             "{request}"
         );
+    }
+}
+
+#[test]
+fn task_show_brief_and_list_mark_an_approved_draft_in_text_only() {
+    let tmp = TempDir::new().unwrap();
+    let mut draft = task_fixture();
+    draft["status"] = serde_json::json!("draft");
+    draft["stage"] = serde_json::Value::Null;
+    draft["version"] = serde_json::json!(1);
+    draft["approved"] = serde_json::json!(true);
+    let mut fresh = draft.clone();
+    fresh["id"] = serde_json::json!("a2b3");
+    fresh["slug"] = serde_json::json!("fresh-draft");
+    fresh["title"] = serde_json::json!("Fresh draft");
+    fresh["approved"] = serde_json::json!(false);
+    // Approved in the store, but past draft: the status says it, no mark.
+    let mut started = task_fixture();
+    started["id"] = serde_json::json!("c4d5");
+    started["approved"] = serde_json::json!(true);
+    let view = serde_json::json!({"task": draft, "links": []});
+    let events = serde_json::json!({"events": []});
+    let list = serde_json::json!({"tasks": [view["task"].clone(), fresh, started]});
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", view.to_string()),
+            ("200 OK", view.to_string()),
+            ("200 OK", view.to_string()),
+            ("200 OK", events.to_string()),
+            ("200 OK", list.to_string()),
+            ("200 OK", list.to_string()),
+        ],
+    );
+    let run = |args: &[&str]| msg_with_env(tmp.path(), &socket, args, "", &[]);
+    let header = |status: &str| {
+        format!(
+            "# Ship task commands\nk7f3 · ship-task-cli · {status} · feature · p1 · version 1\n"
+        )
+    };
+
+    let (out, err, code) = run(&["task", "show", "k7f3"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(&header("draft · approved")), "{out}");
+    let (out, err, code) = run(&["task", "show", "k7f3", "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        view
+    );
+
+    // The agent's brief carries the approval in its first lines.
+    let (out, err, code) = run(&["task", "brief", "k7f3"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(&header("draft · approved")), "{out}");
+
+    let (out, err, code) = run(&["task", "list"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "k7f3  ship-task-cli  draft · approved  p1  feature  Ship task commands\n\
+         a2b3  fresh-draft  draft  p1  feature  Fresh draft\n\
+         c4d5  ship-task-cli  in-progress  p1  feature  Ship task commands"
+    );
+    let (out, err, code) = run(&["task", "list", "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        list
+    );
+
+    let requests = server.join().unwrap();
+    let expected = [
+        "GET /tasks/k7f3 HTTP/1.1\r\n",
+        "GET /tasks/k7f3 HTTP/1.1\r\n",
+        "GET /tasks/k7f3 HTTP/1.1\r\n",
+        "GET /tasks/k7f3/events HTTP/1.1\r\n",
+        "GET /tasks HTTP/1.1\r\n",
+        "GET /tasks HTTP/1.1\r\n",
+    ];
+    for (request, head) in requests.iter().zip(expected) {
+        assert!(request.starts_with(head), "{request}");
     }
 }
 

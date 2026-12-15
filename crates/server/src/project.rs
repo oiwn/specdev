@@ -8,7 +8,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use specdev_api::project::{
-    MAX_DESCRIPTION, MAX_NAME, MAX_REMOTE, Project, ProjectPatch, valid_slug,
+    MAX_DESCRIPTION, MAX_NAME, MAX_REMOTE, Project, ProjectPatch, ProjectRenamed,
+    valid_slug,
 };
 
 pub use surreal::SurrealProjects;
@@ -24,6 +25,9 @@ pub enum ProjectError {
     /// The request breaks a slug, name, or field rule.
     #[error("{0}")]
     Invalid(String),
+    /// The target of a rename already has tasks or mail.
+    #[error("{0}")]
+    Conflict(String),
     #[error(
         "the task store is unconfigured: set SURREALDB_HOST, SURREALDB_NAMESPACE, SURREALDB_NAME, SURREALDB_USER, and SURREALDB_PASSWORD in .env (docs/server.md)"
     )]
@@ -57,6 +61,16 @@ pub trait ProjectRepo: Send + Sync {
         slug: &'a str,
         patch: ProjectPatch,
     ) -> BoxFuture<'a, Result<Project, ProjectError>>;
+
+    /// Move the project and every row that carries its slug from `from` to
+    /// `to` in one transaction. A dry run runs the same refusals and returns
+    /// the counts without writing.
+    fn rename<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+        dry_run: bool,
+    ) -> BoxFuture<'a, Result<ProjectRenamed, ProjectError>>;
 }
 
 pub(crate) fn check_slug(slug: &str) -> Result<(), ProjectError> {

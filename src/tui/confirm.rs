@@ -1,4 +1,4 @@
-//! Confirmation for delete and quit.
+//! Confirmation for delete, approve and quit.
 //!
 //! The model mounts the popup with a question and umounts it once it is
 //! answered. It pushes the box through attributes
@@ -83,8 +83,25 @@ impl Component for ConfirmPopup {
     fn view(&mut self, f: &mut Frame, area: Rect) {
         let theme = &self.theme;
         let deleting_task = self.title == " delete task ";
-        let width = if deleting_task { 56 } else { 40 };
-        let height = self.question.lines().count() as u16 + 4;
+        let approving = self.title == " approve draft ";
+        // The approval explains itself in one long sentence: the box is as
+        // wide as its longest line, where the others keep a fixed width.
+        let width = if approving {
+            longest_line(&self.question) as u16 + 4
+        } else if deleting_task {
+            56
+        } else {
+            40
+        };
+        // Borders and padding; on a screen narrower than the box, a line
+        // that no longer fits wraps at its words rather than being cut.
+        let inner_width = width.min(area.width).saturating_sub(4) as usize;
+        let question: Vec<String> = self
+            .question
+            .lines()
+            .flat_map(|line| wrap_words(line, inner_width))
+            .collect();
+        let height = question.len() as u16 + 4;
         let popup = centered(area, width, height);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -112,10 +129,9 @@ impl Component for ConfirmPopup {
         keys.extend(key("n", " no", theme.remark));
         keys.push(Span::raw("   "));
         keys.push(Span::styled("esc cancel", theme.muted));
-        let mut text: Vec<Line> = self
-            .question
-            .lines()
-            .map(|line| Line::styled(line.to_string(), theme.heading))
+        let mut text: Vec<Line> = question
+            .into_iter()
+            .map(|line| Line::styled(line, theme.heading))
             .collect();
         text.push(Line::raw(""));
         text.push(Line::from(keys));
@@ -185,7 +201,10 @@ fn question(pending: &Pending) -> String {
             format!("Delete \"^^^ {}\"?", short(remark_text(original)))
         }
         Pending::Approve { id, title, .. } => {
-            format!("Approve {id}?\n{}", short(title))
+            format!(
+                "Approve {id}?\n{}\nRecords your approval. The agent may then move it draft → ready and start the work.\nOpen ^^^ remarks still block that move.",
+                short(title)
+            )
         }
         Pending::DeleteTask {
             id, slug, title, ..
@@ -205,6 +224,34 @@ pub(super) fn centered(area: Rect, width: u16, height: u16) -> Rect {
         width: w,
         height: height.min(area.height),
     }
+}
+
+/// Columns of the longest line of `text`.
+fn longest_line(text: &str) -> usize {
+    text.lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// `line` in rows of at most `width` columns, broken at its spaces. A word
+/// too long for a row gets one of its own, where the box cuts it; a line
+/// that fits is returned as it is.
+fn wrap_words(line: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for word in line.split(' ') {
+        if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > width
+        {
+            rows.push(std::mem::take(&mut row));
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(word);
+    }
+    rows.push(row);
+    rows
 }
 
 #[cfg(test)]
@@ -230,6 +277,16 @@ mod tests {
             title: format!("Finished work {}", "x".repeat(40)),
         }
     }
+
+    fn approve() -> Pending {
+        Pending::Approve {
+            id: "k7f3".into(),
+            version: 3,
+            title: "Show stored tasks".into(),
+        }
+    }
+
+    const EXPLANATION: &str = "Records your approval. The agent may then move it draft → ready and start the work.";
 
     /// A mounted popup after the model pushed the question.
     fn shown(pending: &Pending) -> ConfirmPopup {
@@ -327,6 +384,13 @@ mod tests {
         assert_eq!(
             ConfirmPopup::bar(&delete_task()),
             ("delete task k7f3 finished-work?".to_string(), DELETE_KEYS)
+        );
+        assert_eq!(
+            ConfirmPopup::bar(&approve()),
+            (
+                "approve k7f3?".to_string(),
+                "y approve · n or Esc leaves it a draft"
+            )
         );
     }
 
@@ -472,6 +536,89 @@ mod tests {
         let yes = cell_of(&buffer, &rows, "y yes");
         assert!(yes.modifier.contains(Modifier::BOLD));
         assert_eq!(yes.fg, popup.theme.task_blocked.fg.unwrap());
+    }
+
+    #[test]
+    fn the_approve_box_says_what_approving_does() {
+        let mut popup = shown(&approve());
+        assert_eq!(popup.title, " approve draft ");
+        // Wide enough for the longest line: every sentence on one row.
+        let (buffer, rows) = drawn(&mut popup, 100, 20);
+        let top = rows
+            .iter()
+            .position(|row| row.contains("╭ approve draft "))
+            .unwrap();
+        for question in [
+            "Approve k7f3?",
+            "Show stored tasks",
+            EXPLANATION,
+            "Open ^^^ remarks still block that move.",
+        ] {
+            assert!(
+                rows[top + 1..top + 5]
+                    .iter()
+                    .any(|row| row.contains(question)),
+                "`{question}` missing: {rows:#?}"
+            );
+            assert_eq!(
+                cell_of(&buffer, &rows, question).fg,
+                popup.theme.heading.fg.unwrap()
+            );
+        }
+        assert!(rows[top + 5].trim().trim_matches('│').trim().is_empty());
+        assert!(rows[top + 6].contains("y yes   n no   esc cancel"));
+        let cells: Vec<char> = rows[top].chars().collect();
+        let left = cells.iter().position(|&c| c == '╭').unwrap();
+        let right = cells.iter().position(|&c| c == '╮').unwrap();
+        assert_eq!(
+            (left, right - left + 1),
+            ((100 - 87) / 2, 87),
+            "as wide as its longest line, in the middle: {rows:#?}"
+        );
+        // Approving is a go, not a destruction: `y` keeps the done color.
+        let yes = cell_of(&buffer, &rows, "y yes");
+        assert!(yes.modifier.contains(Modifier::BOLD));
+        assert_eq!(yes.fg, popup.theme.checkbox_done.fg.unwrap());
+    }
+
+    #[test]
+    fn a_narrow_screen_wraps_the_explanation_at_its_words() {
+        let mut popup = shown(&approve());
+        // An 80-column screen: the box fills it and the long sentence takes
+        // two rows, complete, rather than being cut at the edge.
+        let (_, rows) = drawn(&mut popup, 80, 20);
+        let top = rows
+            .iter()
+            .position(|row| row.contains("╭ approve draft "))
+            .unwrap();
+        assert!(rows[top].starts_with("╭ approve draft "), "{rows:#?}");
+        assert!(rows[top].ends_with('╮'), "{rows:#?}");
+        let inside = |row: &str| row.trim().trim_matches('│').trim().to_string();
+        assert_eq!(inside(&rows[top + 1]), "Approve k7f3?");
+        assert_eq!(inside(&rows[top + 2]), "Show stored tasks");
+        assert_eq!(
+            inside(&rows[top + 3]),
+            "Records your approval. The agent may then move it draft → ready and start"
+        );
+        assert_eq!(inside(&rows[top + 4]), "the work.");
+        assert_eq!(
+            inside(&rows[top + 5]),
+            "Open ^^^ remarks still block that move."
+        );
+        assert!(rows[top + 7].contains("y yes   n no   esc cancel"));
+    }
+
+    #[test]
+    fn lines_wrap_at_words_and_a_long_word_gets_its_own_row() {
+        assert_eq!(wrap_words("", 10), vec![""]);
+        assert_eq!(wrap_words("fits here", 20), vec!["fits here"]);
+        assert_eq!(wrap_words("fits here", 9), vec!["fits here"]);
+        assert_eq!(wrap_words("fits here", 8), vec!["fits", "here"]);
+        assert_eq!(wrap_words("a bbb ccc", 7), vec!["a bbb", "ccc"]);
+        assert_eq!(wrap_words("oneword", 3), vec!["oneword"]);
+        assert_eq!(wrap_words("oneword next", 0), vec!["oneword", "next"]);
+        assert_eq!(longest_line("short\nmuch longer line\n"), 16);
+        assert_eq!(longest_line(""), 0);
     }
 
     #[test]

@@ -79,7 +79,7 @@ const SPEC_CORE_FILES: [&str; 5] = [
 
 /// Scaffold `specs/`, then offer to trust this directory for specdev-server.
 /// The trust step runs on every `init`, also when specs/ is complete.
-pub fn run(yes: bool, slug: Option<&str>) -> Result<(), Error> {
+pub fn run(yes: bool) -> Result<(), Error> {
     use std::io::IsTerminal;
     init_at(Path::new("specs"))?;
     let root = crate::trust::project_root()?;
@@ -90,13 +90,10 @@ pub fn run(yes: bool, slug: Option<&str>) -> Result<(), Error> {
     } else {
         None
     };
-    let outcome =
-        crate::trust::offer(&root, &crate::trust::home(), slug, yes, input)?;
+    let outcome = crate::trust::offer(&root, &crate::trust::home(), yes, input)?;
     if matches!(
         outcome,
-        crate::trust::Outcome::Added
-            | crate::trust::Outcome::Updated
-            | crate::trust::Outcome::AlreadyTrusted
+        crate::trust::Outcome::Added | crate::trust::Outcome::AlreadyTrusted
     ) {
         let slug = crate::trust::project_slug(&root)?;
         crate::project::show_if_running(&slug)?;

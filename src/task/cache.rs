@@ -11,8 +11,8 @@ use specdev_api::paths;
 use specdev_api::task::{ListQuery, Task, TaskList};
 
 pub(crate) use super::pipeline::{
-    StoreClient, approve_stored, comment_stored, delete_stored, fetch_stored,
-    remark_stored, tick_stored,
+    StoreClient, approve_stored, delete_stored, fetch_stored, remark_stored,
+    tick_stored,
 };
 use crate::lock::write_atomic;
 use crate::service::Client;

@@ -43,7 +43,7 @@
   <section class="section shell" aria-labelledby="checks-title">
     <div class="section-head">
       <h2 id="checks-title">Tick a check and read what happened</h2>
-      <p>Step into a stored task's Manual checks list with <kbd>→</kbd>, select a checkbox, and press <kbd>Space</kbd>. The timeline below the task records who ticked a check or edited the plan. Press <kbd>a</kbd> to add a timeline comment. <code>specdev task log &lt;id&gt;</code> prints the same events.</p>
+      <p>Step into a stored task's Manual checks list with <kbd>→</kbd>, select a checkbox, and press <kbd>Space</kbd>. The timeline below the task records who ticked a check or edited the plan. To say something about the task, press <kbd>c</kbd> on a line and leave a <code>^^^</code> remark in the task itself. <code>specdev task log &lt;id&gt;</code> prints the same events.</p>
     </div>
     <figure data-demo="{{ get_url(path='demos/tui-tick.json') }}">
       <figcaption class="demo-title">specdev tui · Manual checks and timeline</figcaption>
@@ -56,7 +56,7 @@
       <h2 id="confirm-title">Approve a draft or delete a closed task</h2>
     </div>
     <ul class="tui-notes">
-      <li><strong>Approve.</strong> Once the draft is ready and its remarks are answered, press <kbd>A</kbd>. Confirm with <kbd>y</kbd> and the header shows that the approved draft is waiting for the agent.</li>
+      <li><strong>Approve.</strong> Once the draft is ready and its remarks are answered, press <kbd>a</kbd>. The window says what approving does; confirm with <kbd>y</kbd> and the header and the task list mark the draft <code>approved</code>, waiting for the agent.</li>
       <li><strong>Delete.</strong> Expand <code>done</code>, select a done or dropped task, and press <kbd>d</kbd>. The confirmation names the task and warns that its timeline and links will be removed too. Press <kbd>y</kbd> to delete it.</li>
       <li>In either confirmation box, press <kbd>n</kbd> or <kbd>Esc</kbd> to cancel.</li>
     </ul>
@@ -79,7 +79,7 @@
       <li><strong>Browse.</strong> <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd> move. <kbd>t</kbd>, <kbd>r</kbd>, and <kbd>s</kbd> jump to tasks, tracks, and specs.</li>
       <li><strong>Read.</strong> <kbd>Tab</kbd> switches panes. In the view, <kbd>→</kbd> steps into a list and <kbd>←</kbd> returns to block mode.</li>
       <li><strong>Review.</strong> <kbd>c</kbd> adds a remark, <kbd>e</kbd> continues a thread, <kbd>a</kbd> comments on a stored task, and <kbd>Space</kbd> toggles a selected stored-task checkbox.</li>
-      <li><strong>Act.</strong> <kbd>A</kbd> approves a draft. <kbd>d</kbd> deletes an unanswered remark or a selected closed task.</li>
+      <li><strong>Act.</strong> <kbd>a</kbd> approves a draft. <kbd>d</kbd> deletes an unanswered remark or a selected closed task.</li>
       <li><strong>Commands.</strong> <kbd>Ctrl+P</kbd> opens the palette, <kbd>?</kbd> opens keyboard help, and <kbd>q</kbd> quits.</li>
     </ul>
   </section>

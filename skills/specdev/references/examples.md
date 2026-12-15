@@ -23,7 +23,7 @@ specdev task edit k7f3 --version 1 \
 - [ ] `cargo test caption`'
 ```
 
-The edit returns version 2. Present the draft and ask the user to approve it. They press `A` on it in `specdev tui`, or say "approved" in chat; only in the chat case run `task approve`. Then move to ready and start implementation before touching code.
+The edit returns version 2. Present the draft and ask the user to approve it. They press `a` on it in `specdev tui`, or say "approved" in chat; only in the chat case run `task approve`. Then move to ready and start implementation before touching code.
 
 ```sh
 specdev task approve k7f3
@@ -123,7 +123,7 @@ specdev task advance k7f3 --to review
 
 If the command fails, do not tick it. Move to fix with `specdev task advance k7f3 --to fix`, repair the failure, and verify again. The same pattern applies to unticked Plan items before verify, missing Review prose before approval, and unticked Manual checks or a missing Summary before done.
 
-A draft → ready refusal names its own remedy: resolve open `^^^` remarks with `task edit`, get the user's approval (TUI `A`, or their yes and `task approve`), compress resolved dialogue, then advance. Never bypass a gate by changing state some other way.
+A draft → ready refusal names its own remedy: resolve open `^^^` remarks with `task edit`, get the user's approval (TUI `a`, or their yes and `task approve`), compress resolved dialogue, then advance. Never bypass a gate by changing state some other way.
 
 ## Example 4: A remark in a spec file
 

@@ -21,10 +21,10 @@
 //! (`ComposerPane::attributes`, `ConfirmPopup::attributes`):
 //!
 //! - `Composer`: `Title` is the box title (" comment ", " comment on item ",
-//!   " task comment ", or " edit remark "), `Text` the quoted target, `Value` the text the
-//!   editor opens with (a kept draft, the remark being edited, or empty).
-//! - `Confirm`: `Title` (" quit " or " delete remark ") and `Text` (the
-//!   question).
+//!   or " edit remark "), `Text` the quoted target, `Value` the text the
+//!   editor opens with (a kept draft or the remark being edited).
+//! - `Confirm`: `Title` (" quit ", " delete remark ", " approve draft ", or
+//!   " delete task ") and `Text` (the question).
 //! - `Help`: nothing.
 //! - `Themes`: nothing; it starts on the theme already in use.
 //! - `Palette`: nothing; its static table fills it.
@@ -45,7 +45,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use specdev_api::task::{EventKind, Status};
+use specdev_api::task::Status;
 use tuirealm::application::Application;
 use tuirealm::component::AppComponent;
 use tuirealm::event::{Event, Key, KeyEvent, KeyModifiers, NoUserEvent};
@@ -182,9 +182,7 @@ pub enum Msg {
     QuitNow,
     /// Toggle the stored-task checkbox under the cursor.
     TickCursor,
-    /// Compose a stored task's timeline comment.
-    CommentTask,
-    /// `A`: ask to approve the stored draft that is open.
+    /// `a`: ask to approve the stored draft that is open.
     ApproveTask,
     DeleteTask,
     /// `t`: open the theme picker over the panes.
@@ -205,19 +203,11 @@ pub enum Msg {
     CloseStats,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComposeKind {
-    /// A Markdown `^^^` line in a spec or a stored task body.
-    Remark,
-    /// An appended stored-task timeline event.
-    Comment,
-}
-
-/// What the open composer is aimed at. The model keeps it, so the write is
-/// decided here; the component only holds the text being typed.
+/// What the open composer is aimed at: a Markdown `^^^` line in a spec or
+/// in a stored task body. The model keeps it, so the write is decided here;
+/// the component only holds the text being typed.
 #[derive(Debug, Clone)]
 pub struct Target {
-    pub kind: ComposeKind,
     /// The block commented, and the list item in item mode. On a marker
     /// block, the content block that marker belongs to.
     pub block: usize,
@@ -534,7 +524,6 @@ impl Model {
             Msg::Delete { block, item } => self.start_delete(block, item),
             Msg::Confirmed(yes) => self.confirmed(yes),
             Msg::TickCursor => self.tick_cursor(),
-            Msg::CommentTask => self.start_task_comment(),
             Msg::ApproveTask => self.start_approve(),
             Msg::DeleteTask => self.start_delete_task(),
         }
@@ -601,13 +590,10 @@ impl Model {
             (Some(target), _) if target.edit.is_some() => {
                 "Enter save · Esc keeps the draft"
             }
-            (Some(target), _) if target.kind == ComposeKind::Comment => {
-                "Enter add comment · Esc keeps the draft"
-            }
             (Some(_), _) => "Enter add · Esc keeps the draft",
             (None, Some(pending)) => ConfirmPopup::bar(pending).1,
             (None, None) if item_mode && stored => {
-                "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a comment · ← or Esc leave list · q quit"
+                "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a approve · ← or Esc leave list · q quit"
             }
             (None, None)
                 if self.pane == Id::Files
@@ -619,7 +605,7 @@ impl Model {
                 "↑↓ file · PgUp/PgDn page · → view · d delete closed task · [ ] group · q quit · ? help"
             }
             (None, None) if stored => {
-                "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a comment · q quit"
+                "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a approve · q quit"
             }
             (None, None) if item_mode => {
                 "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit"
@@ -817,21 +803,6 @@ impl Model {
             },
         };
         self.send_store(request)
-    }
-
-    fn comment_task(
-        &mut self,
-        id: &str,
-        version: u64,
-        kind: EventKind,
-        text: &str,
-    ) -> bool {
-        self.send_store(Request::Comment {
-            id: id.to_string(),
-            version,
-            kind,
-            text: text.to_string(),
-        })
     }
 
     fn send_store(&mut self, request: Request) -> bool {
@@ -1091,7 +1062,6 @@ impl Model {
         self.notice.clear();
         let text = self.take_draft(&span);
         let target = Target {
-            kind: ComposeKind::Remark,
             block,
             item,
             span,
@@ -1138,7 +1108,6 @@ impl Model {
         let text = self.take_draft(&span);
         self.open_composer(
             Target {
-                kind: ComposeKind::Remark,
                 block,
                 item,
                 span,
@@ -1152,39 +1121,7 @@ impl Model {
         None
     }
 
-    /// `a`: append a comment event to the open task's timeline.
-    fn start_task_comment(&mut self) {
-        if !self.stored_task_open() {
-            self.notice = "task comments need a stored task".to_string();
-            return;
-        }
-        if !self.stored_writable() {
-            return;
-        }
-        let Some(task) = self.task_view().and_then(|view| view.task()).cloned()
-        else {
-            return;
-        };
-        let quote = format!("{} · {}", task.id, task.title);
-        let stored_id = Some(task.id.clone());
-        let span = 0..=0;
-        let text = self.take_draft(&span);
-        self.open_composer(
-            Target {
-                kind: ComposeKind::Comment,
-                block: 0,
-                item: None,
-                span,
-                edit: None,
-                stored_id,
-                stored_quote: None,
-            },
-            quote,
-            text,
-        );
-    }
-
-    /// `A`: ask to approve the open stored draft. Only a draft with no open
+    /// `a`: ask to approve the open stored draft. Only a draft with no open
     /// `^^^` remark is asked about; the answer goes through `confirmed`.
     fn start_approve(&mut self) {
         if !self.stored_task_open() {
@@ -1297,7 +1234,6 @@ impl Model {
         let quote = doc.target_quote(block, item);
         self.open_composer(
             Target {
-                kind: ComposeKind::Remark,
                 block,
                 item,
                 span,
@@ -1342,7 +1278,6 @@ impl Model {
         };
         self.open_composer(
             Target {
-                kind: ComposeKind::Remark,
                 block,
                 item,
                 span,
@@ -1367,11 +1302,10 @@ impl Model {
     /// Open the composer on a target and give it the focus. The model keeps
     /// the target: the write is decided here, not in the component.
     fn open_composer(&mut self, target: Target, quote: String, text: String) {
-        let title = match (&target.edit, target.item, target.kind) {
-            (_, _, ComposeKind::Comment) => ComposerPane::TASK_COMMENT,
-            (Some(_), _, _) => ComposerPane::EDIT_REMARK,
-            (None, Some(_), _) => ComposerPane::COMMENT_ON_ITEM,
-            (None, None, _) => ComposerPane::COMMENT,
+        let title = match (target.edit.is_some(), target.item.is_some()) {
+            (true, _) => ComposerPane::EDIT_REMARK,
+            (false, true) => ComposerPane::COMMENT_ON_ITEM,
+            (false, false) => ComposerPane::COMMENT,
         };
         self.target = Some(target);
         self.open_popup(
@@ -1434,13 +1368,7 @@ impl Model {
             self.notice = "stored task changed — comment cancelled".to_string();
             return;
         }
-        let sent = match target.kind {
-            ComposeKind::Remark => self.remark_task(&id, version, &target, text),
-            ComposeKind::Comment => {
-                self.comment_task(&id, version, EventKind::Comment, text)
-            }
-        };
-        if sent {
+        if self.remark_task(&id, version, &target, text) {
             self.close_popup(Id::Composer);
             self.target = None;
             self.draft = None;
@@ -1463,14 +1391,7 @@ impl Model {
         };
         self.draft = Some((target.span, text.to_string()));
         self.close_popup(Id::Composer);
-        self.notice = match target.kind {
-            ComposeKind::Remark => {
-                "comment kept as draft — c reopens it".to_string()
-            }
-            ComposeKind::Comment => {
-                "comment kept as draft — a reopens it".to_string()
-            }
-        };
+        self.notice = "comment kept as draft — c reopens it".to_string();
     }
 
     /// Space on a stored task: toggle the picked list item's checkbox.
@@ -1856,12 +1777,26 @@ impl Model {
                     error,
                     events_fetched,
                 } => {
-                    self.finish_pending(id);
+                    let approved = self.finish_pending(id).is_some_and(|request| {
+                        matches!(request, Request::Approve { .. })
+                    });
+                    let approved = approved.then(|| open.task.id.clone());
                     self.adopt_snapshot(snapshot);
                     self.adopt_stored_view(open, events_fetched);
                     self.set_store_error(error);
                     if self.store_error.is_empty() {
-                        self.store_result = Some((Instant::now(), "saved".into()));
+                        // A recorded approval is a decision, not just a save.
+                        match approved {
+                            Some(id) => {
+                                self.notice = format!(
+                                    "{id} approved: the agent can now start it"
+                                );
+                            }
+                            None => {
+                                self.store_result =
+                                    Some((Instant::now(), "saved".into()));
+                            }
+                        }
                     }
                 }
                 Response::Deleted {
@@ -1914,8 +1849,13 @@ impl Model {
         changed
     }
 
-    fn finish_pending(&mut self, id: u64) {
-        self.pending_writes.retain(|pending| pending.id != id);
+    /// Drop the queued write the worker answered, and return it.
+    fn finish_pending(&mut self, id: u64) -> Option<Request> {
+        let at = self
+            .pending_writes
+            .iter()
+            .position(|pending| pending.id == id)?;
+        Some(self.pending_writes.remove(at).request)
     }
 
     fn set_store_error(&mut self, error: Option<String>) {

@@ -135,6 +135,28 @@ pub struct ProjectList {
     pub projects: Vec<Project>,
 }
 
+/// Rename a stored project: its record and every row that carries its slug
+/// move to `to` in one transaction. With `dry_run` the store only counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenameProject {
+    /// The new slug; see [`valid_slug`].
+    pub to: String,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// What a rename moved (or, for a dry run, would move).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectRenamed {
+    pub from: String,
+    pub to: String,
+    pub dry_run: bool,
+    pub tasks: u64,
+    pub threads: u64,
+    pub messages: u64,
+    pub cursors: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

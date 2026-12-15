@@ -541,6 +541,7 @@ async fn preflight(
         "readers": readers,
         "cursor_threads": cursor_threads,
     });
+    // A project slug lives in these tables: the rename in project/surreal.rs moves them, so change both together.
     let sql = concat!(
         "SELECT record::id(id) AS `key`, slug FROM project \
          WHERE record::id(id) IN $project_keys OR slug IN $project_slugs;",

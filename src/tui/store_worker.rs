@@ -5,13 +5,13 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-use specdev_api::task::{EventKind, RemarkAction, SetIntent, Task, TaskEvents};
+use specdev_api::task::{RemarkAction, SetIntent, Task, TaskEvents};
 
 use crate::config::Config;
 use crate::md::{self, DocKind};
 use crate::task::cache::{
-    Cache, StoreClient, approve_stored, comment_stored, delete_stored,
-    fetch_stored, remark_stored, tick_stored,
+    Cache, StoreClient, approve_stored, delete_stored, fetch_stored, remark_stored,
+    tick_stored,
 };
 
 /// The open task's last fetched history. A refresh with a matching version
@@ -67,12 +67,6 @@ pub(super) enum Request {
         line: usize,
         original: String,
     },
-    Comment {
-        id: String,
-        version: u64,
-        kind: EventKind,
-        text: String,
-    },
     /// The operator approved the draft they read at `version`.
     Approve {
         id: String,
@@ -92,7 +86,6 @@ impl Request {
             | Self::Remark { id, .. }
             | Self::ReplaceRemark { id, .. }
             | Self::DeleteRemark { id, .. }
-            | Self::Comment { id, .. }
             | Self::Approve { id, .. }
             | Self::DeleteTask { id, .. } => Some(id),
         }
@@ -105,7 +98,6 @@ impl Request {
             | Self::Remark { version, .. }
             | Self::ReplaceRemark { version, .. }
             | Self::DeleteRemark { version, .. }
-            | Self::Comment { version, .. }
             | Self::Approve { version, .. }
             | Self::DeleteTask { version, .. } => *version,
         }
@@ -118,7 +110,6 @@ impl Request {
             | Self::Remark { version: at, .. }
             | Self::ReplaceRemark { version: at, .. }
             | Self::DeleteRemark { version: at, .. }
-            | Self::Comment { version: at, .. }
             | Self::Approve { version: at, .. } => *at = version,
         }
     }
@@ -175,8 +166,8 @@ impl Request {
                 let doc = checked_doc(&task.id, &task.body, *block, *item, quote)?;
                 task.body = doc.remove_remark(*line, original)?;
             }
-            // Comments and pending deletions leave the shown task unchanged.
-            Self::Comment { .. } | Self::DeleteTask { .. } => return Ok(task),
+            // A pending deletion leaves the shown task unchanged.
+            Self::DeleteTask { .. } => return Ok(task),
             Self::Approve { .. } => task.approved = true,
         }
         task.version = task.version.saturating_add(1);
@@ -322,9 +313,9 @@ struct WriteChain {
     id: String,
     base_version: u64,
     latest_version: u64,
-    /// Every versioned write in this chain moved exactly one version. A
-    /// comment's zero-version move is neutral; a larger jump means a foreign
-    /// write was replayed through the conflict refetch and breaks rebasing.
+    /// Every write in this chain moved exactly one version. A larger jump
+    /// means a foreign write was replayed through the conflict refetch and
+    /// breaks rebasing.
     intact: bool,
 }
 
@@ -387,7 +378,6 @@ impl StoreWorker {
                         request.set_version(chain.sent_version(id, base_version));
                     }
                     let sent_version = request.version();
-                    let versioned = !matches!(request, Request::Comment { .. });
                     let response = match &client {
                         Ok(client) => {
                             handle(client, &config, &mut cache, id, request)
@@ -410,8 +400,7 @@ impl StoreWorker {
                         },
                     };
                     if let Response::Written { open, .. } = &response {
-                        let own_step = open.task.version == sent_version.saturating_add(1)
-                            || (!versioned && open.task.version == sent_version);
+                        let own_step = open.task.version == sent_version.saturating_add(1);
                         let continues = chain.as_ref().is_some_and(|chain| {
                             chain.id == open.task.id
                                 && chain.intact
@@ -761,12 +750,6 @@ fn write<C: StoreClient + ?Sized>(
                 remark_intent(body, &doc, block, item, RemarkAction::Delete),
             ))
         }),
-        Request::Comment {
-            id,
-            version,
-            kind,
-            text,
-        } => comment_stored(client, &id, version, kind, &text),
         Request::Approve { id, version } => approve_stored(client, &id, version),
         Request::Refresh { .. } | Request::DeleteTask { .. } => {
             unreachable!(
@@ -786,7 +769,7 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
     use specdev_api::task::{
-        CommentRequest, Kind, ListQuery, Priority, Risk, SetRequest, Stage, Status,
+        EventKind, Kind, ListQuery, Priority, Risk, SetRequest, Stage, Status,
         TaskEvent, TaskList, TaskView,
     };
     use tempfile::TempDir;
@@ -935,22 +918,6 @@ mod tests {
                     state.task.body = body;
                 }
                 json!({ "task": state.task.clone() })
-            } else if path
-                == specdev_api::routes::TASK_COMMENT.replace("{id}", &state.task.id)
-            {
-                let request: CommentRequest = serde_json::from_value(body).unwrap();
-                state.task.updated += 1;
-                let event = TaskEvent {
-                    id: "event-1".into(),
-                    task: state.task.id.clone(),
-                    at: state.task.updated,
-                    actor: "operator".into(),
-                    kind: request.kind,
-                    body: request.body,
-                    data: Value::Null,
-                };
-                state.events.push(event.clone());
-                json!(event)
             } else {
                 return Err(format!("unexpected POST {path}"));
             };
@@ -1356,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn remark_and_comment_requests_use_the_stored_body_and_history() {
+    fn remark_requests_use_the_stored_body_and_check_the_quote() {
         let store = FakeStore::new(task());
         let (_dir, mut worker) = worker(&store);
         let quote = crate::tui::stored::body_doc("k7f3", &task().body)
@@ -1371,7 +1338,12 @@ mod tests {
                 text: "why one?".into(),
             })
             .unwrap();
-        let Response::Written { open, .. } = wait(&mut worker) else {
+        let Response::Written {
+            open,
+            events_fetched,
+            ..
+        } = wait(&mut worker)
+        else {
             panic!("remark did not write");
         };
         assert_eq!(
@@ -1384,6 +1356,8 @@ mod tests {
             store.state.lock().unwrap().posts[0].1["intent"],
             json!({"kind": "remark", "action": "add", "section": "Plan", "index": 1})
         );
+        // The write's answer carries the task's fetched history.
+        assert!(events_fetched);
 
         // A target whose text no longer matches (here: a stale quote) is
         // refused instead of landing on different content.
@@ -1406,19 +1380,5 @@ mod tests {
             1,
             "only the first remark was posted"
         );
-
-        worker
-            .send(Request::Comment {
-                id: "k7f3".into(),
-                version: 2,
-                kind: EventKind::Comment,
-                text: "looks good".into(),
-            })
-            .unwrap();
-        let Response::Written { open, .. } = wait(&mut worker) else {
-            panic!("comment did not write");
-        };
-        assert_eq!(open.events.events.len(), 1);
-        assert_eq!(open.events.events[0].body, "looks good");
     }
 }

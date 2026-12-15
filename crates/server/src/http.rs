@@ -17,7 +17,10 @@ use axum::{Json, Router};
 use serde::Serialize;
 use specdev_api::calllog;
 use specdev_api::export::{Export, ImportRequest, ImportResponse};
-use specdev_api::project::{Project as StoredProject, ProjectList, ProjectPatch};
+use specdev_api::project::{
+    Project as StoredProject, ProjectList, ProjectPatch, ProjectRenamed,
+    RenameProject,
+};
 use specdev_api::routes::{
     self, CloseRequest, DecideRequest, ErrorBody, ErrorDetail, Inbox, MessageView,
     Reindex, SendRequest, Sent, ThreadView, code,
@@ -102,6 +105,7 @@ pub fn router(app: App) -> Router {
         .route(routes::PROJECTS, get(project_list))
         .route(routes::PROJECT_RECORD, get(project_get))
         .route(routes::PROJECT_SET, post(project_set))
+        .route(routes::PROJECT_RENAME, post(project_rename))
         .route(routes::DECIDE, post(decide))
         .route(routes::CODE_STATS, post(code_stats))
         .route(routes::MAIL_SEND, post(mail_send))
@@ -323,6 +327,7 @@ impl From<ProjectError> for ApiError {
             ProjectError::Invalid(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
             }
+            ProjectError::Conflict(_) => (StatusCode::CONFLICT, code::CONFLICT),
             ProjectError::Unconfigured => {
                 (StatusCode::SERVICE_UNAVAILABLE, code::STORE_UNCONFIGURED)
             }
@@ -336,7 +341,9 @@ impl From<ProjectError> for TaskError {
     fn from(error: ProjectError) -> Self {
         match error {
             ProjectError::NotFound(message) => Self::NotFound(message),
-            ProjectError::Invalid(message) => Self::Invalid(message),
+            ProjectError::Invalid(message) | ProjectError::Conflict(message) => {
+                Self::Invalid(message)
+            }
             ProjectError::Unconfigured => Self::Unconfigured,
             ProjectError::Store(message) => Self::Store(message),
         }
@@ -347,7 +354,9 @@ impl From<ProjectError> for MailError {
     fn from(error: ProjectError) -> Self {
         match error {
             ProjectError::NotFound(message) => Self::NotFound(message),
-            ProjectError::Invalid(message) => Self::Invalid(message),
+            ProjectError::Invalid(message) | ProjectError::Conflict(message) => {
+                Self::Invalid(message)
+            }
             ProjectError::Unconfigured => Self::Unconfigured,
             ProjectError::Store(message) => Self::Store(message),
         }
@@ -793,6 +802,20 @@ async fn project_set(
     Ok(Json(set_project(&app, &project.id, &slug, patch).await?))
 }
 
+/// `POST /projects/{slug}/rename`: move a stored project to a new slug.
+async fn project_rename(
+    State(app): State<App>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<RenameProject>, JsonRejection>,
+) -> Result<Json<ProjectRenamed>, ApiError> {
+    known_project(&app, &headers)?;
+    let Json(request) = body?;
+    Ok(Json(
+        rename_project(&app, &slug, &request.to, request.dry_run).await?,
+    ))
+}
+
 async fn list_projects(app: &App, caller: &str) -> Result<ProjectList, ApiError> {
     app.ensure_project(caller).await?;
     Ok(ProjectList {
@@ -820,6 +843,20 @@ async fn set_project(
     check_patch(&patch)?;
     app.ensure_project(caller).await?;
     Ok(app.projects.update(slug, patch).await?)
+}
+
+/// The caller's project is not ensured: after a folder rename the caller is
+/// usually the target, and ensuring it would create the record the rename
+/// refuses. Slugs are checked before the store is named.
+async fn rename_project(
+    app: &App,
+    from: &str,
+    to: &str,
+    dry_run: bool,
+) -> Result<ProjectRenamed, ApiError> {
+    check_slug(from)?;
+    check_slug(to)?;
+    Ok(app.projects.rename(from, to, dry_run).await?)
 }
 
 /// `GET /export`: the caller's project by default, every project only when
@@ -2013,6 +2050,232 @@ mod tests {
             assert_eq!(
                 (empty.status, empty.code),
                 (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+        });
+    }
+
+    #[test]
+    fn project_rename_moves_tasks_and_mail_and_maps_its_refusals() {
+        scenario(async {
+            let app = memory_app().await;
+            let counts = |dry_run: bool| ProjectRenamed {
+                from: "old".into(),
+                to: "new".into(),
+                dry_run,
+                tasks: 1,
+                threads: 1,
+                messages: 1,
+                cursors: 0,
+            };
+
+            // Both slugs and a same-slug rename are refused before the store.
+            for (from, to) in [("Bad", "new"), ("old", "Bad"), ("old", "old")] {
+                let error =
+                    rename_project(&app, from, to, false).await.unwrap_err();
+                assert_eq!(
+                    (error.status, error.code),
+                    (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID),
+                    "{from} -> {to}"
+                );
+            }
+            // A missing source is not found, and the route ensures nothing.
+            let error = rename_project(&app, "missing", "new", false)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::NOT_FOUND, code::NOT_FOUND)
+            );
+            assert!(app.ensured_projects.lock().await.is_empty());
+
+            // A task and a thread under the old slug.
+            let old = TaskCaller {
+                project: "old",
+                actor: "orch",
+            };
+            let task =
+                create_task(&app, &quiet(), old, task_new("Stored task", "api"))
+                    .await
+                    .unwrap();
+            let sent = send(
+                &app,
+                &quiet(),
+                Caller {
+                    project: "old",
+                    name: "orch",
+                },
+                prompt("go"),
+            )
+            .await
+            .unwrap();
+
+            // A dry run counts the move and moves nothing.
+            assert_eq!(
+                rename_project(&app, "old", "new", true).await.unwrap(),
+                counts(true)
+            );
+            assert_eq!(
+                list_tasks(&app, "old", task_query()).await.unwrap().len(),
+                1
+            );
+            assert!(matches!(
+                app.projects.get("new").await,
+                Err(ProjectError::NotFound(_))
+            ));
+
+            // The operator's sequence: a task list in the renamed folder came
+            // first and ensured an empty shell under the new slug. The move
+            // replaces it with the renamed record.
+            assert!(
+                list_tasks(&app, "new", task_query())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let shell = app.projects.get("new").await.unwrap();
+            assert_eq!(
+                (shell.slug.as_str(), shell.description.as_str()),
+                ("new", "")
+            );
+            set_project(
+                &app,
+                "old",
+                "old",
+                ProjectPatch {
+                    description: Some("Kept.".into()),
+                    ..ProjectPatch::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            // The real move: the record, the task, the thread, and its address.
+            assert_eq!(
+                rename_project(&app, "old", "new", false).await.unwrap(),
+                counts(false)
+            );
+            let moved = get_project(&app, "new", "new").await.unwrap();
+            assert_eq!(
+                (moved.name.as_str(), moved.description.as_str()),
+                ("new", "Kept.")
+            );
+            assert_eq!(
+                get_project(&app, "new", "old").await.unwrap_err().status,
+                StatusCode::NOT_FOUND
+            );
+            assert!(
+                list_tasks(&app, "old", task_query())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let listed = list_tasks(&app, "new", task_query()).await.unwrap();
+            assert_eq!(
+                (
+                    listed[0].id.as_str(),
+                    listed[0].project.as_str(),
+                    listed[0].version
+                ),
+                (task.id.as_str(), "new", task.version)
+            );
+            assert_eq!(
+                get_task(&app, "old", &task.id, None)
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                get_task(&app, "new", &task.id, None).await.unwrap().task["id"],
+                task.id
+            );
+            // The inbox follows the addresses: coder of the new project has
+            // not read the prompt, and nothing is left under the old one.
+            assert_eq!(
+                poll_inbox(
+                    &app,
+                    Caller {
+                        project: "new",
+                        name: "coder",
+                    },
+                    0
+                )
+                .await
+                .unwrap()
+                .threads
+                .len(),
+                1
+            );
+            assert!(
+                poll_inbox(
+                    &app,
+                    Caller {
+                        project: "old",
+                        name: "coder",
+                    },
+                    0
+                )
+                .await
+                .unwrap()
+                .threads
+                .is_empty()
+            );
+            assert_eq!(
+                read_thread(
+                    &app,
+                    &quiet(),
+                    Caller {
+                        project: "new",
+                        name: "orch",
+                    },
+                    &sent.thread
+                )
+                .await
+                .unwrap()
+                .thread
+                .participants,
+                ["orch@new", "coder@new"]
+            );
+
+            // A target in use is a conflict, and nothing moves.
+            create_task(
+                &app,
+                &quiet(),
+                TaskCaller {
+                    project: "taken",
+                    actor: "orch",
+                },
+                task_new("Taken task", "api"),
+            )
+            .await
+            .unwrap();
+            let error = rename_project(&app, "new", "taken", false)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::CONFLICT, code::CONFLICT)
+            );
+            assert!(error.message.contains("taken"), "{}", error.message);
+            assert_eq!(get_project(&app, "new", "new").await.unwrap().slug, "new");
+
+            // Without a store the route says so, after the same checks.
+            let bare = app_with_decider(
+                Arc::new(SurrealMail::new(Database::unconfigured())),
+                None,
+            )
+            .await;
+            assert_unconfigured(
+                rename_project(&bare, "old", "new", false)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(
+                rename_project(&bare, "old", "old", false)
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::UNPROCESSABLE_ENTITY
             );
         });
     }

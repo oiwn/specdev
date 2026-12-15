@@ -29,7 +29,7 @@ Every interaction, navigation included, is written up as a story in `specs/stori
 - `↑`/`↓` or `j`/`k`: move; the view previews the entry.
 - `[` / `]`: previous / next group; `r` / `t` / `s`: jump to tracks / tasks / specs.
 - `→`, `l`, Enter or `g`: focus the view.
-- On a stored draft: `A` approves it (asks y/n), as in the view.
+- On a stored draft: `a` approves it (asks y/n), as in the view.
 - On a done or dropped task: `d` deletes it from the store with its events and links (asks y/n; `[tui] confirm_delete`). Open tasks are refused with a notice. The CLI has no delete command (open question in `specs/ctx.md`).
 - On a fold row (a folder or `done`): Enter, `→`, `l` or Space opens or closes it; `←`/`h` closes it. `←`/`h` on a file inside a folder moves to the folder's row.
 
@@ -38,7 +38,7 @@ Every interaction, navigation included, is written up as a story in `specs/stori
 - `→`, `l` or `>`: step into the list under the cursor (item mode).
 - `←`, `h` or `<`: back to the files pane.
 - `c`: add a remark to the block. Enter or `e`: continue the block's thread. `d`: delete your newest unanswered remark.
-- Stored task: `a` adds a timeline comment. Stored draft: `A` approves it (asks y/n).
+- Stored draft: `a` approves it (asks y/n; the popup says what approving does). The TUI writes no timeline comments (operator, 2026-12-15): a note on the task is a `^^^` remark in the task itself (`c`).
 
 **View, item mode**
 - `↑`/`↓`: move item by item. `←`, `h`, `<` or Esc: leave the list.
@@ -56,7 +56,7 @@ Every interaction, navigation included, is written up as a story in `specs/stori
 - **Threads:** a target's remarks and the agent's answers form a thread; only the newest line is live. Your unanswered remark can be reworded or deleted; once answered it is history, and Enter adds a follow-up instead. Answers are never edited from the TUI.
 - **Read-only places:** frontmatter, specdev-written sections, code blocks, and marker lines themselves (a remark attaches to content); the notice says which.
 - **Writes to stored tasks** go through the server with the task's version. They show at once, queue behind each other, and roll back with a message on a refusal. A conflict with someone else's edit reloads the task from the store.
-- **Approval is the only pipeline step:** `A` approves a draft, refused while it has an unanswered `^^^`, when it isn't a draft, or when it is already approved. Approval is a flag, not text, and goes to the store at the version on screen; a conflict is not retried, since the operator approved what they read. The TUI never advances, blocks, drops or closes a task; agents do, after the operator says so.
+- **Approval is the only pipeline step:** `a` approves a draft, refused while it has an unanswered `^^^`, when it isn't a draft, or when it is already approved. Approval is a flag, not text, and goes to the store at the version on screen; a conflict is not retried, since the operator approved what they read. The TUI never advances, blocks, drops or closes a task; agents do, after the operator says so.
 
 ## Not yet
 

@@ -99,9 +99,21 @@ Every write goes through one repository (`crates/server/src/task.rs`). A change 
 
 ## Projects
 
-Projects are stored records keyed by a stable slug (`database/schema/project.surql`). Each has a display `name`, `description`, lifecycle `status` (`active`, `paused`, or `archived`), optional `remote`, and timestamps. This store identity is separate from the trusted-root identity: `specdev init --slug <SLUG>` records the slug for a git root, and the server ensures a project record on the root's first store request if none exists. New records start `active`; existing metadata is unchanged. Slugs are 1–32 lowercase letters, digits, or hyphens, without edge hyphens.
+Projects are stored records keyed by a stable slug (`database/schema/project.surql`). Each has a display `name`, `description`, lifecycle `status` (`active`, `paused`, or `archived`), optional `remote`, and timestamps. The slug is the project folder's name, lowercased and normalized, and the server ensures a project record on the root's first store request if none exists. New records start `active`; existing metadata is unchanged. Slugs are 1–32 lowercase letters, digits, or hyphens, without edge hyphens.
 
-`GET /projects` lists every stored project. `GET /projects/{slug}` reads one, and `POST /projects/{slug}/set` patches its name, description, status, or remote. A trusted caller may read or update any stored project; an unknown slug is 404, an invalid slug or patch is 422, and the slug itself cannot be changed. The CLI side is `specdev project list|show|set` (see [CLI reference](../skills/specdev/references/cli.md#projects)).
+`GET /projects` lists every stored project. `GET /projects/{slug}` reads one, and `POST /projects/{slug}/set` patches its name, description, status, or remote. A trusted caller may read or update any stored project; an unknown slug is 404, an invalid slug or patch is 422. `POST /projects/{slug}/rename` changes the slug itself. The CLI side is `specdev project list|show|set|rename` (see [CLI reference](../skills/specdev/references/cli.md#projects)).
+
+### Moving or renaming a project
+
+The slug comes from the folder name, so after you rename a project folder the CLI looks for tasks under the new name and finds none; the tasks are still stored under the old one. In the renamed folder, run:
+
+```sh
+# trust the new path, then move the tasks
+specdev init
+specdev project rename <old-slug>
+```
+
+`project rename` shows how many tasks, threads, and messages move and asks before it writes; it needs a terminal, so an agent can suggest it but you run it. In one transaction it renames the project record, every task, and the mail (including addresses such as `orch@<old-slug>`); task history and links follow their tasks. It refuses when the new slug already has tasks or mail. Afterwards it points the old entry in `~/.specdev/trusted.toml` at the new folder. `specdev init` in a renamed folder prints a hint naming the vanished folder. Two project folders with the same name are not supported.
 
 ## Mailbox
 
@@ -147,7 +159,7 @@ The server listens on `~/.specdev/specdev-server.sock` (`SPECDEV_HOME` moves `~/
 
 ## Project identity
 
-Callers send their working directory in the `specdev-root` header; the `specdev` CLI does this for you. The server serves only projects trusted with `specdev init`, which asks once per project and records the root in `~/.specdev/trusted.toml`; `specdev init -y` trusts without asking. `specdev init --slug <SLUG>` sets the stable stored-project slug; without it, the folder name is lowercased and normalized. A project is a git root (it contains `.git`); a directory inside a trusted root resolves to that root, and nested trusted roots resolve to the longest match.
+Callers send their working directory in the `specdev-root` header; the `specdev` CLI does this for you. The server serves only projects trusted with `specdev init`, which asks once per project and records the root in `~/.specdev/trusted.toml`; `specdev init -y` trusts without asking. The project slug is the folder name, lowercased and normalized (an older trust entry may still carry an explicit `slug`, which is honoured); after a folder rename, see [Moving or renaming a project](#moving-or-renaming-a-project). A project is a git root (it contains `.git`); a directory inside a trusted root resolves to that root, and nested trusted roots resolve to the longest match.
 
 The header must be an absolute path without `.` or `..` parts and is never rewritten. A path spelled through a symlink (`/tmp/x` for `/private/tmp/x`) must match the spelling `init` recorded. The server reads the trust file on every request and never writes it.
 
@@ -176,6 +188,7 @@ Routes:
 - `GET /projects`: every stored project, ordered by slug; needs the root header and ensures the caller's project record.
 - `GET /projects/{slug}`: one stored project by slug; needs the root header.
 - `POST /projects/{slug}/set` `{"name"?, "description"?, "status"?, "remote"?}`: patches stored metadata; `remote: null` clears it. Needs the root header and at least one field.
+- `POST /projects/{slug}/rename` `{"to", "dry_run"?}`: moves the project record, its tasks, and its mail to the new slug in one transaction and returns `{"from", "to", "dry_run", "tasks", "threads", "messages", "cursors"}`; `dry_run` only counts. An unknown source is 404, an invalid slug 422, and a target that already has tasks or mail 409; an empty project record under the target slug (as an earlier command in the renamed folder creates) is replaced.
 - `POST /code/stats`: `{"paths": ["src", "build.rs"]}`; needs the root header. Paths are files or directories relative to the header's directory and must stay inside the project (no absolute paths, no `..`, no symlink escapes; a missing path is a 400). Directories are walked for `.rs` files, skipping `target/`, dot-directories, and symlinks. Returns `{"files": [{"path", "functions": [{"name", "line", "complexity", "nesting", "length"}], "parse_error"}]}`: raw metrics, no thresholds. A file that doesn't parse is a finding with `parse_error`, not a failure.
 - `POST /shutdown`: stops the server gracefully; requests in flight finish first.
 - `POST /decide`: a state string plus up to 8 boolean, choice, or score questions; returns per question `type`, probabilities, `top`, confidence, `legend` when the model supplies one, and a `score` for numeric options. The server maps `boolean` to the model's `noul`; answers stay probabilities, never generated text. Results are advisory; they do not authorize actions or change task state. Limits: 64 KiB body, 16 KiB state, 4 KiB instructions per question, 2 to 16 criteria.

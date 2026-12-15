@@ -23,7 +23,7 @@
         <li class="stage stage-you">
           <h3 class="stage-name"><span class="stage-index" aria-hidden="true">01</span><a href="#draft">draft</a><span class="stage-actor">you</span></h3>
           <dl class="stage-facts">
-            <div><dt>You</dt><dd>Read the plan and remark with <code>^^^</code> in the TUI. Approve it with <kbd>A</kbd>.</dd></div>
+            <div><dt>You</dt><dd>Read the plan and remark with <code>^^^</code> in the TUI. Approve it with <kbd>a</kbd>.</dd></div>
             <div><dt>Agent</dt><dd>Write the plan, scope, and acceptance checks; answer with <code>&amp;&amp;&amp;</code>.</dd></div>
             <div><dt>specdev checks</dt><dd>Required sections such as Plan and Acceptance. It needs your recorded approval and no open <code>^^^</code> before <code>ready</code>.</dd></div>
           </dl>
@@ -128,7 +128,7 @@ scope: src/search.rs
 <pre><code>- [ ] Add a tag filter to search.
   ^^^ What should happen when no tag is selected?
   &amp;&amp;&amp; Search will return all matching results.</code></pre>
-        <p>When the plan is ready, approve it with <kbd>A</kbd> in the TUI or <code>specdev task approve &lt;id&gt;</code>. <code>specdev task advance &lt;id&gt;</code> then moves it from <code>draft</code> to <code>ready</code>; open remarks block that move.</p>
+        <p>When the plan is ready, approve it with <kbd>a</kbd> in the TUI or <code>specdev task approve &lt;id&gt;</code>. <code>specdev task advance &lt;id&gt;</code> then moves it from <code>draft</code> to <code>ready</code>; open remarks block that move.</p>
         <p class="doc-links"><a href="{{ commands }}#tui">TUI commands and keys</a></p>
 
         <h2 id="implement">Implement, verify, and review</h2>

@@ -1,3 +1,8 @@
+[files]
+# Generated TUI screen captures (`just site-frames`): text cut at pane
+# edges ("delet", "ove") is not prose.
+extend-exclude = ["website/static/demos/*.json", "website/templates/partials/tui-*.html"]
+
 [default.extend-words]
 # Rust TUI crate (a dependency of toon-format's CLI feature), not a typo.
 ratatui = "ratatui"

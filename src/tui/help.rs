@@ -56,8 +56,7 @@ impl HelpPopup {
                 "  d          files: delete a done or dropped task (confirms)",
             ),
             Line::raw("  space      stored task: tick / untick a checkbox"),
-            Line::raw("  a          stored task: add a timeline comment"),
-            Line::raw("  A          stored draft: approve it (confirms)"),
+            Line::raw("  a          stored draft: approve it (confirms)"),
             Line::raw("  r / s      jump to tracks / specs · t tasks"),
             Line::raw("  Ctrl+P     command palette"),
             Line::raw(
@@ -76,7 +75,7 @@ impl HelpPopup {
 
 impl Component for HelpPopup {
     fn view(&mut self, f: &mut Frame, area: Rect) {
-        let popup = centered(area, area.width * 60 / 100, 29);
+        let popup = centered(area, area.width * 60 / 100, 28);
         let block = Block::bordered()
             .border_type(BorderType::Thick)
             .title(" help ");
@@ -200,8 +199,7 @@ mod tests {
             "d          delete the newest unanswered ^^^ (confirms)",
             "d          files: delete a done or dropped task (confirms)",
             "space      stored task: tick / untick a checkbox",
-            "a          stored task: add a timeline comment",
-            "A          stored draft: approve it (confirms)",
+            "a          stored draft: approve it (confirms)",
             "r / s      jump to tracks / specs · t tasks",
             "Ctrl+P     command palette",
             "Esc        keep draft · leave list · back to files · quit",
