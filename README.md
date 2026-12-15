@@ -78,6 +78,10 @@ specdev service stop
 
 See [server setup](docs/server.md) for installation, startup, and the API.
 
+## Background
+
+Independent academic work has arrived at the same pattern. Nguyen & Nguyen, [*SDAD: Spec-Driven Agentic Development for the AI-Native SDLC*](https://arxiv.org/abs/2608.20341) (arXiv:2608.20341, 2026), argue that agentic coding moves engineering discipline upstream: specs as the authoritative input to agents, explicit gates, independent verification, and human sign-off. specdev is a working tool for that workflow.
+
 ## Documentation
 
 - Website: [oiwn.github.io/specdev](https://oiwn.github.io/specdev/) (deployment prepared; first publication pending).

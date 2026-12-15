@@ -2,6 +2,8 @@
 
 specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspects, and (for tasks) manages structured spec state; the skill teaches the spec workflow to any coding agent. This file overviews **developing specdev itself** — the workflow the skill teaches is documented in `skills/SKILL.md`, not here. Design: `specs/factory.md`. What's next: `specs/roadmap.md`.
 
+Related work: Nguyen & Nguyen, *SDAD: Spec-Driven Agentic Development for the AI-Native SDLC* (arXiv:2608.20341, 2026) is independent academic work that reaches the same conclusions: discipline moves upstream into precise specs, explicit gates, verification separate from synthesis, and human sign-off. It is a position paper (illustrative numbers, no experiment), so cite it as related work, not as evidence. Ideas from it specdev doesn't have yet: verifier agents independent of the implementer (ideally another model family), and per-task provenance (spec revision, model, agent, gate outcomes).
+
 ## Architecture
 
 - `src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `tui`, `skill`, `task`, `track`, with the `service` feature `service`, `stats`, `decide`, and with the `herdr` feature `ws`; global `--format text|json|toon`; crate-level `Error`.

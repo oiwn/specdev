@@ -147,6 +147,9 @@ scope: src/search.rs
         <p>Use a stored task for a bounded change such as adding search filters. Use a track for work such as improving search across several releases. A track keeps related units, findings, and checkpoints together so the next session can pick up where you stopped.</p>
         <p class="doc-links"><a href="{{ commands }}#tracks">Track commands</a></p>
 
+        <h2 id="background">Background</h2>
+        <p>Independent academic work arrives at the same pattern. Nguyen &amp; Nguyen, <a href="https://arxiv.org/abs/2608.20341"><cite>SDAD: Spec-Driven Agentic Development for the AI-Native SDLC</cite></a> (arXiv:2608.20341, 2026), argue that agentic speed moves engineering discipline upstream: precise specs as the agent's input, explicit gates, verification separate from synthesis, and human sign-off. specdev puts that workflow into a tool.</p>
+
         <h2 id="checks">Check and format specs</h2>
         <p><code>specdev check</code> validates specs and tracks and reports quality or formatting issues. <code>specdev fmt</code> normalizes spec Markdown. The experimental <code>specdev decide</code> command asks a hosted model for advisory probabilities; approval stays with you.</p>
         <p class="doc-links"><a href="{{ commands }}#check-and-format">Check and format commands</a> · <a href="{{ get_url(path='@/docs/server.md') }}">Decision model setup</a></p>
@@ -160,6 +163,7 @@ scope: src/search.rs
           <a href="#implement">Implement, verify, review</a>
           <a href="#accept">Accept the result</a>
           <a href="#tracks">Track or task</a>
+          <a href="#background">Background</a>
           <a href="#checks">Check and format</a>
         </nav>
       </aside>
