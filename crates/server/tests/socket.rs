@@ -753,8 +753,9 @@ fn project_rename_checks_the_caller_and_slugs_and_names_a_missing_store() {
 /// refused, and with one it names the missing store. `all`, a named
 /// project, and an import ask nothing of the caller, so from a folder that
 /// is no project, or with no root header, each is checked for what it asks
-/// and then names the missing store too. Only import raises the body limit,
-/// including when call logging buffers the request before extraction.
+/// and then names the missing store too. Only import (and the files route,
+/// below) raises the body limit, including when call logging buffers the
+/// request before extraction.
 #[test]
 fn the_callers_export_needs_the_trusted_root_and_import_the_body_limit() {
     let home = tempfile::TempDir::new().unwrap();
@@ -997,6 +998,277 @@ fn task_routes_require_a_trusted_root_and_name_a_missing_store() {
     }
     let (status, reply) = server.get("/tasks/a234/events", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), missing, "events");
+}
+
+/// The files and conflicts routes trust the same root as the other task
+/// routes, check their body and query before the store, and then name a
+/// missing store. Only the files route takes a body past the common limit.
+#[test]
+fn files_and_conflicts_routes_check_the_caller_and_name_a_missing_store() {
+    let home = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    // Call logging reads the body before the router does, so it is on: the
+    // files route's larger limit has to hold there too.
+    let server = Server::start_with(home.path(), &[("SPECDEV_CALL_LOG", "1")]);
+    let for_root = |dir: &Path| format!("specdev-root: {}\r\n", dir.display());
+    let agent = |dir: &Path, name: &str| {
+        format!("{}specdev-agent: {name}\r\n", for_root(dir))
+    };
+    let missing = (503, "store_unconfigured");
+    let other = home.path().join("other");
+
+    // The project comes from the root header, as on every route.
+    let (status, _, reply) = server.call(
+        "POST",
+        "/tasks/a234/files",
+        &agent(&other, "orch"),
+        r#"{"files":["src/lib.rs"]}"#,
+    );
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+    let (status, reply) = server.get("/tasks/a234/files", &agent(&other, "orch"));
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+    let (status, reply) = server.get("/tasks/conflicts", &agent(&other, "orch"));
+    assert_eq!((status, error_code(&reply)), (403, "untrusted"));
+    let (status, reply) = server.get("/tasks/conflicts", "");
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+
+    // A malformed body or query is refused before the store is asked.
+    let (status, _, reply) =
+        server.call("POST", "/tasks/a234/files", &for_root(&root), "{not json");
+    assert_eq!((status, error_code(&reply)), (400, "bad_request"));
+    for (body, status) in [
+        (r#"{"files":["/abs.rs"]}"#, 422),
+        (r#"{"files":["a.rs","a.rs"]}"#, 422),
+        // `files` is required: an absent list must not clear the set.
+        (r#"{"other":[]}"#, 422),
+    ] {
+        let (got, _, reply) =
+            server.call("POST", "/tasks/a234/files", &for_root(&root), body);
+        assert_eq!(
+            (got, error_code(&reply)),
+            (status, "invalid_request"),
+            "{body}"
+        );
+    }
+    for query in ["last=3", "task=a234&task=b234", "task="] {
+        let (status, reply) =
+            server.get(&format!("/tasks/conflicts?{query}"), &for_root(&root));
+        assert_eq!(
+            (status, error_code(&reply)),
+            (400, "bad_request"),
+            "{query}"
+        );
+    }
+
+    // With everything in place, each names the missing store.
+    let (status, _, reply) = server.call(
+        "POST",
+        "/tasks/a234/files",
+        &for_root(&root),
+        r#"{"files":["src/lib.rs"]}"#,
+    );
+    assert_eq!((status, error_code(&reply)), missing, "set files");
+    let (status, reply) = server.get("/tasks/a234/files", &for_root(&root));
+    assert_eq!((status, error_code(&reply)), missing, "files");
+    let (status, reply) = server.get("/tasks/conflicts", &for_root(&root));
+    assert_eq!((status, error_code(&reply)), missing, "conflicts");
+    let (status, reply) =
+        server.get("/tasks/conflicts?task=a234", &for_root(&root));
+    assert_eq!(
+        (status, error_code(&reply)),
+        missing,
+        "one task's conflicts"
+    );
+
+    // The files route takes a body past the 64 KiB every other route keeps;
+    // the rest are still refused theirs.
+    let many = json!({
+        "files": (0..3_000).map(|n| format!("src/dir-{n}/module-{n}.rs")).collect::<Vec<_>>()
+    })
+    .to_string();
+    assert!(many.len() > 65_536);
+    let (status, _, reply) =
+        server.call("POST", "/tasks/a234/files", &for_root(&root), &many);
+    assert_eq!(
+        (status, error_code(&reply)),
+        missing,
+        "a large file set reaches the store"
+    );
+    let large = json!({"version": 1, "patch": {"title": "x".repeat(70 * 1024)}})
+        .to_string();
+    let (status, _, reply) =
+        server.call("POST", "/tasks/a234/set", &for_root(&root), &large);
+    assert_eq!((status, error_code(&reply)), (413, "bad_request"));
+}
+
+/// A task created, approved, and moved to `ready` through the routes.
+#[cfg(feature = "embedded")]
+fn ready_task(server: &Server, agent: &str, slug: &str) -> Value {
+    let new = format!(r#"{{"title":"{slug}","slug":"{slug}","kind":"feature"}}"#);
+    let (status, _, task) = server.call("POST", "/tasks", agent, &new);
+    assert_eq!(status, 200, "{task}");
+    let id = task["id"].as_str().unwrap().to_string();
+    let (status, _, task) = server.call(
+        "POST",
+        &format!("/tasks/{id}/approve"),
+        agent,
+        r#"{"version":1}"#,
+    );
+    assert_eq!(status, 200, "{task}");
+    let (status, _, task) = server.call(
+        "POST",
+        &format!("/tasks/{id}/move"),
+        agent,
+        r#"{"version":2,"status":"ready"}"#,
+    );
+    assert_eq!(status, 200, "{task}");
+    task
+}
+
+/// The task → files graph on the embedded store. A set replaces a task's
+/// files as a whole and reads back sorted, by id or by slug; the conflicts
+/// read lists the open pairs that share a file; a start on an in-progress
+/// task's files is refused by name until a reason is given, which both
+/// timelines then record; and a limit refuses a start before any of that.
+#[cfg(feature = "embedded")]
+#[test]
+fn files_conflicts_and_the_overlap_guard_work_against_the_embedded_store() {
+    let home = tempfile::TempDir::new().unwrap();
+    let data = tempfile::TempDir::new().unwrap();
+    let root = trusted_project(home.path());
+    let server = embedded(home.path(), data.path());
+    let worker = format!(
+        "specdev-root: {}\r\nspecdev-agent: worker-1\r\n",
+        root.display()
+    );
+    let first = ready_task(&server, &worker, "first-task");
+    let second = ready_task(&server, &worker, "second-task");
+    let (first, second) = (
+        first["id"].as_str().unwrap(),
+        second["id"].as_str().unwrap(),
+    );
+    let set_files = |id: &str, files: Value| -> Value {
+        let (status, _, reply) = server.call(
+            "POST",
+            &format!("/tasks/{id}/files"),
+            &worker,
+            &json!({ "files": files }).to_string(),
+        );
+        assert_eq!(status, 200, "{reply}");
+        reply
+    };
+
+    // The whole set at once, stored sorted; replacing drops the rest.
+    let stored = json!({"task": first, "files": ["src/lib.rs", "src/main.rs"]});
+    assert_eq!(
+        set_files(first, json!(["src/main.rs", "src/lib.rs"])),
+        stored
+    );
+    let (status, reply) = server.get("/tasks/first-task/files", &worker);
+    assert_eq!((status, reply), (200, stored.clone()));
+    let reply = set_files(second, json!(["docs/new.md", "src/lib.rs"]));
+    assert_eq!(reply["files"], json!(["docs/new.md", "src/lib.rs"]));
+    assert_eq!(set_files(first, json!([]))["files"], json!([]));
+    assert_eq!(
+        set_files(first, json!(["src/lib.rs", "src/main.rs"])),
+        stored
+    );
+
+    // Starting the first makes it worker-1's.
+    let start = |version: u64, extra: &str| {
+        format!(
+            r#"{{"version":{version},"status":"in-progress","stage":"implement"{extra}}}"#
+        )
+    };
+    let (status, _, task) = server.call(
+        "POST",
+        &format!("/tasks/{first}/move"),
+        &worker,
+        &start(3, ""),
+    );
+    assert_eq!(status, 200, "{task}");
+    assert_eq!(
+        (task["status"].clone(), task["assignee"].clone()),
+        (json!("in-progress"), json!("worker-1"))
+    );
+
+    // The pair, whichever of the two is in progress; one task's pairs by slug.
+    let (a, b) = if first < second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let pair = json!({"a": a, "b": b, "paths": ["src/lib.rs"]});
+    let (status, reply) = server.get("/tasks/conflicts", &worker);
+    assert_eq!((status, reply), (200, json!({"conflicts": [pair]})));
+    let (status, reply) = server.get("/tasks/conflicts?task=second-task", &worker);
+    assert_eq!((status, reply), (200, json!({"conflicts": [pair]})));
+    let (status, reply) = server.get("/tasks/conflicts?task=zzzz", &worker);
+    assert_eq!((status, error_code(&reply)), (404, "not_found"));
+
+    // The second shares src/lib.rs with the first: refused, naming the task
+    // and the file; a limit refuses first; a reason lets it through.
+    let path = format!("/tasks/{second}/move");
+    let (status, _, reply) = server.call("POST", &path, &worker, &start(3, ""));
+    assert_eq!(
+        (status, error_code(&reply)),
+        (422, "invalid_request"),
+        "{reply}"
+    );
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("{first} (src/lib.rs)"))
+            && message.contains("--overlap"),
+        "{message}"
+    );
+    let (status, _, reply) =
+        server.call("POST", &path, &worker, &start(3, r#","max_in_progress":1"#));
+    assert_eq!(
+        reply["error"]["message"],
+        json!(
+            "1 task in progress; [pipeline] max_in_progress is 1 (0 = unlimited)"
+        )
+    );
+    assert_eq!(status, 422);
+    let (status, reply) = server.get(&format!("/tasks/{second}"), &worker);
+    assert_eq!(
+        (status, reply["task"]["status"].clone()),
+        (200, json!("ready"))
+    );
+
+    let (status, _, task) = server.call(
+        "POST",
+        &path,
+        &worker,
+        &start(3, r#","overlap_reason":"the edits do not meet""#),
+    );
+    assert_eq!(status, 200, "{task}");
+    assert_eq!(task["assignee"], "worker-1");
+    let reason = "the edits do not meet";
+    // Created, approved, moved to ready, started, claimed, overlapped.
+    let (status, events) = server.get(&format!("/tasks/{second}/events"), &worker);
+    assert_eq!(
+        (status, events["events"].as_array().unwrap().len()),
+        (200, 6)
+    );
+    let last = &events["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (last["kind"].clone(), last["data"].clone()),
+        (
+            json!("overlap"),
+            json!({"reason": reason, "with": [first], "paths": ["src/lib.rs"]})
+        )
+    );
+    let (status, events) = server.get(&format!("/tasks/{first}/events"), &worker);
+    let last = &events["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (status, last["kind"].clone(), last["data"].clone()),
+        (
+            200,
+            json!("overlap"),
+            json!({"reason": reason, "with": [second], "paths": ["src/lib.rs"]})
+        )
+    );
 }
 
 #[test]

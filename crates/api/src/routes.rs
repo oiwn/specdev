@@ -104,6 +104,16 @@ pub const TASK_EVENTS: &str = "/tasks/{id}/events";
 /// `POST`: add or remove a task link if the supplied version is current
 /// ([`LinkRequest`](crate::task::LinkRequest)).
 pub const TASK_LINK: &str = "/tasks/{id}/link";
+/// `POST`: replace the files the task plans to change with the whole set of
+/// a [`FilesRequest`](crate::task::FilesRequest) and answer with a
+/// [`FilesReply`](crate::task::FilesReply). `GET`: that reply for the stored
+/// set.
+pub const TASK_FILES: &str = "/tasks/{id}/files";
+/// `GET`: the pairs of the caller's open tasks that share a file, as a
+/// [`ConflictsReply`](crate::task::ConflictsReply). The optional
+/// `?task=<id>` limits the list to the pairs that include that task, named
+/// as in a `{id}` segment.
+pub const TASK_CONFLICTS: &str = "/tasks/conflicts";
 
 /// `MAIL_MESSAGE` for one message.
 pub fn mail_message(id: &str) -> String {

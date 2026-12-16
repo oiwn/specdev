@@ -23,6 +23,8 @@ Design for driving a repo with agents through a **multi-stage pipeline per task*
 
 ## Operating limits
 
+The operator's walk-through of the workflow, including the two approvals (plan and result), is in `specs/stories.md` section 0. Task kql5 replaces the one-active-task limit below with `[pipeline] max_in_progress`.
+
 - **One active task** (`in-progress` or `approval`) at a time. `specdev task advance` refuses to start a second; `specdev check` flags it.
 - Other tasks wait in a **queue**: status `ready`, taken in id order.
 - Human picks issues, approves plans, does the e2e check, handles branches, opens the PR and merges. Agents do the stages in between.

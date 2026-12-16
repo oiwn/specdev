@@ -1,6 +1,7 @@
 //! Pipeline commands for stored tasks. The CLI checks Markdown gates and
 //! sends one versioned move at a time; the server owns transition legality,
-//! scheduling, attempt limits, and history.
+//! the limit on tasks in progress, file overlaps between them, attempt
+//! limits, and history.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use crate::{Error, gate, lock, scope, vcs};
 
 use super::ScopeAction;
 use super::cache::TaskClient;
+use super::files;
 use super::{conflict_error, fetch_task, mutation_task};
 
 const APPROVAL: Position = Position {
@@ -230,14 +232,21 @@ fn retryable_conflict(message: &str) -> bool {
     message.ends_with(" (conflict)") || message.starts_with(super::CONFLICT_PREFIX)
 }
 
+/// Move `id` one step, or walk it to `target`. `overlap` is the reason a
+/// start may go ahead although the task's files overlap an in-progress
+/// task's; any other refusal is the server's, passed on as it came.
 pub(super) fn advance(
     client: &Client,
     id: &str,
     target: Option<&str>,
+    overlap: Option<&str>,
     format: Format,
 ) -> Result<(), Error> {
+    let overlap = overlap
+        .map(|reason| required_line("--overlap", reason))
+        .transpose()?;
     let mut lines = Vec::new();
-    let result = advance_inner(client, id, target, &mut lines);
+    let result = advance_inner(client, id, target, overlap, &mut lines);
     match result {
         Ok((task, replies)) => output::emit(
             &WalkReport {
@@ -258,56 +267,35 @@ fn advance_inner<C: StoreClient + ?Sized>(
     client: &C,
     id: &str,
     target: Option<&str>,
+    overlap: Option<&str>,
     lines: &mut Vec<String>,
 ) -> Result<(Task, Vec<Value>), Error> {
     let target = target.map(parse_target).transpose()?;
     let project = project()?;
-    advance_inner_at(client, id, target, lines, &project, false, None)
-}
-
-fn advance_inner_at<C: StoreClient + ?Sized>(
-    client: &C,
-    id: &str,
-    target: Option<Position>,
-    lines: &mut Vec<String>,
-    project: &ProjectContext,
-    retry_conflicts: bool,
-    expected_version: Option<u64>,
-) -> Result<(Task, Vec<Value>), Error> {
     let mut task = fetch_stored(client, id).map_err(Error::Service)?;
-    if let Some(expected) = expected_version
-        && expected != task.version
-    {
-        return Err(super::stale_version_error(id, expected, task.version));
-    }
     let mut from = position(&task);
-    let mut steps = advance_steps(id, from, target)?;
+    // Every move out of `ready` begins with a start, so only another
+    // position leaves a reason unused.
+    if overlap.is_some() && from.status != Status::Ready {
+        super::warn(&format!(
+            "--overlap goes with a start (ready → in-progress); `{id}` is `{from}`, so the reason was not sent"
+        ));
+    }
+    let steps = advance_steps(id, from, target)?;
+    let walking = steps.len() > 1;
     let mut replies = Vec::with_capacity(steps.len());
-    let mut walking = steps.len() > 1;
-    let mut retried = false;
-    let mut at = 0;
-    while at < steps.len() {
-        let to = steps[at];
+    for to in steps {
         check_step(id, &task.body, from, to, walking, task.approved)?;
-        match send_move(client, &task, from, to, project, None) {
+        let why = MoveWhy {
+            overlap,
+            ..MoveWhy::default()
+        };
+        match send_move(client, &task, from, to, &project, why) {
             Ok(moved) => {
                 push_step(lines, &moved);
                 replies.push(moved.reply);
                 task = moved.task;
                 from = to;
-                at += 1;
-            }
-            Err(error)
-                if retry_conflicts
-                    && retryable_conflict(&error.to_string())
-                    && !retried =>
-            {
-                retried = true;
-                task = fetch_stored(client, id).map_err(Error::Service)?;
-                from = position(&task);
-                steps = advance_steps(id, from, target)?;
-                walking = steps.len() > 1;
-                at = 0;
             }
             Err(error) => return Err(conflict_error(error, id, task.version)),
         }
@@ -431,7 +419,17 @@ pub(super) fn block(
     let task = fetch_task(client, id)?;
     let from = position(&task);
     let project = project()?;
-    let moved = send_move(client, &task, from, BLOCKED, &project, Some(reason))?;
+    let moved = send_move(
+        client,
+        &task,
+        from,
+        BLOCKED,
+        &project,
+        MoveWhy {
+            reason: Some(reason),
+            ..MoveWhy::default()
+        },
+    )?;
     let line = step_line(&moved);
     output::emit(&ActionReport::new(moved.reply, line)?, format)
 }
@@ -490,6 +488,10 @@ pub(super) fn scope(
         )
         .map_err(|error| conflict_error(error, id, task.version))?;
     let changed = mutation_task(&reply)?;
+    // The scope decides the task's files; the store's copy follows the change.
+    if let Some(warning) = files::sync_at(client, &changed) {
+        super::warn(&warning);
+    }
     let verb = if remove { "rm" } else { "add" };
     let paths = if remove {
         request.remove.join(", ")
@@ -564,8 +566,17 @@ fn drop_inner(
     let mut replies = Vec::with_capacity(prepared.len());
     for task in prepared {
         let from = position(&task);
-        let moved =
-            send_move(client, &task, from, DROPPED, &project, Some(reason))?;
+        let moved = send_move(
+            client,
+            &task,
+            from,
+            DROPPED,
+            &project,
+            MoveWhy {
+                reason: Some(reason),
+                ..MoveWhy::default()
+            },
+        )?;
         push_step(lines, &moved);
         replies.push(moved.reply);
         tasks.push(moved.task);
@@ -669,7 +680,8 @@ fn done_inner(
         let walking = item.steps.len() > 1;
         for to in item.steps {
             check_step(&task.id, &task.body, from, to, walking, task.approved)?;
-            let moved = send_move(client, &task, from, to, &project, None)?;
+            let moved =
+                send_move(client, &task, from, to, &project, MoveWhy::default())?;
             push_step(lines, &moved);
             replies.push(moved.reply);
             task = moved.task;
@@ -679,7 +691,8 @@ fn done_inner(
             gate::check_done(&task.body).map_err(|error| {
                 Error::Usage(format!("{}: {}", task.id, error.message))
             })?;
-            let moved = send_move(client, &task, from, DONE, &project, None)?;
+            let moved =
+                send_move(client, &task, from, DONE, &project, MoveWhy::default())?;
             push_step(lines, &moved);
             replies.push(moved.reply);
             task = moved.task;
@@ -778,25 +791,52 @@ struct Moved {
     note: Option<String>,
 }
 
+/// The reasons a move carries, when the route takes one.
+#[derive(Default)]
+struct MoveWhy<'a> {
+    /// Why the task is being blocked or dropped.
+    reason: Option<&'a str>,
+    /// Why a start may go ahead although the task's files overlap an
+    /// in-progress task's.
+    overlap: Option<&'a str>,
+}
+
 struct ProjectContext {
     root: PathBuf,
     config: Config,
 }
 
+/// Send one move. A start (ready → in-progress) goes with what the server
+/// needs to judge it: the files the task's scope resolves to now (synced
+/// first, since the overlap check reads them), the project's limit on tasks
+/// in progress, the files already dirty, and optionally the reason the
+/// start may go ahead despite an overlap.
 fn send_move<C: StoreClient + ?Sized>(
     client: &C,
     task: &Task,
     from: Position,
     to: Position,
     project: &ProjectContext,
-    reason: Option<&str>,
+    why: MoveWhy,
 ) -> Result<Moved, Error> {
-    let baseline =
-        if from.status == Status::Ready && to.status == Status::InProgress {
-            baseline(&project.root, task, &project.config)
-        } else {
-            None
-        };
+    let starting = from.status == Status::Ready && to.status == Status::InProgress;
+    if starting
+        && let Err(error) =
+            files::sync(client, &files::Repo::list(&project.root), task)
+    {
+        match error {
+            // The server must not judge an overlap on a stale set.
+            files::SyncError::Refused(message) => {
+                return Err(Error::Service(message));
+            }
+            unresolved => super::warn(&unresolved.warning(&task.id)),
+        }
+    }
+    let baseline = if starting {
+        baseline(&project.root, task, &project.config)
+    } else {
+        None
+    };
     let max_attempts =
         if from.stage == Some(Stage::Verify) && to.stage == Some(Stage::Fix) {
             Some(project.config.pipeline.max_attempts)
@@ -813,9 +853,16 @@ fn send_move<C: StoreClient + ?Sized>(
         version: task.version,
         status: to.status,
         stage: to.stage,
-        reason: reason.map(str::to_string),
+        reason: why.reason.map(str::to_string),
         max_attempts,
         baseline,
+        max_in_progress: starting
+            .then_some(project.config.pipeline.max_in_progress),
+        overlap_reason: if starting {
+            why.overlap.map(str::to_string)
+        } else {
+            None
+        },
     };
     let reply: Value = client
         .post(

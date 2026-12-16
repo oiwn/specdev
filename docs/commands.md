@@ -166,7 +166,7 @@ The happy path is `draft -> ready -> implement -> verify -> review -> approval -
 
 1. Create a draft with `specdev task new <slug>`. Declare scope, write the plan and acceptance checks, and review it with the human.
 2. The human approves the draft: `a` on it in `specdev tui`, or a yes in chat, after which the agent runs `specdev task approve <id>`. Then advance to ready. Open human remarks prevent this transition. Approval is a state; the task body is the record of what was approved.
-3. Advance again to implement. One task may be in progress at a time; tasks awaiting final approval do not prevent another from starting.
+3. Advance again to implement. Several tasks may be in progress at once, up to `[pipeline] max_in_progress` (0 = unlimited, the default); tasks awaiting final approval do not count. The start makes the caller the task's owner when it has none, and is refused when the task's files overlap an in-progress task's unless `--overlap "<reason>"` is given.
 4. Implement within scope and tick completed Plan items. Add newly needed paths with `task scope` before editing them.
 5. Run the Acceptance commands and tick only checks that passed. The agent runs commands; specdev checks the recorded results.
 6. Review the diff and write `## Review`. Show the result to the human and ask them to accept it.
@@ -197,10 +197,32 @@ specdev task done improve-search
 
 Failures return to `fix`, then verify. Only failed verification counts toward `max_attempts`; review revisions do not. A real obstacle can block a task. Waiting for acceptance, a merge, or deployment is not an obstacle. Closing archives the task and writes a CHANGELOG entry from `## Summary`; it does not commit or merge anything.
 
+### Parallel tasks
+
+A crew can work on several tasks at once in one working tree. specdev keeps them apart by their files and records who owns each task; it does not create branches or worktrees.
+
+- **Limit.** At most `[pipeline] max_in_progress` tasks may be in progress (0 = unlimited, the default; 1 is one at a time). A start past the limit is refused with the count and the setting: `2 tasks in progress; [pipeline] max_in_progress is 2 (0 = unlimited)`. Tasks in approval don't count.
+- **Owner.** A start (ready → in-progress) makes the caller (`--as <name>`, else `SPECDEV_AGENT`, else `operator`) the task's owner when it has none, and never replaces an owner. `task show` and `task list` show the owner; hand a task over with `specdev task set <id> --assignee <name> --version <n>`.
+- **Files.** The CLI resolves each task's scope to the files of the repository (tracked and untracked ones an entry covers; an entry that matches nothing, such as a file still to be created, is kept as a path) and stores that set before anything reads it: at `task new --scope`, `task scope add|rm`, the start, `task conflicts`, and `task next`. A sync that fails prints a warning and the stored set is used until the next of these points.
+- **Overlap.** A start whose files overlap an in-progress task's is refused, naming the tasks and the shared paths. `specdev task advance <id> --overlap "<reason>"` lets it start and records the reason on both tasks; use it only when the edits truly don't meet. The limit is checked first, so a reason is no way past a full `max_in_progress`.
+- **Planning.** `specdev task next` groups the ready tasks: `can start together: …` (no shared file between them, in priority order), `after them: <id> (shares <path> with <id>)` or `(max_in_progress is <n>)`, `<id> waits for <ids>` (its `depends` links point at tasks that aren't done), and `<id> shares <path> with <id> (in progress)`. `specdev task conflicts [<id>]` lists the pairs of open tasks that plan to change the same file, or `no conflicts`. Both are advice: a `depends` link or a conflict between two ready tasks never refuses a start.
+
+```sh
+# which ready tasks can start together
+specdev task next
+# pairs of open tasks that plan to change the same file
+specdev task conflicts
+specdev task conflicts k7f3
+# start a task in a worker's name, past an overlap, with the reason recorded
+specdev task advance m2q9 --as worker-2 --overlap "reads the config only"
+```
+
 ## Task commands
 
 - `task list` shows open tasks in queue order; `task show <id>` shows scope, progress, history, and the next step.
-- `task advance <id> [--to <target>]` moves to the next stage or an explicitly selected legal target.
+- `task advance <id> [--to <target>] [--overlap "<reason>"]` moves to the next stage or an explicitly selected legal target; `--overlap` lets a start go ahead although the task's files overlap an in-progress task's and records the reason on both tasks (see [Parallel tasks](#parallel-tasks)).
+- `task next` lists the ready tasks that can start together, and why the others wait.
+- `task conflicts [<id>]` lists the pairs of open tasks that plan to change the same file.
 - `task scope <id> add <path>... --reason "..."` adds paths; `task scope <id> rm <path> [--reason "..."]` removes one.
 - `task set <id> <field> <value>` sets `source`, `grade`, `depends`, or configured extra fields. Dependencies are comma-separated IDs; an empty value clears a field.
 - `task block <id> --reason "..."` records an obstacle; the human decides where work resumes.
@@ -213,6 +235,8 @@ Failures return to `fix`, then verify. Only failed verification counts toward `m
 `specdev check` validates task contracts, state/log consistency, dependencies, scope, the task index, formatting, size limits, and spec health. Errors exit 1; warnings do not. It also reports stale local skills (`skill-stale`); `specdev skill update` fixes them. `--verbose` expands size warnings for unchanged files.
 
 `specdev check --staged` is intended for pre-commit hooks. Scope findings are warnings there. In the working tree, scope findings are warnings by default; `[task] explicit_only = false` makes them errors and requires explicit task tracking for changes.
+
+With the server up, the scope check compares the changed files with the scope and baseline of every task in progress (every task in approval when none is). A path any of them covers is fine; one that none covers is reported against all of them, naming any other open task whose scope has it. `specdev check --task <id>` guards with that one task's scope and baseline alone, whatever its status, which is what a worker on one of several parallel tasks needs.
 
 `specdev fmt [<file>...]` formats specs, open task files, and open tracks: soft-wrapped paragraphs, consistent bullets, and spacing around headings. Code, links, tables, and remark lines remain intact. Explicit paths must be within the supported spec set. Add `--check` to report formatting differences without writing.
 

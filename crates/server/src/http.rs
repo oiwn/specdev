@@ -26,9 +26,9 @@ use specdev_api::routes::{
     Reindex, SendRequest, Sent, ThreadView, code,
 };
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, DeleteReply, DeleteRequest, LinkRequest,
-    ListQuery, MoveRequest, NewTask, ScopeRequest, SetRequest, Task, TaskEvent,
-    TaskEvents, TaskList,
+    ApproveRequest, CommentRequest, Conflict, ConflictsReply, DeleteReply,
+    DeleteRequest, FilesReply, FilesRequest, LinkRequest, ListQuery, MoveRequest,
+    NewTask, ScopeRequest, SetRequest, Task, TaskEvent, TaskEvents, TaskList,
 };
 use specdev_api::trust::{self, IdentityError, Project};
 use tokio::sync::{Mutex, Notify};
@@ -46,8 +46,9 @@ use crate::project::{ProjectError, ProjectRepo, check_patch, check_slug};
 use crate::store::Store;
 use crate::task::{
     TaskError, TaskRepo, TaskView, check_approve, check_comment, check_fields,
-    check_link_request, check_list, check_move, check_name as check_task_name,
-    check_new_task, check_scope_request, check_set, position, task_from_view,
+    check_files, check_link_request, check_list, check_move,
+    check_name as check_task_name, check_new_task, check_scope_request, check_set,
+    position, task_from_view,
 };
 use crate::telemetry::{self, Failure, Trace};
 use crate::worker::Inference;
@@ -57,6 +58,10 @@ const BODY_LIMIT: usize = 65_536;
 /// A portable backup may contain hundreds of task bodies. Only `/import`
 /// gets this larger limit; every other route keeps [`BODY_LIMIT`].
 const IMPORT_BODY_LIMIT: usize = 32 * 1024 * 1024;
+/// A task's file set may name thousands of paths, which is past
+/// [`BODY_LIMIT`] long before the API's own cap. Only `POST` on
+/// [`routes::TASK_FILES`] gets this larger limit.
+const FILES_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// How often a waiting inbox asks the store again.
 const INBOX_RECHECK: Duration = Duration::from_secs(1);
@@ -71,7 +76,7 @@ pub struct App {
     pub mail: Arc<dyn MailRepo>,
     /// Stored project metadata in the same remote store.
     pub projects: Arc<dyn ProjectRepo>,
-    /// Stored tasks, their history, and links in the same remote store.
+    /// Stored tasks, their history, links, and files in the same remote store.
     pub tasks: Arc<dyn TaskRepo>,
     /// Slugs successfully ensured in this process.
     pub(crate) ensured_projects: Arc<Mutex<HashSet<String>>>,
@@ -123,6 +128,13 @@ pub fn router(app: App) -> Router {
         .route(routes::TASK_COMMENT, post(task_comment))
         .route(routes::TASK_EVENTS, get(task_history))
         .route(routes::TASK_LINK, post(task_link))
+        .route(
+            routes::TASK_FILES,
+            post(task_set_files)
+                .get(task_files)
+                .layer(DefaultBodyLimit::max(FILES_BODY_LIMIT)),
+        )
+        .route(routes::TASK_CONFLICTS, get(task_conflicts))
         .route(routes::EVENTS_REINDEX, post(events_reindex))
         .route(routes::EXPORT, get(export_route))
         .route(
@@ -569,6 +581,28 @@ fn fields_param(query: Option<&str>) -> Result<Option<Vec<String>>, ApiError> {
         fields = Some(value.split(',').map(str::to_string).collect());
     }
     Ok(fields)
+}
+
+/// `?task=<id>` on the conflicts read: that task's id or slug, or none for
+/// every pair. Like `fields`, a closed vocabulary, and an empty value is no
+/// id rather than every task.
+fn conflicts_query(query: Option<&str>) -> Result<Option<String>, ApiError> {
+    let mut task = None;
+    for (name, value) in query_pairs(query)? {
+        if name != "task" {
+            return Err(bad_query(format!(
+                "unknown query parameter `{name}`; the conflicts read takes `task` only"
+            )));
+        }
+        if task.is_some() {
+            return Err(bad_query("`task` is given more than once"));
+        }
+        if value.is_empty() {
+            return Err(bad_query("`task` is empty; pass a task id or slug"));
+        }
+        task = Some(value);
+    }
+    Ok(task)
 }
 
 /// Parse the closed list-filter vocabulary without another dependency. A
@@ -1390,6 +1424,48 @@ async fn task_link(
     Ok(Json(change_link(&app, &trace, caller, &id, request).await?))
 }
 
+/// `POST /tasks/{id}/files`: replace the files the task plans to change
+/// with the whole set in the body.
+async fn task_set_files(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<FilesRequest>, JsonRejection>,
+) -> Result<Json<FilesReply>, ApiError> {
+    let (project, actor) = task_identity(&app, &headers)?;
+    let Json(request) = body?;
+    let caller = TaskCaller {
+        project: &project.id,
+        actor: &actor,
+    };
+    Ok(Json(replace_files(&app, caller, &id, request.files).await?))
+}
+
+/// `GET /tasks/{id}/files`: the files the task plans to change, as stored.
+async fn task_files(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<FilesReply>, ApiError> {
+    let (project, _) = task_identity(&app, &headers)?;
+    Ok(Json(stored_files(&app, &project.id, &id).await?))
+}
+
+/// `GET /tasks/conflicts`: the pairs of the caller's open tasks that plan
+/// to change the same file; with `?task=<id>`, only the pairs that include
+/// that task.
+async fn task_conflicts(
+    State(app): State<App>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<ConflictsReply>, ApiError> {
+    let (project, _) = task_identity(&app, &headers)?;
+    let task = conflicts_query(uri.query())?;
+    Ok(Json(ConflictsReply {
+        conflicts: task_conflicts_of(&app, &project.id, task.as_deref()).await?,
+    }))
+}
+
 /// Create a task and record what was asked, with its id only on success.
 async fn create_task(
     app: &App,
@@ -1591,6 +1667,38 @@ async fn change_link(
         .await?)
 }
 
+async fn replace_files(
+    app: &App,
+    caller: TaskCaller<'_>,
+    id: &str,
+    files: Vec<String>,
+) -> Result<FilesReply, ApiError> {
+    check_files(&files)?;
+    app.ensure_project(caller.project).await?;
+    Ok(app
+        .tasks
+        .set_files(caller.project, caller.actor, id, files)
+        .await?)
+}
+
+async fn stored_files(
+    app: &App,
+    project: &str,
+    id: &str,
+) -> Result<FilesReply, ApiError> {
+    app.ensure_project(project).await?;
+    Ok(app.tasks.files(project, id).await?)
+}
+
+async fn task_conflicts_of(
+    app: &App,
+    project: &str,
+    task: Option<&str>,
+) -> Result<Vec<Conflict>, ApiError> {
+    app.ensure_project(project).await?;
+    Ok(app.tasks.conflicts(project, task).await?)
+}
+
 /// `POST /events/reindex`: rebuild the event table from the JSONL
 /// files. Anyone who can reach the user-only socket may ask: the table is
 /// a copy of the files, and rebuilding it changes no result.
@@ -1613,6 +1721,31 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The largest body a request may carry: the import's and the files
+/// route's are the two exceptions to [`BODY_LIMIT`]. The call-log
+/// middleware reads the body before the router does, so it asks here too.
+fn body_limit(method: &str, path: &str) -> usize {
+    if method != "POST" {
+        return BODY_LIMIT;
+    }
+    // `/tasks/<id>/files`: the id is a short id or a slug, so the path is
+    // not compared whole.
+    let (before, after) = routes::TASK_FILES
+        .split_once("{id}")
+        .expect("the files route addresses a task by {id}");
+    let files = path
+        .strip_prefix(before)
+        .and_then(|id| id.strip_suffix(after))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    if path == routes::IMPORT {
+        IMPORT_BODY_LIMIT
+    } else if files {
+        FILES_BODY_LIMIT
+    } else {
+        BODY_LIMIT
+    }
+}
+
 /// One tracing line per request: method, path, status, and time; bodies and
 /// the root header stay out of it. One `server.request` event goes to the
 /// log files (`specdev_api::calllog`) with the request's size, never its
@@ -1621,12 +1754,7 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
 async fn log(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let body_limit = if method == axum::http::Method::POST && path == routes::IMPORT
-    {
-        IMPORT_BODY_LIMIT
-    } else {
-        BODY_LIMIT
-    };
+    let body_limit = body_limit(method.as_str(), &path);
     let logging = calllog::enabled();
     let trace = if logging {
         Trace::start(request.headers())
@@ -1988,6 +2116,47 @@ mod tests {
                 "{bad}"
             );
         }
+
+        // The conflicts read takes one optional task, an id or a slug.
+        assert_eq!(conflicts_query(None).unwrap(), None);
+        assert_eq!(conflicts_query(Some("")).unwrap(), None);
+        assert_eq!(
+            conflicts_query(Some("task=a234")).unwrap(),
+            Some("a234".to_string())
+        );
+        assert_eq!(
+            conflicts_query(Some("task=task-ready")).unwrap(),
+            Some("task-ready".to_string())
+        );
+        for bad in ["task", "task=", "task=a234&task=b234", "last=3", "task=%GG"] {
+            let error = conflicts_query(Some(bad)).unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::BAD_REQUEST, code::BAD_REQUEST),
+                "{bad}"
+            );
+        }
+    }
+
+    /// Only the import and the files route take a body past the common
+    /// limit, and only on `POST`.
+    #[test]
+    fn only_the_import_and_the_files_route_take_a_large_body() {
+        for (method, path, limit) in [
+            ("POST", "/import", IMPORT_BODY_LIMIT),
+            ("POST", "/tasks/a234/files", FILES_BODY_LIMIT),
+            ("POST", "/tasks/task-slug/files", FILES_BODY_LIMIT),
+            ("GET", "/tasks/a234/files", BODY_LIMIT),
+            ("POST", "/tasks/a234/set", BODY_LIMIT),
+            ("POST", "/tasks/a234/files/extra", BODY_LIMIT),
+            ("POST", "/tasks/files", BODY_LIMIT),
+            ("POST", "/import/extra", BODY_LIMIT),
+            ("POST", "/export", BODY_LIMIT),
+            ("GET", "/tasks/conflicts", BODY_LIMIT),
+        ] {
+            assert_eq!(body_limit(method, path), limit, "{method} {path}");
+        }
+        const { assert!(FILES_BODY_LIMIT > BODY_LIMIT) };
     }
 
     #[test]
@@ -2486,6 +2655,136 @@ mod tests {
         });
     }
 
+    /// The files and conflicts operations go through the repository like
+    /// the other task operations: a set replaces the task's files and reads
+    /// back sorted, what the API refuses is refused before the store, and
+    /// the conflicts are the caller's project's pairs, one task's when
+    /// asked.
+    #[test]
+    fn files_and_conflicts_run_through_the_repository() {
+        scenario(async {
+            let (app, _db) = memory_app_and_db().await;
+            let caller = task_who("worker-1");
+            let first =
+                create_task(&app, &quiet(), caller, task_new("First task", "api"))
+                    .await
+                    .unwrap();
+            let second =
+                create_task(&app, &quiet(), caller, task_new("Second task", "cli"))
+                    .await
+                    .unwrap();
+
+            let reply = replace_files(
+                &app,
+                caller,
+                &first.id,
+                vec!["src/b.rs".into(), "src/a.rs".into()],
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.task, first.id);
+            assert_eq!(reply.files, ["src/a.rs", "src/b.rs"]);
+            let read = stored_files(&app, caller.project, "first-task")
+                .await
+                .unwrap();
+            assert_eq!(read, reply);
+            assert_eq!(app.ensured_projects.lock().await.len(), 1);
+
+            // Refused before the store is asked, and nothing changed.
+            let invalid = replace_files(
+                &app,
+                caller,
+                &first.id,
+                vec!["src/a.rs".into(), "src/a.rs".into()],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (invalid.status, invalid.code),
+                (StatusCode::UNPROCESSABLE_ENTITY, code::INVALID)
+            );
+            assert_eq!(
+                stored_files(&app, caller.project, &first.id)
+                    .await
+                    .unwrap()
+                    .files,
+                ["src/a.rs", "src/b.rs"]
+            );
+            replace_files(
+                &app,
+                task_who("worker-2"),
+                &second.id,
+                vec!["src/c.rs".into(), "src/a.rs".into()],
+            )
+            .await
+            .unwrap();
+
+            let (a, b) = if first.id < second.id {
+                (&first.id, &second.id)
+            } else {
+                (&second.id, &first.id)
+            };
+            let pair = specdev_api::task::Conflict {
+                a: a.clone(),
+                b: b.clone(),
+                paths: vec!["src/a.rs".into()],
+            };
+            assert_eq!(
+                task_conflicts_of(&app, caller.project, None).await.unwrap(),
+                std::slice::from_ref(&pair)
+            );
+            for task in [first.id.as_str(), "second-task"] {
+                assert_eq!(
+                    task_conflicts_of(&app, caller.project, Some(task))
+                        .await
+                        .unwrap(),
+                    std::slice::from_ref(&pair),
+                    "{task}"
+                );
+            }
+            let error = task_conflicts_of(&app, caller.project, Some("zzzz"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::NOT_FOUND, code::NOT_FOUND)
+            );
+
+            // Another project sees none of it.
+            assert!(
+                task_conflicts_of(&app, "other", None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                [
+                    stored_files(&app, "other", &first.id)
+                        .await
+                        .unwrap_err()
+                        .status,
+                    task_conflicts_of(&app, "other", Some(&first.id))
+                        .await
+                        .unwrap_err()
+                        .status,
+                    replace_files(
+                        &app,
+                        TaskCaller {
+                            project: "other",
+                            actor: "orch"
+                        },
+                        &first.id,
+                        vec!["x.rs".into()]
+                    )
+                    .await
+                    .unwrap_err()
+                    .status,
+                ],
+                [StatusCode::NOT_FOUND; 3]
+            );
+        });
+    }
+
     #[test]
     fn wait_is_whole_seconds_and_the_only_query_parameter() {
         for (query, wait) in [
@@ -2669,6 +2968,8 @@ mod tests {
                     reason: None,
                     max_attempts: None,
                     baseline: None,
+                    max_in_progress: None,
+                    overlap_reason: None,
                 },
             )
             .await
@@ -2686,6 +2987,8 @@ mod tests {
                     reason: None,
                     max_attempts: None,
                     baseline: Some(vec!["dirty.rs".into()]),
+                    max_in_progress: None,
+                    overlap_reason: None,
                 },
             )
             .await
@@ -2926,6 +3229,8 @@ mod tests {
                     reason: None,
                     max_attempts: None,
                     baseline: None,
+                    max_in_progress: None,
+                    overlap_reason: None,
                 },
             )
             .await
@@ -3050,6 +3355,8 @@ mod tests {
                         reason: None,
                         max_attempts: None,
                         baseline: None,
+                        max_in_progress: None,
+                        overlap_reason: None,
                     },
                 )
                 .await
@@ -3084,6 +3391,21 @@ mod tests {
                 )
                 .await
                 .unwrap_err(),
+            );
+            assert_unconfigured(
+                replace_files(&app, caller, "a234", vec!["src/lib.rs".into()])
+                    .await
+                    .unwrap_err(),
+            );
+            assert_unconfigured(
+                stored_files(&app, caller.project, "a234")
+                    .await
+                    .unwrap_err(),
+            );
+            assert_unconfigured(
+                task_conflicts_of(&app, caller.project, None)
+                    .await
+                    .unwrap_err(),
             );
 
             let events = kept.lock().unwrap();

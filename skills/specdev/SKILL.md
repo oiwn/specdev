@@ -119,7 +119,7 @@ Required sections are `## Plan` and `## Acceptance` by default. Default optional
 
 **Who owns what:**
 
-- **Commands own:** id, slug, version, status, stage, scope, priority, risk, kind, labels, assignee, source, parent, draft approval, accepted scope, start baseline, attempts, and history.
+- **Commands own:** id, slug, version, status, stage, scope, priority, risk, kind, labels, assignee (the owner), source, parent, draft approval, accepted scope, start baseline, attempts, and history.
 - **You own:** body prose through `task edit`, checkbox changes through `tick`, and evidence for Manual checks. Change the title only with explicit intent, through `task set`.
 - **The user owns:** approval of drafts (in `specdev tui` with `a`, or by saying so), acceptance of results, waivers, and git: branches, commits, the PR, the merge, the deploy. Specdev never writes to git and never runs project commands; `task done` writes the CHANGELOG entry.
 
@@ -139,7 +139,7 @@ Required sections are `## Plan` and `## Acceptance` by default. Default optional
 **Stages, in order** (happy path: draft → ready → in-progress/implement → verify → review → approval → done):
 
 1. **draft** — run `specdev task new "<title>" --slug <slug> --kind <kind>`, choosing 2–4 words for what the task does. Add `--source`, repeated `--scope <path>`, `--priority`, `--risk`, repeated `--label`, `--parent`, or a complete `--body`/`--body-file` as needed. The command prints the id. Fill Plan and Acceptance with `task edit`; patch fields with `task set`. The human reviews with `^^^`; apply instructions and answer dialogue with `&&&` through `task edit`. When the draft is settled, ask the user to approve it. They approve in `specdev tui` (`a` on the draft; `task show` then reports it approved), or say so in chat and you run `specdev task approve <id>`. Then compress resolved dialogue and run `specdev task advance <id>`. It refuses without approval or while `^^^` remarks remain open, and records the approved scope.
-2. **ready** — queued. Before the first edit, `specdev task advance <id>` → in-progress/implement, so state and `ctx.md` show the work while it happens. It refuses while another task is in progress; tasks waiting in approval don't count.
+2. **ready** — queued. Before the first edit, `specdev task advance <id>` → in-progress/implement, so state and `ctx.md` show the work while it happens. The start makes the actor the task's owner when it has none, and refuses when the task's files overlap an in-progress task's (see "Parallel tasks"); tasks waiting in approval don't count toward the limit.
 3. **implement** — code only inside `scope`. Need another file? `specdev task scope <id> add <path>... --reason "..."` *before* touching it; a large expansion means the plan was wrong — say so. Tick Plan boxes with `specdev task tick <id> Plan <n>`; `specdev task advance <id>` → verify refuses while any Plan box is unticked.
 4. **verify** — run every Acceptance command yourself and tick each one that passes with `specdev task tick <id> Acceptance <n>`. Specdev checks the ticks, not the commands. During development use focused checks; before ticking, run the full scope the repo's hooks and CI run (same features, targets, flags). Don't rerun a passing broad suite unless code changed since. All pass → `specdev task advance <id>` → review. Any fail → `specdev task advance <id> --to fix`.
 5. **review** — judge the diff against Plan and scope, ideally in a fresh session. Write `## Review` with `task edit`; it must contain prose to leave review. Approve → `specdev task advance <id>` → approval. Changes needed → `specdev task advance <id> --to fix`.
@@ -147,12 +147,18 @@ Required sections are `## Plan` and `## Acceptance` by default. Default optional
 **One call instead of three.** When Plan is ticked, Acceptance is run and ticked, and `## Review` is written, run `specdev task advance <id> --to approval`. It walks implement → verify → review → approval, checks and logs each step, and names any failed gate without writing that step. It works from `ready`; `--to implement` is a plain step. It never leaves `draft`: approval is the user's decision. Don't advance stage by stage or run `check` between steps. Never loop `advance` or pipe it through `tail`/`head`; read the full refusal.
 
 6. **fix** — address `## Review` notes, user feedback, or failures; `specdev task advance <id>` → verify. Only a *failed verify* (verify → fix) counts as a repair attempt; past `[pipeline] max_attempts` the task is blocked automatically. Review notes and user feedback (review/approval → fix) are revisions and are logged, not counted.
-7. **approval** — write a one-line `## Summary` with `task edit`, then show the user what changed and what remains, and ask them to accept it. Wait for their answer (see below). You may start another authorized task meanwhile; this one doesn't hold the slot.
+7. **approval** — write a one-line `## Summary` with `task edit`, then show the user what changed and what remains, and ask them to accept it. Wait for their answer (see below). You may start another authorized task meanwhile; a task in approval doesn't count toward `max_in_progress`.
 8. **done** — once the user accepts, run `specdev task done <id>...`. It records acceptance, closes the task in the store, and writes the CHANGELOG entry from `## Summary`. It never touches git. If the user accepted while bookkeeping lags (still `ready` or in-progress), the same command walks the task to approval first, checking every gate; no separate advance is needed. Close tasks *before* the final PR commit, so the commit carries the finished docs; merge and deploy are release events, not part of done. It refuses while Manual checks are unticked or the Summary is missing.
 
 **Blocked** means a real obstacle stops progress: a missing decision, a broken dependency, an exhausted repair budget. Waiting for review, acceptance, a merge, or a deploy is *not* blocked. Run `specdev task block <id> --reason "..."` from any open stage. The user decides where it goes next: `specdev task advance <id> --to <draft|ready|implement|verify|review|fix>`.
 
 **Dropped** means the user decided the task won't be done: superseded, duplicate, or out of date. `specdev task drop <id>... --reason "superseded by k7f3"` works from any open status, blocked included; it records the reason and marks the tasks dropped, with no CHANGELOG entry. Never block a task as a stand-in for "won't do".
+
+**Parallel tasks.** Several tasks may be in progress at once: at most `[pipeline] max_in_progress` (0 = unlimited, the default; 1 is one at a time). Tasks in approval don't count.
+
+- **Owner:** a start makes the actor the task's owner (`assignee`) when it has none and never replaces one. Hand a task over with `specdev task set <id> --assignee <name> --version N`.
+- **Overlap:** the store keeps the repository files each task's scope covers, and a start whose files overlap an in-progress task's is refused, naming the tasks and paths. Go ahead only with a real reason: `specdev task advance <id> --overlap "<reason>"` logs it on both tasks.
+- **Planning:** `specdev task next` says which ready tasks can start together and why the others wait (`depends` links, files shared with a task in progress, the limit); `specdev task conflicts [<id>]` lists pairs of open tasks that plan to change the same file. Both read scopes an agent wrote: they shape the plan, and `check` guards the real changes.
 
 ## Approval and closing
 
@@ -181,8 +187,8 @@ Add the evidence with `task edit`, then tick the item with `specdev task tick <i
 Pipeline commands enforce their body gates. Run `specdev check` once per logical step (after implementing, before handing work back, before the user commits), not after every state command. Errors exit 1; warnings don't. Size warnings for files you didn't touch are summarized in one line; they aren't regressions, so don't chase them mid-task (`--verbose` lists them).
 
 - **Contract:** required sections, valid stored bodies, existing task links, and current `ctx.md` references. Commands validate body edits before storing them.
-- **Scope** (`out-of-scope`): changed files from git outside the in-progress task's scope. Add them with `task scope add --reason`, or revert the change. When the message says the file is `in scope of` another open task, the change belongs to that task — switch tasks rather than widening this one. A small direct fix is fine; fix it and move on, and don't create a task just to silence the warning. Anything under `specs/` and the project's `[scope] always_allowed` globs never count. Files already changed when the task started are recorded as its baseline and don't count until you edit them again — never widen scope just to cover someone else's changes. Prefer exact paths; use a glob only when the task really edits most of what it matches.
-- **Repo:** one task in progress (`active-tasks`; tasks in approval don't count).
+- **Scope** (`out-of-scope`): changed files from git outside the scope of every task in progress (every task in approval when none is); a path any of them covers is fine. Add the rest with `task scope add --reason`, or revert the change. When the message says the file is `in scope of` another open task, the change belongs to that task — switch tasks rather than widening this one. `specdev check --task <id>` guards with that task's scope and baseline alone. A small direct fix is fine; fix it and move on, and don't create a task just to silence the warning. Anything under `specs/` and the project's `[scope] always_allowed` globs never count. Files already changed when the task started are recorded as its baseline and don't count until you edit them again — never widen scope just to cover someone else's changes. Prefer exact paths; use a glob only when the task really edits most of what it matches.
+- **Parallel tasks:** several may be in progress at once, each with one owner, and none of that is a finding. An overlap is refused at the start, not here (see "Parallel tasks").
 - **Quality** (`quality-*`, `md-table`, `ascii-diagram`): files over line or word limits, Markdown tables, or ASCII diagrams. Act on them: split the task, route content out of `ctx.md`, or compress older CHANGELOG entries.
 - **Format** (`unformatted`): run `specdev fmt` rather than re-wrapping spec files by hand.
 - **Local skill** (`skill-stale`): the project's `.agents/skills/specdev/` drifted from this specdev version — a stale stamp, modified, or missing file. Fix with `specdev skill update`; don't hand-edit an installed skill.
@@ -195,16 +201,17 @@ Every flag, gate, and exit code is in `references/cli.md`; read it before using 
 
 - `specdev service start` — required before task commands.
 - `specdev task new <title> --slug <slug> --kind <kind> [--body … | --body-file <path|->]` — create a draft with a readable name.
-- `specdev task show <id|slug>` / `specdev task list [--status …] [--kind …] [--priority …] [--label …] [--assignee …]` — read a task / filter the queue; list includes the slug column.
+- `specdev task show <id|slug>` / `specdev task list [--status …] [--kind …] [--priority …] [--label …] [--assignee …]` — read a task (its header names the owner) / filter the queue; list includes the slug and owner columns.
 - `specdev task edit <id> --version N --old … --new …` — ordered exact-match body edits; repeat pairs.
 - `specdev task tick <id> <section> <n> [--undo]` — change the 1-based checkbox in a section.
-- `specdev task set <id|slug> --version N --title … --kind … --priority … --risk … --label … --assignee … --parent … --source …` — patch fields; pass only what changes. Name or rename once with `specdev task set <id|slug> slug <slug> --version N`.
+- `specdev task set <id|slug> --version N --title … --kind … --priority … --risk … --label … --assignee … --parent … --source …` — patch fields; pass only what changes; `--assignee` hands the task over. Name or rename once with `specdev task set <id|slug> slug <slug> --version N`.
 - `specdev task scope <id> add|rm <path>... --reason "..."` — change scope with a recorded reason.
-- `specdev task approve <id>` (after the user approved in chat), `specdev task advance <id> [--to <stage>]`, `specdev task block <id> --reason "..."` — approval and movement.
+- `specdev task approve <id>` (after the user approved in chat), `specdev task advance <id> [--to <stage>] [--overlap "<reason>"]`, `specdev task block <id> --reason "..."` — approval and movement.
 - `specdev task done <id>... [--dry-run]` / `specdev task drop <id>... --reason "..."` — close accepted work / mark work that won't be done.
 - `specdev task comment <id> --kind comment|report|review|remark --body "..."` — append an event; omit `--body` for stdin.
 - `specdev task link <id> blocks|depends|relates|duplicates <other> --version N [--remove]` — change a directed relationship.
 - `specdev task log <id>` / `specdev task brief <id> [--last N]` — history / task, links, and recent comments.
+- `specdev task next` / `specdev task conflicts [<id>]` — which ready tasks can start together / pairs of open tasks that plan to change the same file.
 - `specdev track list` / `specdev track show <slug>` / `specdev track checkpoint <slug> "<summary>"` / `specdev track new <slug>` — file-based track workflow.
 - `specdev check` / `specdev status` / `specdev scan` / `specdev fmt` / `specdev stats [paths]` — diagnostics, health, remarks, formatting, and Rust stats.
 - `specdev init` — never pass `-y` (trust for `specdev-server`) unless the user tells you to.
@@ -325,6 +332,6 @@ Ask first (never infer): renaming a task, archiving a `ctx.md` design task, edit
 - `^^^`/`&&&` are for specs, tracks, and stored task bodies only.
 - `ctx.md` should represent reality; if it is stale, update it before starting.
 - The no-task state (`ctx.md` header only, no active task) is valid.
-- Only one task is in progress at a time; `advance` refuses a second. Tasks in approval don't block the next one, but close accepted tasks before moving on.
+- Several tasks can be in progress at once, up to `[pipeline] max_in_progress` (0 = unlimited, the default). `advance` refuses a start past the limit, and one whose files overlap an in-progress task's unless `--overlap "<reason>"` is given. Tasks in approval don't count, but close accepted tasks before moving on.
 - `check`'s scope test reads uncommitted changes vs `HEAD`, minus the task's start baseline. Several tasks may share one commit; the user decides.
 - `roadmap.md` is committed direction; `ideas.md` is not. Don't blur them.

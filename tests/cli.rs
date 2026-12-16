@@ -3675,6 +3675,11 @@ fn task_view(task: serde_json::Value) -> String {
     serde_json::json!({"task": task, "links": []}).to_string()
 }
 
+/// A `FilesReply`: the stored set of one task's files.
+fn files_reply(id: &str, files: &[&str]) -> String {
+    serde_json::json!({"task": id, "files": files}).to_string()
+}
+
 fn task_fixture() -> serde_json::Value {
     serde_json::json!({
         "id": "k7f3",
@@ -3911,15 +3916,20 @@ fn task_new_requires_a_valid_slug_before_contacting_the_server() {
 fn task_new_posts_the_task_and_names_the_caller() {
     let tmp = TempDir::new().unwrap();
     let task = task_fixture();
+    // Created without a scope, the later two tasks plan no files.
+    let mut unscoped = task.clone();
+    unscoped["scope"] = serde_json::json!([]);
     let (socket, server) = fake_server(
         tmp.path(),
         vec![
             ("200 OK", task.to_string()),
-            ("200 OK", task.to_string()),
-            ("200 OK", task.to_string()),
+            ("200 OK", unscoped.to_string()),
+            ("200 OK", unscoped.to_string()),
         ],
     );
     let task_body = "## Plan\n\nCall the task routes.\nKeep the long text intact.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n";
+    // A scope syncs the task's files; outside a git repository there is
+    // nothing to resolve, which is a warning, not a failed create.
     let (out, err, code) = msg_with_env(
         tmp.path(),
         &socket,
@@ -3956,8 +3966,13 @@ fn task_new_posts_the_task_and_names_the_caller() {
         &[],
     );
     assert_eq!(
-        (code, out.trim(), err.as_str()),
-        (0, "k7f3 created: Ship task commands", "")
+        (code, out.trim()),
+        (0, "k7f3 created: Ship task commands"),
+        "{err}"
+    );
+    assert_eq!(
+        err,
+        "warning: task files not synced: not inside a git work tree\n"
     );
 
     let (out, err, code) = msg_with_env(
@@ -3978,9 +3993,10 @@ fn task_new_posts_the_task_and_names_the_caller() {
         &[("SPECDEV_AGENT", "worker-1")],
     );
     assert_eq!(code, 0, "{err}");
+    assert_eq!(err, "", "no scope, so no files to sync");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
-        task
+        unscoped
     );
 
     // A human needs no agent setup: task calls default to `operator`.
@@ -4103,7 +4119,7 @@ fn task_show_prints_fields_and_passes_json_through() {
         "# Ship task commands\n\
          k7f3 · ship-task-cli · in-progress/implement · feature · p1 · version 3\n\
          labels: api, task-store\n\
-         assignee: worker-2\n\
+         owner: worker-2\n\
          scope: src, crates/api\n\n\
          ## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass."
     );
@@ -4200,6 +4216,8 @@ fn task_list_sends_filters_and_prints_one_line_per_task() {
     ready["priority"] = serde_json::json!("p3");
     ready["kind"] = serde_json::json!("chore");
     ready.as_object_mut().unwrap().remove("slug");
+    // No one has been assigned: the owner column is empty.
+    ready.as_object_mut().unwrap().remove("assignee");
     let list = serde_json::json!({"tasks": [task, ready]});
     let (socket, server) = fake_server(
         tmp.path(),
@@ -4237,8 +4255,8 @@ fn task_list_sends_filters_and_prints_one_line_per_task() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
-        "k7f3  ship-task-cli  in-progress  p1  feature  Ship task commands\n\
-         a2b3  -  ready  p3  chore  Verify the routes"
+        "k7f3  ship-task-cli  worker-2  in-progress  p1  feature  Ship task commands\n\
+         a2b3  -  -  ready  p3  chore  Verify the routes"
     );
 
     let mut json_args = filters.to_vec();
@@ -4328,9 +4346,9 @@ fn task_show_brief_and_list_mark_an_approved_draft_in_text_only() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out.trim(),
-        "k7f3  ship-task-cli  draft · approved  p1  feature  Ship task commands\n\
-         a2b3  fresh-draft  draft  p1  feature  Fresh draft\n\
-         c4d5  ship-task-cli  in-progress  p1  feature  Ship task commands"
+        "k7f3  ship-task-cli  worker-2  draft · approved  p1  feature  Ship task commands\n\
+         a2b3  fresh-draft  worker-2  draft  p1  feature  Fresh draft\n\
+         c4d5  ship-task-cli  worker-2  in-progress  p1  feature  Ship task commands"
     );
     let (out, err, code) = run(&["task", "list", "--format", "json"]);
     assert_eq!(code, 0, "{err}");
@@ -4515,19 +4533,25 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
     );
     let plan_done = body.replace("- [ ] implement", "- [x] implement");
     let acceptance_done = plan_done.replace("- [ ] cargo test", "- [x] cargo test");
-    let draft = task_at("draft", None, 1, body);
+    // Created without a scope: every position of the task plans no files.
+    let unscoped = |status: &str, stage: Option<&str>, version: u64, body: &str| {
+        let mut task = task_at(status, stage, version, body);
+        task["scope"] = serde_json::json!([]);
+        task
+    };
+    let draft = unscoped("draft", None, 1, body);
     let mut approved = draft.clone();
     approved["approved"] = serde_json::json!(true);
     approved["version"] = serde_json::json!(2);
-    let ready = task_at("ready", None, 3, body);
-    let implement = task_at("in-progress", Some("implement"), 4, body);
-    let plan_ticked = task_at("in-progress", Some("implement"), 5, &plan_done);
-    let verify = task_at("in-progress", Some("verify"), 6, &plan_done);
+    let ready = unscoped("ready", None, 3, body);
+    let implement = unscoped("in-progress", Some("implement"), 4, body);
+    let plan_ticked = unscoped("in-progress", Some("implement"), 5, &plan_done);
+    let verify = unscoped("in-progress", Some("verify"), 6, &plan_done);
     let acceptance_ticked =
-        task_at("in-progress", Some("verify"), 7, &acceptance_done);
-    let review = task_at("in-progress", Some("review"), 8, &acceptance_done);
-    let approval = task_at("approval", None, 9, &acceptance_done);
-    let done = task_at("done", None, 10, &acceptance_done);
+        unscoped("in-progress", Some("verify"), 7, &acceptance_done);
+    let review = unscoped("in-progress", Some("review"), 8, &acceptance_done);
+    let approval = unscoped("approval", None, 9, &acceptance_done);
+    let done = unscoped("done", None, 10, &acceptance_done);
     let old_changelog = "# Changelog\n\n## 2026-11-27 — Older\n\n- Old.\n";
     fs::write(tmp.path().join("CHANGELOG.md"), old_changelog).unwrap();
     let (socket, server) = fake_server(
@@ -4539,6 +4563,7 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
             ("200 OK", task_view(approved.clone())),
             ("200 OK", task_move_reply(ready.clone(), "draft")),
             ("200 OK", task_view(ready.clone())),
+            ("200 OK", files_reply("k7f3", &[])),
             ("200 OK", task_move_reply(implement.clone(), "ready")),
             ("200 OK", task_view(implement.clone())),
             ("200 OK", plan_ticked.to_string()),
@@ -4588,6 +4613,8 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
         (code, out.trim(), err.as_str()),
         (0, "k7f3 v3: draft → ready", "")
     );
+    // The start replaces the task's files first (none, for an empty scope),
+    // then sends the move with the project's limit.
     let (out, err, code) = run(&["task", "advance", "k7f3"]);
     assert_eq!(
         (code, out.trim(), err.as_str()),
@@ -4643,7 +4670,7 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
     );
 
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 17, "{requests:#?}");
+    assert_eq!(requests.len(), 18, "{requests:#?}");
     let request = |index: usize| task_request_parts(&requests[index]);
     assert_eq!(request(0).0, "POST /tasks HTTP/1.1");
     assert_eq!(request(1).0, "GET /tasks/k7f3 HTTP/1.1");
@@ -4654,23 +4681,35 @@ fn task_pipeline_walks_gates_and_done_writes_the_changelog_after_acceptance() {
         serde_json::json!({"version": 2, "status": "ready"})
     );
     assert_eq!(
-        request(6).1,
-        serde_json::json!({"version": 3, "status": "in-progress", "stage": "implement"})
+        request(6),
+        (
+            "POST /tasks/k7f3/files HTTP/1.1".to_string(),
+            serde_json::json!({"files": []})
+        )
     );
     assert_eq!(
-        request(10).1,
+        request(7).1,
+        serde_json::json!({
+            "version": 3,
+            "status": "in-progress",
+            "stage": "implement",
+            "max_in_progress": 0
+        })
+    );
+    assert_eq!(
+        request(11).1,
         serde_json::json!({"version": 5, "status": "in-progress", "stage": "verify"})
     );
     assert_eq!(
-        request(14).1,
+        request(15).1,
         serde_json::json!({"version": 7, "status": "in-progress", "stage": "review"})
     );
     assert_eq!(
-        request(15).1,
+        request(16).1,
         serde_json::json!({"version": 8, "status": "approval"})
     );
     assert_eq!(
-        request(16).1,
+        request(17).1,
         serde_json::json!({"version": 9, "status": "done"})
     );
 }
@@ -4720,6 +4759,9 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
         (code, out.trim(), err.as_str()),
         (0, "k7f3 v4: draft approved", "")
     );
+    // A scope change re-syncs the task's files; with no git repository here
+    // that is a warning, and the change itself stands.
+    let warning = "warning: task files not synced: not inside a git work tree\n";
     let (out, err, code) = run(&[
         "task",
         "scope",
@@ -4731,7 +4773,7 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
     ]);
     assert_eq!(
         (code, out.trim(), err.as_str()),
-        (0, "k7f3 v5: scope add tests", "")
+        (0, "k7f3 v5: scope add tests", warning)
     );
     let (out, err, code) = run(&[
         "task",
@@ -4744,7 +4786,7 @@ fn task_pipeline_decisions_use_the_versioned_approve_scope_block_and_drop_routes
     ]);
     assert_eq!(
         (code, out.trim(), err.as_str()),
-        (0, "k7f3 v6: scope rm tests", "")
+        (0, "k7f3 v6: scope rm tests", warning)
     );
     let (out, err, code) =
         run(&["task", "block", "k7f3", "--reason", "waiting on review"]);
@@ -4856,6 +4898,10 @@ fn task_advance_sends_foreign_git_changes_as_the_baseline() {
         sockets.path(),
         vec![
             ("200 OK", task_view(ready)),
+            (
+                "200 OK",
+                files_reply("k7f3", &["crates/api", "src/owned.txt"]),
+            ),
             ("200 OK", task_move_reply(implement, "ready")),
         ],
     );
@@ -4864,15 +4910,30 @@ fn task_advance_sends_foreign_git_changes_as_the_baseline() {
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("ready → in-progress/implement"), "{out}");
     assert!(out.contains("baseline: 1 file(s) already changed"), "{out}");
+    assert_eq!(err, "", "a git repository resolves the files");
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
+    // The scope `src` covers the untracked file git lists; `crates/api`
+    // matches nothing and is kept as a file the task plans to create.
     assert_eq!(
-        task_request_json(&requests[1]),
+        task_request_parts(&requests[1]),
+        (
+            "POST /tasks/k7f3/files HTTP/1.1".to_string(),
+            serde_json::json!({"files": ["crates/api", "src/owned.txt"]})
+        )
+    );
+    assert_eq!(
+        task_request_parts(&requests[2]).0,
+        "POST /tasks/k7f3/move HTTP/1.1"
+    );
+    assert_eq!(
+        task_request_json(&requests[2]),
         serde_json::json!({
             "version": 3,
             "status": "in-progress",
             "stage": "implement",
-            "baseline": ["foreign.txt"]
+            "baseline": ["foreign.txt"],
+            "max_in_progress": 0
         })
     );
 }
@@ -5257,7 +5318,7 @@ fn task_brief_prints_the_working_fields_and_last_comments() {
             "# Ship task commands\n\
              k7f3 · ship-task-cli · in-progress/implement · feature · p1 · version 3\n\
              labels: api, task-store\n\
-             assignee: worker-2\n\
+             owner: worker-2\n\
              scope: src, crates/api\n\n\
              ## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n\n\
              relates a2b3\nblocks c4d5\n\n\
@@ -5336,9 +5397,12 @@ fn task_advance_reports_a_move_conflict_with_the_server_current_version() {
     let (out, err, code) =
         run_with_socket(tmp.path(), &socket, &["task", "advance", "k7f3"], "");
     assert_eq!((code, out.as_str()), (1, ""));
+    // The start's file sync found no git repository (a warning on stderr);
+    // the move itself was refused, and that refusal is the command's error.
     assert_eq!(
         err,
-        "k7f3: stale version 3, current is 5; re-read with task show\n"
+        "warning: task files not synced: not inside a git work tree\n\
+         k7f3: stale version 3, current is 5; re-read with task show\n"
     );
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
@@ -5599,7 +5663,7 @@ fn task_show_renders_markdown_and_keeps_the_full_json_reply() {
         "# Ship task commands\n\
          k7f3 · ship-task-cli · in-progress/implement · feature · p1 · version 3\n\
          labels: api, task-store\n\
-         assignee: worker-2\n\
+         owner: worker-2\n\
          scope: src, crates/api\n\n\
          ## Plan\n\n- [ ] one\n\n## Acceptance\n\n- [ ] tests\n"
     );
@@ -5804,4 +5868,681 @@ fn task_tick_selects_a_section_checkbox_and_retries_like_edit() {
     assert_eq!((code, out.as_str()), (1, ""));
     assert!(err.contains("no checkbox 9 in `## Plan`"), "{err}");
     assert_eq!(server.join().unwrap().len(), 1);
+}
+
+/// A git project holding exactly `files`, committed, so that nothing is
+/// dirty and every file is one git lists.
+fn git_project(files: &[&str]) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    for file in files {
+        let path = tmp.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "content\n").unwrap();
+    }
+    git(tmp.path(), &["init", "-q"]);
+    git(tmp.path(), &["add", "-A"]);
+    git(tmp.path(), &["commit", "-q", "-m", "baseline"]);
+    tmp
+}
+
+/// A stored task with an id and a scope, at version 3.
+fn scoped_task(id: &str, status: &str, scope: &[&str]) -> serde_json::Value {
+    let stage = if status == "in-progress" {
+        Some("implement")
+    } else {
+        None
+    };
+    let mut task = task_at(status, stage, 3, "");
+    task["id"] = serde_json::json!(id);
+    task["scope"] = serde_json::json!(scope);
+    task
+}
+
+/// The same task after a start: in progress, owned by `owner`, version 4.
+fn started_task(mut task: serde_json::Value, owner: &str) -> serde_json::Value {
+    task["status"] = serde_json::json!("in-progress");
+    task["stage"] = serde_json::json!("implement");
+    task["assignee"] = serde_json::json!(owner);
+    task["version"] = serde_json::json!(4);
+    task
+}
+
+#[test]
+fn parallel_tasks_start_side_by_side_and_an_overlap_needs_a_reason() {
+    let tmp = git_project(&[
+        "src/search.rs",
+        "src/x.rs",
+        "src/other.rs",
+        "docs/a.md",
+        "docs/b.md",
+    ]);
+    let dir = tmp.path();
+    let a101 = scoped_task("a101", "ready", &["src/search.rs", "src/x.rs"]);
+    let a104 = scoped_task("a104", "ready", &["docs/"]);
+    // A glob over a101's files: it overlaps a101 once a101 is in progress.
+    let a103 = scoped_task("a103", "ready", &["src/*.rs"]);
+    let a103_files =
+        files_reply("a103", &["src/other.rs", "src/search.rs", "src/x.rs"]);
+    // The server's `overlap_refusal` (crates/server/src/task/surreal.rs),
+    // word for word: each task with the files it shares.
+    let refusal = r#"{"error":{"code":"invalid_request","message":"the task's files overlap tasks in progress: a101 (src/search.rs, src/x.rs); start again with --overlap \"<reason>\" to record why"}}"#;
+    // The socket lives outside the repository, so nothing is dirty there.
+    let sockets = TempDir::new().unwrap();
+    let (socket, server) = fake_server(
+        sockets.path(),
+        vec![
+            // a101 starts: its files are synced, then the move goes out.
+            ("200 OK", task_view(a101.clone())),
+            (
+                "200 OK",
+                files_reply("a101", &["src/search.rs", "src/x.rs"]),
+            ),
+            (
+                "200 OK",
+                task_move_reply(started_task(a101.clone(), "worker-1"), "ready"),
+            ),
+            // a104 plans other files: it starts while a101 runs.
+            ("200 OK", task_view(a104.clone())),
+            ("200 OK", files_reply("a104", &["docs/a.md", "docs/b.md"])),
+            (
+                "200 OK",
+                task_move_reply(started_task(a104.clone(), "worker-2"), "ready"),
+            ),
+            // a103 overlaps a101: refused without a reason.
+            ("200 OK", task_view(a103.clone())),
+            ("200 OK", a103_files.clone()),
+            ("422 Unprocessable Entity", refusal.into()),
+            // With a reason, it starts.
+            ("200 OK", task_view(a103.clone())),
+            ("200 OK", a103_files),
+            (
+                "200 OK",
+                task_move_reply(started_task(a103.clone(), "worker-3"), "ready"),
+            ),
+        ],
+    );
+    let run = |args: &[&str], agent: &str| {
+        msg_with_env(dir, &socket, args, "", &[("SPECDEV_AGENT", agent)])
+    };
+
+    let (out, err, code) = run(&["task", "advance", "a101"], "worker-1");
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "a101 v4: ready → in-progress/implement", "")
+    );
+    let (out, err, code) = run(&["task", "advance", "a104"], "worker-2");
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "a104 v4: ready → in-progress/implement", "")
+    );
+
+    // The server's refusal is the command's error, word for word.
+    let (out, err, code) = run(&["task", "advance", "a103"], "worker-3");
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "error: specdev-server: the task's files overlap tasks in progress: a101 (src/search.rs, src/x.rs); start again with --overlap \"<reason>\" to record why (invalid_request)\n"
+    );
+    let (out, err, code) = run(
+        &[
+            "task",
+            "advance",
+            "a103",
+            "--overlap",
+            "The edits do not meet",
+        ],
+        "worker-3",
+    );
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "a103 v4: ready → in-progress/implement", "")
+    );
+
+    // An empty reason is refused before the server is contacted.
+    let (out, err, code) = run_with_socket(
+        dir,
+        &dir.join("no-server.sock"),
+        &["task", "advance", "a103", "--overlap", " "],
+        "",
+    );
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(err, "error: --overlap must not be empty\n");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 12, "{requests:#?}");
+    let request = |index: usize| task_request_parts(&requests[index]);
+    for (index, agent) in [
+        (0, "worker-1"),
+        (3, "worker-2"),
+        (6, "worker-3"),
+        (9, "worker-3"),
+    ] {
+        assert!(
+            requests[index..index + 3]
+                .iter()
+                .all(|r| r.contains(&format!("\r\nspecdev-agent: {agent}\r\n"))),
+            "{agent}"
+        );
+    }
+    for (index, id) in [(0, "a101"), (3, "a104"), (6, "a103"), (9, "a103")] {
+        assert_eq!(request(index).0, format!("GET /tasks/{id} HTTP/1.1"));
+        assert_eq!(
+            request(index + 2).0,
+            format!("POST /tasks/{id}/move HTTP/1.1")
+        );
+    }
+    assert_eq!(
+        request(1),
+        (
+            "POST /tasks/a101/files HTTP/1.1".to_string(),
+            serde_json::json!({"files": ["src/search.rs", "src/x.rs"]})
+        )
+    );
+    assert_eq!(
+        request(4),
+        (
+            "POST /tasks/a104/files HTTP/1.1".to_string(),
+            serde_json::json!({"files": ["docs/a.md", "docs/b.md"]})
+        )
+    );
+    for index in [7, 10] {
+        assert_eq!(
+            request(index),
+            (
+                "POST /tasks/a103/files HTTP/1.1".to_string(),
+                serde_json::json!({"files": ["src/other.rs", "src/search.rs", "src/x.rs"]})
+            )
+        );
+    }
+    // Every start carries the project's limit (0 = unlimited); only the
+    // start with a reason carries the reason.
+    let start = serde_json::json!({
+        "version": 3,
+        "status": "in-progress",
+        "stage": "implement",
+        "max_in_progress": 0
+    });
+    for index in [2, 5, 8] {
+        assert_eq!(request(index).1, start);
+    }
+    let mut with_reason = start.clone();
+    with_reason["overlap_reason"] = serde_json::json!("The edits do not meet");
+    assert_eq!(request(11).1, with_reason);
+}
+
+#[test]
+fn task_start_sends_the_configured_limit_and_passes_a_refusal_through() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("specdev.toml"),
+        "[pipeline]\nmax_in_progress = 1\n",
+    )
+    .unwrap();
+    // The server's `check_start` wording, once one task holds the only slot.
+    let refusal = r#"{"error":{"code":"invalid_request","message":"1 task in progress; [pipeline] max_in_progress is 1 (0 = unlimited)"}}"#;
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            ("200 OK", task_view(scoped_task("k7f3", "ready", &[]))),
+            ("200 OK", files_reply("k7f3", &[])),
+            ("422 Unprocessable Entity", refusal.into()),
+        ],
+    );
+    let (out, err, code) =
+        run_with_socket(tmp.path(), &socket, &["task", "advance", "k7f3"], "");
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "error: specdev-server: 1 task in progress; [pipeline] max_in_progress is 1 (0 = unlimited) (invalid_request)\n"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    assert_eq!(
+        task_request_json(&requests[2]),
+        serde_json::json!({
+            "version": 3,
+            "status": "in-progress",
+            "stage": "implement",
+            "max_in_progress": 1
+        })
+    );
+}
+
+/// A reason only means something with a start. On any other move it is
+/// dropped, and said so rather than silently.
+#[test]
+fn task_overlap_on_a_move_that_is_not_a_start_is_not_sent() {
+    let tmp = TempDir::new().unwrap();
+    let verify = task_at("in-progress", Some("verify"), 4, "");
+    let (socket, server) = fake_server(
+        tmp.path(),
+        vec![
+            (
+                "200 OK",
+                task_view(task_at("in-progress", Some("implement"), 3, "")),
+            ),
+            ("200 OK", task_move_reply(verify, "in-progress/implement")),
+        ],
+    );
+    let (out, err, code) = run_with_socket(
+        tmp.path(),
+        &socket,
+        &["task", "advance", "k7f3", "--overlap", "too late"],
+        "",
+    );
+    assert_eq!(
+        (code, out.trim()),
+        (0, "k7f3 v4: in-progress/implement → in-progress/verify"),
+        "{err}"
+    );
+    assert_eq!(
+        err,
+        "warning: --overlap goes with a start (ready → in-progress); `k7f3` is `in-progress/implement`, so the reason was not sent\n"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_eq!(
+        task_request_json(&requests[1]),
+        serde_json::json!({"version": 3, "status": "in-progress", "stage": "verify"})
+    );
+}
+
+#[test]
+fn task_conflicts_syncs_open_tasks_then_lists_the_pairs() {
+    let tmp = git_project(&["docs/shared.md", "docs/a.md", "src/a.rs"]);
+    let dir = tmp.path();
+    let running = scoped_task("a100", "in-progress", &["docs/"]);
+    // The fixture's slug, `ship-task-cli`, names this task too.
+    let ready = scoped_task("a101", "ready", &["docs/shared.md"]);
+    let closed = scoped_task("a106", "done", &["src/a.rs"]);
+    let list = serde_json::json!({"tasks": [running, ready, closed]}).to_string();
+    let pair = serde_json::json!({
+        "conflicts": [{"a": "a100", "b": "a101", "paths": ["docs/shared.md"]}]
+    })
+    .to_string();
+    // Every command reads the list, syncs each open task (a done task is
+    // skipped), then asks for the pairs.
+    let script = |pairs: &str| {
+        vec![
+            ("200 OK", list.clone()),
+            (
+                "200 OK",
+                files_reply("a100", &["docs/a.md", "docs/shared.md"]),
+            ),
+            ("200 OK", files_reply("a101", &["docs/shared.md"])),
+            ("200 OK", pairs.to_string()),
+        ]
+    };
+    let mut replies = script(&pair);
+    replies.extend(script(&pair));
+    replies.extend(script(r#"{"conflicts":[]}"#));
+    replies.extend(script(&pair));
+    // A sync the store refuses is a warning: the stored set is read back and
+    // the pairs are still listed.
+    let down = r#"{"error":{"code":"store","message":"store is down"}}"#;
+    replies.extend([
+        ("200 OK", list.clone()),
+        (
+            "200 OK",
+            files_reply("a100", &["docs/a.md", "docs/shared.md"]),
+        ),
+        ("502 Bad Gateway", down.into()),
+        ("200 OK", files_reply("a101", &["docs/shared.md"])),
+        ("200 OK", pair.clone()),
+    ]);
+    let sockets = TempDir::new().unwrap();
+    let (socket, server) = fake_server(sockets.path(), replies);
+    let run = |args: &[&str]| run_with_socket(dir, &socket, args, "");
+
+    let (out, err, code) = run(&["task", "conflicts"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "a100 ↔ a101: docs/shared.md", "")
+    );
+    let (out, err, code) = run(&["task", "conflicts", "ship-task-cli"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (0, "a100 ↔ a101: docs/shared.md", "")
+    );
+    let (out, err, code) = run(&["task", "conflicts", "a100"]);
+    assert_eq!((code, out.trim(), err.as_str()), (0, "no conflicts", ""));
+
+    let (out, err, code) = run(&["task", "conflicts", "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(out.trim()).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&pair).unwrap()
+    );
+    let (out, err, code) = run(&["task", "conflicts"]);
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (
+            0,
+            "a100 ↔ a101: docs/shared.md",
+            "warning: files of `a101` not synced: specdev-server: store is down (store)\n"
+        )
+    );
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 21, "{requests:#?}");
+    let head = |index: usize| task_request_parts(&requests[index]).0;
+    for base in [0, 4, 8, 12, 16] {
+        assert_eq!(head(base), "GET /tasks HTTP/1.1");
+        assert_eq!(head(base + 1), "POST /tasks/a100/files HTTP/1.1");
+        assert_eq!(head(base + 2), "POST /tasks/a101/files HTTP/1.1");
+    }
+    assert_eq!(head(3), "GET /tasks/conflicts HTTP/1.1");
+    assert_eq!(head(7), "GET /tasks/conflicts?task=ship-task-cli HTTP/1.1");
+    assert_eq!(head(11), "GET /tasks/conflicts?task=a100 HTTP/1.1");
+    assert_eq!(head(15), "GET /tasks/conflicts HTTP/1.1");
+    assert_eq!(head(19), "GET /tasks/a101/files HTTP/1.1");
+    assert_eq!(head(20), "GET /tasks/conflicts HTTP/1.1");
+    assert_eq!(
+        task_request_json(&requests[1]),
+        serde_json::json!({"files": ["docs/a.md", "docs/shared.md"]})
+    );
+
+    // Without a git repository nothing can be synced: one warning however
+    // many tasks there are, and the pairs come from the stored sets.
+    let bare = TempDir::new().unwrap();
+    let sockets = TempDir::new().unwrap();
+    let (socket, server) = fake_server(
+        sockets.path(),
+        vec![
+            ("200 OK", list.clone()),
+            ("200 OK", files_reply("a100", &["docs/a.md"])),
+            ("200 OK", files_reply("a101", &["docs/shared.md"])),
+            ("200 OK", pair.clone()),
+        ],
+    );
+    let (out, err, code) =
+        run_with_socket(bare.path(), &socket, &["task", "conflicts"], "");
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (
+            0,
+            "a100 ↔ a101: docs/shared.md",
+            "warning: task files not synced: not inside a git work tree\n"
+        )
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4, "{requests:#?}");
+    let heads: Vec<String> = requests
+        .iter()
+        .map(|request| task_request_parts(request).0)
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            "GET /tasks HTTP/1.1",
+            "GET /tasks/a100/files HTTP/1.1",
+            "GET /tasks/a101/files HTTP/1.1",
+            "GET /tasks/conflicts HTTP/1.1",
+        ]
+    );
+}
+
+#[test]
+fn task_next_groups_the_ready_tasks_by_shared_files() {
+    let tmp = git_project(&[
+        "src/a.rs",
+        "src/search.rs",
+        "src/common.rs",
+        "docs/x.md",
+        "docs/y.md",
+        "docs/z.md",
+    ]);
+    let dir = tmp.path();
+    let mut running = scoped_task("a100", "in-progress", &["src/common.rs"]);
+    running["assignee"] = serde_json::json!("worker-1");
+    let a101 = scoped_task("a101", "ready", &["src/a.rs", "src/search.rs"]);
+    let a102 = scoped_task("a102", "ready", &["docs/x.md"]);
+    let a103 = scoped_task("a103", "ready", &["src/search.rs"]);
+    let a104 = scoped_task("a104", "ready", &["docs/"]);
+    let draft = scoped_task("a105", "draft", &["docs/z.md"]);
+    let a106 = scoped_task("a106", "ready", &["src/common.rs"]);
+    let closed = scoped_task("a107", "done", &["src/"]);
+    let list = serde_json::json!({
+        "tasks": [running, a101, a102, a103, a104, draft, a106, closed]
+    })
+    .to_string();
+    let links = |id: &str, to: Option<&str>| {
+        serde_json::json!({
+            "task": {"id": id},
+            "links": to.map_or_else(|| serde_json::json!([]), |to| {
+                serde_json::json!([{"from": id, "to": to, "kind": "depends"}])
+            }),
+        })
+        .to_string()
+    };
+    // One run: the list, each ready task's links (list order), then a sync
+    // per open task (list order; the done task is skipped).
+    let script = || {
+        vec![
+            ("200 OK", list.clone()),
+            ("200 OK", links("a101", Some("a107"))),
+            ("200 OK", links("a102", Some("a105"))),
+            ("200 OK", links("a103", None)),
+            ("200 OK", links("a104", None)),
+            ("200 OK", links("a106", None)),
+            ("200 OK", files_reply("a100", &["src/common.rs"])),
+            (
+                "200 OK",
+                files_reply("a101", &["src/a.rs", "src/search.rs"]),
+            ),
+            ("200 OK", files_reply("a102", &["docs/x.md"])),
+            ("200 OK", files_reply("a103", &["src/search.rs"])),
+            (
+                "200 OK",
+                files_reply("a104", &["docs/x.md", "docs/y.md", "docs/z.md"]),
+            ),
+            ("200 OK", files_reply("a105", &["docs/z.md"])),
+            ("200 OK", files_reply("a106", &["src/common.rs"])),
+        ]
+    };
+    let sockets = TempDir::new().unwrap();
+    let (socket, server) = fake_server(sockets.path(), script());
+    let (out, err, code) = run_with_socket(dir, &socket, &["task", "next"], "");
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (
+            0,
+            "in progress: a100 (worker-1)\n\
+             can start together: a101, a104\n\
+             after them: a103 (shares src/search.rs with a101)\n\
+             a102 waits for a105\n\
+             a106 shares src/common.rs with a100 (in progress)",
+            ""
+        )
+    );
+
+    // A limit of one is already used by a100: everything else waits for it.
+    fs::write(
+        dir.join("specdev.toml"),
+        "[pipeline]\nmax_in_progress = 1\n",
+    )
+    .unwrap();
+    let sockets = TempDir::new().unwrap();
+    let (socket, limited) = fake_server(sockets.path(), script());
+    let (out, err, code) = run_with_socket(dir, &socket, &["task", "next"], "");
+    assert_eq!(
+        (code, out.trim(), err.as_str()),
+        (
+            0,
+            "in progress: a100 (worker-1)\n\
+             after them: a101 (max_in_progress is 1), a103 (max_in_progress is 1), a104 (max_in_progress is 1)\n\
+             a102 waits for a105\n\
+             a106 shares src/common.rs with a100 (in progress)",
+            ""
+        )
+    );
+
+    // Structured output carries the same plan, each task a short record.
+    fs::remove_file(dir.join("specdev.toml")).unwrap();
+    let sockets = TempDir::new().unwrap();
+    let mut replies = script();
+    replies.extend(script());
+    let (socket, structured) = fake_server(sockets.path(), replies);
+    let (out, err, code) =
+        run_with_socket(dir, &socket, &["task", "next", "--format", "json"], "");
+    assert_eq!(code, 0, "{err}");
+    let json = serde_json::from_str::<serde_json::Value>(out.trim()).unwrap();
+    assert_eq!(
+        json["in_progress"],
+        serde_json::json!([{"id": "a100", "owner": "worker-1"}])
+    );
+    let ids = |key: &str| -> Vec<serde_json::Value> {
+        json[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].clone())
+            .collect()
+    };
+    assert_eq!(
+        ids("can_start"),
+        [serde_json::json!("a101"), serde_json::json!("a104")]
+    );
+    assert_eq!(
+        json["can_start"][0],
+        serde_json::json!({
+            "id": "a101",
+            "slug": "ship-task-cli",
+            "title": "Ship task commands",
+            "priority": "p1"
+        })
+    );
+    assert_eq!(json["after"][0]["id"], "a103");
+    assert_eq!(
+        json["after"][0]["because"],
+        "shares src/search.rs with a101"
+    );
+    assert_eq!(json["waits"][0]["id"], "a102");
+    assert_eq!(json["waits"][0]["waits_for"], serde_json::json!(["a105"]));
+    assert_eq!(json["overlaps"][0]["id"], "a106");
+    assert_eq!(json["overlaps"][0]["shares"], "src/common.rs");
+    assert_eq!(json["overlaps"][0]["with"], "a100");
+    let (out, err, code) =
+        run_with_socket(dir, &socket, &["task", "next", "--format", "toon"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("a101") && out.contains("a104"), "{out}");
+
+    // One run per scripted round; the structured server saw two.
+    for (handle, runs) in [(server, 1), (limited, 1), (structured, 2)] {
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 13 * runs, "{requests:#?}");
+        let head = |index: usize| task_request_parts(&requests[index]).0;
+        assert_eq!(head(0), "GET /tasks HTTP/1.1");
+        for (index, id) in [
+            (1, "a101"),
+            (2, "a102"),
+            (3, "a103"),
+            (4, "a104"),
+            (5, "a106"),
+        ] {
+            assert_eq!(head(index), format!("GET /tasks/{id}?fields=id HTTP/1.1"));
+        }
+        for (index, id) in [
+            (6, "a100"),
+            (7, "a101"),
+            (8, "a102"),
+            (9, "a103"),
+            (10, "a104"),
+            (11, "a105"),
+            (12, "a106"),
+        ] {
+            assert_eq!(head(index), format!("POST /tasks/{id}/files HTTP/1.1"));
+        }
+        assert_eq!(
+            task_request_json(&requests[7]),
+            serde_json::json!({"files": ["src/a.rs", "src/search.rs"]})
+        );
+        assert_eq!(
+            task_request_json(&requests[10]),
+            serde_json::json!({"files": ["docs/x.md", "docs/y.md", "docs/z.md"]})
+        );
+    }
+}
+
+#[test]
+fn check_names_every_active_task_and_can_guard_one_task() {
+    let tmp = init_tmp();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    for file in ["src/owned.rs", "src/other.rs"] {
+        fs::write(dir.join(file), "content\n").unwrap();
+    }
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "baseline"]);
+    let first = scoped_task("a100", "in-progress", &["src/owned.rs"]);
+    let mut second = scoped_task("b200", "in-progress", &["src/other.rs"]);
+    second["slug"] = serde_json::json!("second-task");
+    let list = serde_json::json!({"tasks": [first, second]}).to_string();
+    // Every `check` reads the task list once. The socket lives outside the
+    // repository, so git doesn't report it as a change.
+    let sockets = TempDir::new().unwrap();
+    let (socket, server) = fake_server(
+        sockets.path(),
+        vec![
+            ("200 OK", list.clone()),
+            ("200 OK", list.clone()),
+            ("200 OK", list.clone()),
+            ("200 OK", list),
+        ],
+    );
+
+    fs::write(dir.join("src/owned.rs"), "edited\n").unwrap();
+    fs::write(dir.join("src/other.rs"), "edited\n").unwrap();
+    fs::write(dir.join("src/stray.rs"), "stray\n").unwrap();
+
+    // Both tasks are in progress: a path in either scope is fine, and the
+    // stray path is reported against both of them.
+    let (out, err, code) = run_with_socket(dir, &socket, &["check"], "");
+    assert_eq!(code, 0, "warnings do not fail: {err}");
+    assert!(!out.contains("src/owned.rs"), "{out}");
+    assert!(!out.contains("src/other.rs"), "{out}");
+    assert!(
+        out.contains(
+            "src/stray.rs: warning[out-of-scope]: changed but not in the scope of any active task (`a100`, `b200`); if one of them needs it: `specdev task scope <id> add src/stray.rs --reason \"...\"`"
+        ),
+        "{out}"
+    );
+
+    // Only b200 guards: a100's file is out of scope for it, and named as
+    // a100's, so the change can go where it belongs.
+    let (out, err, code) =
+        run_with_socket(dir, &socket, &["check", "--task", "b200"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(
+            "src/owned.rs: warning[out-of-scope]: changed but not in the scope of `b200`; in scope of `a100` (in-progress); if the task needs it: `specdev task scope b200 add src/owned.rs --reason \"...\"`"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("src/other.rs:"), "{out}");
+    assert!(out.contains("task scope b200 add src/stray.rs"), "{out}");
+
+    // A task that isn't there is refused, not silently skipped.
+    let (out, err, code) =
+        run_with_socket(dir, &socket, &["check", "--task", "zz99"], "");
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "error: no task `zz99` in the store; --task takes a task id or slug\n"
+    );
+
+    // The slug names the task too.
+    let (out, err, code) =
+        run_with_socket(dir, &socket, &["check", "--task", "second-task"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("scope of `b200`"), "{out}");
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 4, "{requests:#?}");
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.starts_with("GET /tasks HTTP/1.1\r\n"))
+    );
 }

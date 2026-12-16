@@ -37,7 +37,7 @@ The operator uses the TUI and CLI for real (specdev and other projects). Frictio
 
 ### 2. Nix flake (from task 0011)
 
-- 2026-12-13: folded into the stored task `install-channels` (binaries, Homebrew, Nix), which depends on `embedded-store-research` (can the server drop the SurrealDB deployment for an embedded store). The items below stay as its design notes.
+- 2026-12-13: folded into the stored task `install-channels` (binaries, Homebrew, Nix), which depended on `embedded-store-research` (n7dn). That task was dropped on 2026-12-16: the store stays SurrealDB, with embedded SurrealKV as the default since 2zgr, so no separate database deployment is needed. The items below stay as its design notes.
 
 - [ ] `flake.nix` at the repo root: `rustPlatform.buildRustPackage` from the workspace with `cargoLock.lockFile = ./Cargo.lock`; the default package is the CLI (`cargoBuildFlags = ["-p" "specdev"]`), `specdev-server` a second package; `packages` for `aarch64-darwin`, `x86_64-darwin`, `x86_64-linux`, `aarch64-linux`; a `devShell` with the stable toolchain from `rust-toolchain.toml` if present
 - [ ] `flake.lock`; ignore `result` in `.gitignore`
@@ -54,6 +54,9 @@ The operator uses the TUI and CLI for real (specdev and other projects). Frictio
 - [ ] deploy: the operator merges to `main` (or runs `pages.yml` there); the agent watches `gh run watch`
 - [ ] verify: `https://oiwn.github.io/specdev/` and each guide answer 200, styles and fonts load
 - [ ] the new site (Home, Workflow, TUI, Crew pages, generated TUI demos, crew demo, ai-fancy look): design in `specs/website.md`, work in stored task `website-ai-fancy`
+- [ ] home page remarks (operator 2026-12-16):
+  - done 2026-12-16: a "Related research" note under Workflow cites the SDAD paper (Nguyen & Nguyen, arXiv:2608.20341); each Features card has a hatched diagonal corner ribbon (Rust, terminal, 6 skills, embedded, local, and optional in pink); the Task store card says embedded, no database to set up;
+  - open: choose the final headline; candidates are in `specs/website.md` Open.
 - Manual checks: the landing page and guides read right on desktop and phone width; nothing describes task files or the MCP server; every mention of the decision model says it is experimental
 
 ### 4. Release prep (orchestrator)

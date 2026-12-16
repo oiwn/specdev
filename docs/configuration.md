@@ -16,6 +16,7 @@ explicit_only = true
 
 [pipeline]
 max_attempts = 3
+max_in_progress = 0
 
 [acceptance]
 default = []
@@ -29,6 +30,7 @@ always_allowed = []
 - `extra_fields` declares project-specific frontmatter fields for `task set`.
 - `explicit_only = true` keeps small direct fixes task-free and makes working-tree scope findings warnings. Set it to `false` for task-per-change discipline and scope errors. Staged scope findings remain warnings.
 - `max_attempts` limits failed verification cycles; review revisions do not count.
+- `max_in_progress` limits how many tasks may be in progress at once; `0` (the default) is unlimited and `1` is one task at a time. A start past the limit is refused with the count and the setting, such as `2 tasks in progress; [pipeline] max_in_progress is 2 (0 = unlimited)`. Tasks in approval don't count.
 - `acceptance.default` pre-fills new tasks with check commands, such as `["cargo test"]`. The agent runs them; specdev never does.
 - `always_allowed` lists paths or globs exempt from task scope checks. Files under `specs/` and the root `CHANGELOG.md` are already exempt.
 

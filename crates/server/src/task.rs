@@ -1,7 +1,8 @@
-//! Stored tasks: their records, history, and links. [`TaskRepo`] is the
-//! closed set of task operations; routes reach the store only through it,
-//! and every write is one transaction. [`surreal`] is the only
-//! implementation and the only place that writes SurrealQL for tasks.
+//! Stored tasks: their records, history, links, and the files they plan to
+//! change. [`TaskRepo`] is the closed set of task operations; routes reach
+//! the store only through it, and every write is one transaction. [`surreal`]
+//! is the only implementation and the only place that writes SurrealQL for
+//! tasks.
 //!
 //! Task ids are short and project-scoped. Validation happens here, before
 //! an id reaches a statement or a value reaches the store.
@@ -10,6 +11,7 @@
 
 mod surreal;
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -18,9 +20,10 @@ use serde_json::{Map, Value};
 use specdev_api::pipeline::{self, Position};
 use specdev_api::routes;
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, Link, LinkRequest, ListQuery, MAX_BODY,
-    MAX_COMMENT, MAX_TITLE, MoveRequest, NewTask, ScopeRequest, SetRequest, Stage,
-    Status, Task, TaskEvent, TaskPatch, valid_task_id, valid_task_slug,
+    ApproveRequest, CommentRequest, Conflict, FilesReply, Link, LinkRequest,
+    ListQuery, MAX_BODY, MAX_COMMENT, MAX_FILE_PATH, MAX_FILES, MAX_TITLE,
+    MoveRequest, NewTask, ScopeRequest, SetRequest, Stage, Status, Task, TaskEvent,
+    TaskPatch, valid_file_path, valid_task_id, valid_task_slug,
 };
 
 // Re-exported for the HTTP repository wiring.
@@ -173,7 +176,40 @@ pub trait TaskRepo: Send + Sync {
         id: &'a str,
         request: LinkRequest,
     ) -> BoxFuture<'a, Result<Task, TaskError>>;
+
+    /// Replace the files the task plans to change with the whole set in
+    /// `files`, in one transaction. The set carries no version, so a later
+    /// sync replaces an earlier one; neither `version` nor `updated` moves,
+    /// and no event is written, since the CLI syncs before it reads.
+    fn set_files<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        files: Vec<String>,
+    ) -> BoxFuture<'a, Result<FilesReply, TaskError>>;
+
+    /// The files the task plans to change, as stored: distinct and sorted.
+    fn files<'a>(
+        &'a self,
+        project: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<FilesReply, TaskError>>;
+
+    /// Every pair of the project's tasks that are neither done nor dropped
+    /// and plan to change the same file. `a` is the lower short id; the
+    /// pairs are ordered by `a`, then `b`. With `task`, only the pairs that
+    /// include it.
+    fn conflicts<'a>(
+        &'a self,
+        project: &'a str,
+        task: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<Conflict>, TaskError>>;
 }
+
+/// Slugs a static route shadows. `/tasks/conflicts` is the conflicts read,
+/// so `GET /tasks/conflicts` could never address a task of that slug.
+const ROUTE_SLUGS: &[&str] = &["conflicts"];
 
 /// Field names accepted by a projected [`TaskRepo::get`].
 pub(crate) const TASK_FIELDS: &[&str] = &[
@@ -256,6 +292,11 @@ fn check_title(title: &str) -> Result<(), TaskError> {
 }
 
 fn check_task_slug(slug: &str) -> Result<(), TaskError> {
+    if ROUTE_SLUGS.contains(&slug) {
+        return Err(TaskError::Invalid(format!(
+            "invalid task slug {slug:?}: /tasks/{slug} is a route, so the task could never be addressed by its slug; expected 5–40 lowercase letters, digits, or single hyphens"
+        )));
+    }
     if valid_task_slug(slug) {
         Ok(())
     } else {
@@ -426,6 +467,39 @@ pub(crate) fn check_move(
             )));
         }
         check_text(reason, "the move reason", MAX_COMMENT)?;
+    }
+    // The overlap reason is optional; given, it has to say something.
+    if let Some(reason) = request.overlap_reason.as_deref() {
+        if reason.trim().is_empty() {
+            return Err(TaskError::Invalid("the overlap reason is empty".into()));
+        }
+        check_text(reason, "the overlap reason", MAX_COMMENT)?;
+    }
+    Ok(())
+}
+
+/// Validate a task's whole file set before connecting to the store. Says
+/// which path is wrong where [`specdev_api::task::valid_files`] only says
+/// yes or no; the two agree on every set.
+pub(crate) fn check_files(files: &[String]) -> Result<(), TaskError> {
+    if files.len() > MAX_FILES {
+        return Err(TaskError::Invalid(format!(
+            "the task names {} files; the maximum is {MAX_FILES}",
+            files.len()
+        )));
+    }
+    let mut seen = HashSet::with_capacity(files.len());
+    for path in files {
+        if !valid_file_path(path) {
+            return Err(TaskError::Invalid(format!(
+                "invalid file path {path:?}: expected a project-relative path whose segments are none of them empty, `.`, or `..`, at most {MAX_FILE_PATH} characters"
+            )));
+        }
+        if !seen.insert(path.as_str()) {
+            return Err(TaskError::Invalid(format!(
+                "the file path {path:?} occurs more than once"
+            )));
+        }
     }
     Ok(())
 }
@@ -653,7 +727,7 @@ fn unreadable(error: impl std::fmt::Display) -> TaskError {
 mod tests {
     use super::*;
     use crate::mail::RandomIds;
-    use specdev_api::task::Kind;
+    use specdev_api::task::{Kind, MAX_FILE_PATH, MAX_FILES, valid_files};
 
     fn new() -> NewTask {
         NewTask {
@@ -671,6 +745,144 @@ mod tests {
             plan: "Copy the mailbox patterns.".into(),
             acceptance: "The scenarios pass.".into(),
         }
+    }
+
+    /// `/tasks/conflicts` is a route, so it can address no task: the slug
+    /// is refused on create and on set, and the refusal says why.
+    #[test]
+    fn a_route_name_under_tasks_is_no_task_slug() {
+        let refused = check_task_slug("conflicts").unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "invalid task slug \"conflicts\": /tasks/conflicts is a route, so the task could never be addressed by its slug; expected 5–40 lowercase letters, digits, or single hyphens"
+        );
+        for slug in [
+            "conflict",
+            "conflicts-task",
+            "task-conflicts",
+            "files",
+            "events",
+        ] {
+            check_task_slug(slug).unwrap();
+        }
+        assert!(matches!(
+            check_new_task(
+                "orch",
+                &NewTask {
+                    slug: "conflicts".into(),
+                    ..new()
+                }
+            ),
+            Err(TaskError::Invalid(_))
+        ));
+        assert!(matches!(
+            check_set(
+                "orch",
+                &SetRequest {
+                    intent: None,
+                    version: 1,
+                    patch: TaskPatch {
+                        slug: Some("conflicts".into()),
+                        title: None,
+                        kind: None,
+                        priority: None,
+                        risk: None,
+                        grade: None,
+                        labels: None,
+                        assignee: None,
+                        parent: None,
+                        source: None,
+                        scope: None,
+                        body: None,
+                        goal: None,
+                        plan: None,
+                        acceptance: None,
+                        review: None,
+                        summary: None,
+                    }
+                }
+            ),
+            Err(TaskError::Invalid(_))
+        ));
+    }
+
+    /// A file set is refused with the reason it was refused, and agrees with
+    /// the API's yes-or-no on every shape. An overlap reason is optional;
+    /// given, it has to say something.
+    #[test]
+    fn file_sets_and_overlap_reasons_are_checked_before_the_store() {
+        let set = |paths: &[&str]| -> Vec<String> {
+            paths.iter().map(|path| path.to_string()).collect()
+        };
+        let longest = format!("a/{}", "b".repeat(MAX_FILE_PATH - 2));
+        let mut over = longest.clone();
+        over.push('c');
+        let too_many: Vec<String> =
+            (0..=MAX_FILES).map(|n| format!("src/{n}.rs")).collect();
+        let most: Vec<String> =
+            (0..MAX_FILES).map(|n| format!("src/{n}.rs")).collect();
+        for (files, valid) in [
+            (set(&[]), true),
+            (set(&["b.rs", "a.rs"]), true),
+            (vec![longest], true),
+            (most, true),
+            (set(&["a.rs", "a.rs"]), false),
+            (set(&["a.rs", "/b.rs"]), false),
+            (set(&["a.rs", "b/../c.rs"]), false),
+            (set(&[""]), false),
+            (set(&["./a.rs"]), false),
+            (set(&["a//rs"]), false),
+            (vec![over], false),
+            (too_many.clone(), false),
+        ] {
+            assert_eq!(check_files(&files).is_ok(), valid, "{files:?}");
+            assert_eq!(
+                check_files(&files).is_ok(),
+                valid_files(&files),
+                "{files:?}"
+            );
+        }
+        let refused =
+            |files: Vec<String>| check_files(&files).unwrap_err().to_string();
+        assert_eq!(
+            refused(set(&["a.rs", "a.rs"])),
+            "the file path \"a.rs\" occurs more than once"
+        );
+        assert_eq!(
+            refused(set(&["ok.rs", "/b.rs"])),
+            "invalid file path \"/b.rs\": expected a project-relative path whose segments are none of them empty, `.`, or `..`, at most 1024 characters"
+        );
+        assert_eq!(
+            refused(too_many),
+            format!(
+                "the task names {} files; the maximum is {MAX_FILES}",
+                MAX_FILES + 1
+            )
+        );
+
+        let moving = |reason: Option<&str>| MoveRequest {
+            version: 1,
+            status: Status::InProgress,
+            stage: Some(Stage::Implement),
+            reason: None,
+            max_attempts: None,
+            baseline: None,
+            max_in_progress: None,
+            overlap_reason: reason.map(str::to_string),
+        };
+        check_move("orch", &moving(None)).unwrap();
+        check_move("orch", &moving(Some("the edits do not meet"))).unwrap();
+        assert_eq!(
+            check_move("orch", &moving(Some(" \n")))
+                .unwrap_err()
+                .to_string(),
+            "the overlap reason is empty"
+        );
+        let long = "é".repeat(MAX_COMMENT + 1);
+        assert!(matches!(
+            check_move("orch", &moving(Some(&long))),
+            Err(TaskError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -899,6 +1111,8 @@ mod tests {
                 reason: None,
                 max_attempts: None,
                 baseline: None,
+                max_in_progress: None,
+                overlap_reason: None,
             },
         )
         .unwrap();
@@ -912,6 +1126,8 @@ mod tests {
                     reason: None,
                     max_attempts: None,
                     baseline: None,
+                    max_in_progress: None,
+                    overlap_reason: None,
                 },
             ),
             Err(TaskError::Invalid(_))

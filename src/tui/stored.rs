@@ -436,7 +436,8 @@ fn header_lines(
     } else {
         task.labels.join(", ")
     };
-    let assignee = task.assignee.as_deref().unwrap_or("-");
+    // Named as `task show` and `task list` name the same field.
+    let owner = task.assignee.as_deref().unwrap_or("-");
     let name = task_name(task);
     let identity = if name == task.id {
         name.to_string()
@@ -458,7 +459,7 @@ fn header_lines(
     }
     lines.push(Line::styled(
         format!(
-            "assignee: {assignee} · labels: {labels} · scope: {} · attempts: {} · risk: {}",
+            "owner: {owner} · labels: {labels} · scope: {} · attempts: {} · risk: {}",
             task.scope.len(),
             task.attempts,
             task.risk
@@ -826,7 +827,7 @@ A paragraph.
             "Stored task view",
             "k7f3 · in-progress/verify · feature · p1 · v12",
             "in progress (verify)",
-            "assignee: worker-1",
+            "owner: worker-1",
             "labels: api, tui",
             "scope: 2",
             "attempts: 2",
@@ -841,6 +842,10 @@ A paragraph.
         ] {
             assert!(screen.contains(text), "`{text}` missing:\n{screen}");
         }
+        assert!(
+            !screen.contains("assignee:"),
+            "the header names the owner as the CLI does:\n{screen}"
+        );
         let tail = rows
             .iter()
             .position(|row| row.contains("09:13 worker-1"))

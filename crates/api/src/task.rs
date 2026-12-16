@@ -1,12 +1,13 @@
-//! Tasks stored by the server: their records, history, links, and the
-//! request and response bodies shared by the CLI and server. This module
-//! defines only the wire contract; validation and storage live elsewhere.
+//! Tasks stored by the server: their records, history, links, the files they
+//! plan to change, and the request and response bodies shared by the CLI and
+//! server. This module defines only the wire contract; validation and
+//! storage live elsewhere.
 //!
 //! Task ids are four lowercase base32 characters. Text limits count
 //! characters, not bytes, and timestamps are milliseconds since the Unix
 //! epoch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -21,6 +22,11 @@ pub const MAX_TEXT: usize = 20_000;
 pub const MAX_BODY: usize = 64 * 1024;
 /// Longest task comment, in characters.
 pub const MAX_COMMENT: usize = 4_000;
+/// Most files one task may name; see [`FilesRequest`] and [`valid_files`].
+pub const MAX_FILES: usize = 10_000;
+/// Longest project-relative file path in the task → files graph, in
+/// characters; see [`valid_file_path`].
+pub const MAX_FILE_PATH: usize = 1_024;
 
 /// Whether `id` has the shape of a task id: four lowercase base32
 /// characters, `a-z2-7`.
@@ -41,6 +47,29 @@ pub fn valid_task_slug(slug: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         })
+}
+
+/// Whether `path` can name a file in the task → files graph: a
+/// project-relative path in canonical spelling, so that two tasks naming one
+/// file always name it the same way and no overlap is missed over spelling.
+/// At most [`MAX_FILE_PATH`] characters, and `/`-separated segments that are
+/// none of them empty, `.`, or `..`. So `src/lib.rs` qualifies, while
+/// `/src/lib.rs`, `src/../lib.rs`, `./lib.rs`, `src//lib.rs`, and `src/` do
+/// not.
+pub fn valid_file_path(path: &str) -> bool {
+    path.chars().count() <= MAX_FILE_PATH
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// Whether `files` can replace a task's files ([`FilesRequest::files`]): at
+/// most [`MAX_FILES`] paths, each one a valid file path
+/// ([`valid_file_path`]), and no two the same. Their order is free.
+pub fn valid_files(files: &[String]) -> bool {
+    files.len() <= MAX_FILES
+        && files.iter().all(|path| valid_file_path(path))
+        && files.iter().collect::<HashSet<_>>().len() == files.len()
 }
 
 /// An enum was given a value outside its wire vocabulary.
@@ -229,6 +258,11 @@ pub enum EventKind {
     /// longer written; kept so old timelines still read.
     Approval,
     Remark,
+    /// The actor claimed a task that had no owner by starting it.
+    Owner,
+    /// The task was started although its files overlap an in-progress task's;
+    /// the data is an [`OverlapEventData`].
+    Overlap,
 }
 
 enum_text!(EventKind, "task event kind", {
@@ -245,6 +279,8 @@ enum_text!(EventKind, "task event kind", {
     Review => "review",
     Approval => "approval",
     Remark => "remark",
+    Owner => "owner",
+    Overlap => "overlap",
 });
 
 impl EventKind {
@@ -529,6 +565,20 @@ pub struct FieldChange {
     pub to: Value,
 }
 
+/// Data recorded for an `overlap` event: the task was started although its
+/// files overlap an in-progress task's. The event goes on the started task
+/// and on each task it overlaps; on those, `with` names the task that
+/// started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlapEventData {
+    /// Why the start went ahead anyway; at most [`MAX_COMMENT`] characters.
+    pub reason: String,
+    /// The short ids of the other tasks sharing the files, sorted.
+    pub with: Vec<String>,
+    /// The files shared with those tasks, sorted.
+    pub paths: Vec<String>,
+}
+
 /// `POST /tasks/{id}/delete`: delete a done or dropped task if the version
 /// is current.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -578,6 +628,17 @@ pub struct MoveRequest {
     /// Project-relative paths already changed when ready work starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<Vec<String>>,
+    /// How many tasks of the project may be in progress at once: the
+    /// caller's `[pipeline] max_in_progress`, where 0 = unlimited. Read only
+    /// by a start (ready → in-progress). Absent also means unlimited, so a
+    /// CLI that predates the setting is never refused for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_progress: Option<u32>,
+    /// Why this start may go ahead although the task's files overlap an
+    /// in-progress task's; at most [`MAX_COMMENT`] characters. Absent, such
+    /// an overlap refuses the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_reason: Option<String>,
 }
 
 /// `POST /tasks/{id}/comment`: append a human-readable event. Only
@@ -601,6 +662,30 @@ pub struct LinkRequest {
     pub remove: bool,
 }
 
+/// `POST /tasks/{id}/files`: replace the files the task plans to change
+/// with `files`, the whole set at once; see [`valid_files`]. The CLI derives
+/// them from the task's scope and syncs them before anything reads the
+/// graph, so the request carries no version: a later sync replaces an
+/// earlier one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilesRequest {
+    /// Project-relative paths in canonical spelling ([`valid_file_path`]); at
+    /// most [`MAX_FILES`], no two the same. An empty list clears the task's
+    /// files.
+    pub files: Vec<String>,
+}
+
+/// Two tasks of one project that plan to change the same file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Conflict {
+    /// The lower of the two short ids.
+    pub a: String,
+    /// The higher of the two short ids.
+    pub b: String,
+    /// The files both tasks name, sorted.
+    pub paths: Vec<String>,
+}
+
 /// `GET /tasks`: the matching tasks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskList {
@@ -618,6 +703,25 @@ pub struct TaskEvents {
 pub struct TaskView {
     pub task: Task,
     pub links: Vec<Link>,
+}
+
+/// `GET /tasks/{id}/files`, and the reply of `POST` on the same route: the
+/// task and the files it plans to change, as stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilesReply {
+    /// The task's short id, whichever of id or slug the request named.
+    pub task: String,
+    /// The stored set: distinct and sorted.
+    pub files: Vec<String>,
+}
+
+/// `GET /tasks/conflicts`: the overlaps of the caller's project. A pair is
+/// listed when both tasks are open (not done or dropped) and they name a
+/// common file, so a plan can see clashes before either task starts. With `?task=<id>`, only the pairs that include that task. Ordered by
+/// `a`, then `b`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConflictsReply {
+    pub conflicts: Vec<Conflict>,
 }
 
 #[cfg(test)]
@@ -856,6 +960,8 @@ mod tests {
             reason: None,
             max_attempts: Some(2),
             baseline: Some(vec!["Cargo.lock".into()]),
+            max_in_progress: Some(2),
+            overlap_reason: Some("The edits do not meet.".into()),
         });
         round_trip(&CommentRequest {
             kind: EventKind::Report,
@@ -1023,6 +1129,8 @@ mod tests {
             ("review", EventKind::Review),
             ("approval", EventKind::Approval),
             ("remark", EventKind::Remark),
+            ("owner", EventKind::Owner),
+            ("overlap", EventKind::Overlap),
         ]);
     }
 
@@ -1090,10 +1198,174 @@ mod tests {
         assert!(move_request.reason.is_none());
         assert!(move_request.max_attempts.is_none());
         assert!(move_request.baseline.is_none());
+        assert!(move_request.max_in_progress.is_none());
+        assert!(move_request.overlap_reason.is_none());
         let link: LinkRequest =
             serde_json::from_str(r#"{"version":1,"to":"a2b3","kind":"blocks"}"#)
                 .unwrap();
         assert!(!link.remove);
+    }
+
+    /// A request from before parallel tasks carried neither new field: it
+    /// still reads, with no limit and no reason, and goes back on the wire
+    /// unchanged. A limit of zero is a value the caller sends on purpose,
+    /// kept apart from an absent one.
+    #[test]
+    fn an_older_move_request_reads_as_unlimited_and_round_trips_unchanged() {
+        use serde_json::json;
+
+        let old =
+            json!({"version": 1, "status": "in-progress", "stage": "implement"});
+        let request: MoveRequest = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(request.max_in_progress, None);
+        assert_eq!(request.overlap_reason, None);
+        assert_eq!(serde_json::to_value(request).unwrap(), old);
+
+        let unlimited: MoveRequest = serde_json::from_value(
+            json!({"version": 1, "status": "in-progress", "max_in_progress": 0}),
+        )
+        .unwrap();
+        assert_eq!(unlimited.max_in_progress, Some(0));
+        let limited: MoveRequest = serde_json::from_value(json!({
+            "version": 1, "status": "in-progress",
+            "max_in_progress": 2, "overlap_reason": "Seams only."
+        }))
+        .unwrap();
+        assert_eq!(limited.max_in_progress, Some(2));
+        assert_eq!(limited.overlap_reason.as_deref(), Some("Seams only."));
+    }
+
+    #[test]
+    fn parallel_work_types_round_trip_and_keep_their_wire_shape() {
+        use serde_json::json;
+
+        let files = vec!["src/lib.rs".into(), "src/new.rs".into()];
+        round_trip(&FilesRequest {
+            files: files.clone(),
+        });
+        round_trip(&FilesReply {
+            task: "k7f3".into(),
+            files: files.clone(),
+        });
+        assert_eq!(
+            serde_json::to_value(FilesRequest {
+                files: files.clone()
+            })
+            .unwrap(),
+            json!({"files": ["src/lib.rs", "src/new.rs"]})
+        );
+        // `files` is required: leaving the key out must not clear the set.
+        assert!(
+            serde_json::from_value::<FilesRequest>(json!({})).is_err(),
+            "an absent list is not an empty one"
+        );
+        round_trip(&FilesRequest { files: Vec::new() });
+
+        let conflict = Conflict {
+            a: "a2b3".into(),
+            b: "k7f3".into(),
+            paths: vec!["src/lib.rs".into()],
+        };
+        round_trip(&conflict);
+        assert_eq!(
+            serde_json::to_value(&conflict).unwrap(),
+            json!({"a": "a2b3", "b": "k7f3", "paths": ["src/lib.rs"]})
+        );
+        round_trip(&ConflictsReply {
+            conflicts: vec![conflict],
+        });
+        round_trip(&ConflictsReply {
+            conflicts: Vec::new(),
+        });
+
+        let data = OverlapEventData {
+            reason: "The edits do not meet.".into(),
+            with: vec!["a2b3".into()],
+            paths: vec!["src/lib.rs".into()],
+        };
+        round_trip(&data);
+        let wire = json!({
+            "reason": "The edits do not meet.",
+            "with": ["a2b3"],
+            "paths": ["src/lib.rs"]
+        });
+        assert_eq!(serde_json::to_value(&data).unwrap(), wire);
+
+        // Both new kinds ride a timeline event; `owner` needs no data and
+        // `overlap` carries the reason.
+        let owner: TaskEvent = serde_json::from_value(json!({
+            "id": "event-2", "task": "k7f3", "at": 1_700_000_000_003_i64,
+            "actor": "worker-1", "kind": "owner"
+        }))
+        .unwrap();
+        assert_eq!(owner.kind, EventKind::Owner);
+        assert!(owner.data.is_null());
+        let overlap: TaskEvent = serde_json::from_value(json!({
+            "id": "event-3", "task": "a2b3", "at": 1_700_000_000_004_i64,
+            "actor": "worker-1", "kind": "overlap", "data": wire
+        }))
+        .unwrap();
+        assert_eq!(overlap.kind, EventKind::Overlap);
+        let read: OverlapEventData =
+            serde_json::from_value(overlap.data.clone()).unwrap();
+        assert_eq!(read, data);
+    }
+
+    #[test]
+    fn file_paths_are_canonical_project_relative_paths() {
+        for path in [
+            "src/lib.rs",
+            "a",
+            "docs/new.md",
+            "deep/er/and/deepest.txt",
+            "with space/é.md",
+        ] {
+            assert!(valid_file_path(path), "{path}");
+        }
+        let longest = format!("a/{}.rs", "b".repeat(MAX_FILE_PATH - 5));
+        assert_eq!(longest.chars().count(), MAX_FILE_PATH);
+        assert!(valid_file_path(&longest), "exactly at the limit");
+        for path in [
+            "",
+            "/src/lib.rs",
+            "src/../lib.rs",
+            "../lib.rs",
+            "./lib.rs",
+            "src/./lib.rs",
+            "src//lib.rs",
+            "src/",
+            "a/..",
+            ".",
+            "..",
+        ] {
+            assert!(!valid_file_path(path), "{path:?}");
+        }
+        let over = format!("a/{}.rs", "b".repeat(MAX_FILE_PATH - 4));
+        assert_eq!(over.chars().count(), MAX_FILE_PATH + 1);
+        assert!(!valid_file_path(&over), "one past the limit");
+    }
+
+    #[test]
+    fn a_file_set_is_bounded_canonical_and_distinct() {
+        assert!(valid_files(&[]), "an empty set clears the task's files");
+        assert!(
+            valid_files(&["b.rs".into(), "a.rs".into()]),
+            "the order is the caller's"
+        );
+        assert!(
+            !valid_files(&["a.rs".into(), "a.rs".into()]),
+            "no two the same"
+        );
+        assert!(!valid_files(&["a.rs".into(), "/b.rs".into()]));
+        assert!(!valid_files(&["a.rs".into(), "b/../c.rs".into()]));
+        assert!(!valid_files(&["".into()]));
+
+        let many: Vec<String> =
+            (0..MAX_FILES).map(|n| format!("src/{n}.rs")).collect();
+        assert!(valid_files(&many), "exactly at the limit");
+        let mut too_many = many;
+        too_many.push("src/extra.rs".into());
+        assert!(!valid_files(&too_many), "one file past the limit");
     }
 
     #[test]
@@ -1129,6 +1401,8 @@ mod tests {
             EventKind::Blocked,
             EventKind::Dropped,
             EventKind::Accepted,
+            EventKind::Owner,
+            EventKind::Overlap,
         ] {
             assert!(!kind.is_comment(), "{kind}");
         }

@@ -902,6 +902,8 @@ mod tests {
             reason: None,
             max_attempts: None,
             baseline: None,
+            max_in_progress: None,
+            overlap_reason: None,
         };
         assert_eq!(
             shape(&task_transition(
@@ -1028,6 +1030,8 @@ mod tests {
             reason: None,
             max_attempts: None,
             baseline: None,
+            max_in_progress: None,
+            overlap_reason: None,
         };
         assert_eq!(
             head(

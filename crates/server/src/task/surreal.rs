@@ -3,6 +3,7 @@
 //! statement; every other value is a bound parameter. Each write runs in
 //! one transaction.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 #[cfg(test)]
 use std::sync::Arc;
@@ -10,9 +11,10 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use specdev_api::task::{
-    ApproveRequest, CommentRequest, EventKind, FieldChange, Link, LinkRequest,
-    ListQuery, MoveRequest, NewTask, ScopeRequest, SetEventData, SetRequest, Stage,
-    Status, Task, TaskEvent, TaskPatch,
+    ApproveRequest, CommentRequest, Conflict, EventKind, FieldChange, FilesReply,
+    Link, LinkRequest, ListQuery, MoveRequest, NewTask, OverlapEventData,
+    ScopeRequest, SetEventData, SetRequest, Stage, Status, Task, TaskEvent,
+    TaskPatch,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
@@ -22,10 +24,10 @@ use tokio::sync::Semaphore;
 
 use super::{
     BoxFuture, TaskError, TaskRepo, TaskView, check_approval_status, check_approve,
-    check_comment, check_fields, check_link_request, check_list, check_move,
-    check_name, check_new_task, check_scope_request, check_scope_status, check_set,
-    check_task_id, check_transition, hidden, next_task_id, position, project_task,
-    task_map, task_record,
+    check_comment, check_fields, check_files, check_link_request, check_list,
+    check_move, check_name, check_new_task, check_scope_request,
+    check_scope_status, check_set, check_task_id, check_transition, hidden,
+    next_task_id, position, project_task, task_map, task_record,
 };
 use crate::database::{ClientError, Database, WriteError};
 use crate::mail::{Ids, RandomIds, now_ms};
@@ -477,6 +479,7 @@ impl SurrealTasks {
                     "LET $task = type::record('task', $key); \
                      DELETE task_event WHERE task = $task; \
                      DELETE task_link WHERE `in` = $task OR out = $task; \
+                     DELETE touches WHERE `in` = $task; \
                      DELETE $task",
                     json!({ "key": resolved.key }),
                 )
@@ -627,7 +630,9 @@ impl SurrealTasks {
                     && request.stage == Some(Stage::Fix);
                 let attempts = if attempts_changed {
                     current.attempts.checked_add(1).ok_or_else(|| {
-                        TaskError::Invalid("the task attempt count overflowed".into())
+                        TaskError::Invalid(
+                            "the task attempt count overflowed".into(),
+                        )
                     })?
                 } else {
                     current.attempts
@@ -650,30 +655,29 @@ impl SurrealTasks {
                     None
                 };
 
-                if current.status != Status::InProgress
-                    && target_status == Status::InProgress
-                {
-                    let sql = "SELECT short FROM task \
-                               WHERE project = $project AND status = 'in-progress' \
-                               AND short != $short LIMIT 1";
-                    let holder = select_tx(
-                        &tx,
-                        sql,
-                        json!({ "project": project, "short": resolved.short }),
-                    )
-                    .await?
-                    .into_iter()
-                    .next()
-                    .and_then(|row| row.get("short").and_then(Value::as_str).map(str::to_string));
-                    if let Some(holder) = holder {
-                        return Err(TaskError::Invalid(format!(
-                            "another task is already in progress in this project: {holder}"
-                        ))
-                        .into());
-                    }
+                // A start (ready → in progress) takes one of the project's
+                // slots and has to answer for the files it shares with the
+                // tasks already there. Both are checked in the transaction
+                // of the status change, so two agents starting at once
+                // cannot both pass. A task that had no owner becomes the
+                // actor's; an owner is never replaced (handing over is
+                // `task set`). Coming back from approval or resuming from
+                // blocked is no start: the CLI sends no limit or reason
+                // with it, and what was accepted at the start stands.
+                let starts = current.status == Status::Ready
+                    && target_status == Status::InProgress;
+                let mut overlaps = Vec::new();
+                if starts {
+                    overlaps =
+                        check_start(&tx, project, &resolved.key, request).await?;
                 }
+                let owner =
+                    starts && current.assignee.as_deref().is_none_or(str::is_empty);
 
                 let mut assignments = vec!["status = $status".to_string()];
+                if owner {
+                    assignments.push("assignee = $assignee".to_string());
+                }
                 if target_stage.is_some() {
                     assignments.push("stage = $stage".to_string());
                 } else {
@@ -683,23 +687,24 @@ impl SurrealTasks {
                     assignments.push("attempts = $attempts".to_string());
                 }
                 if target_status == Status::Blocked {
-                    assignments.push("blocked_reason = $blocked_reason".to_string());
+                    assignments
+                        .push("blocked_reason = $blocked_reason".to_string());
                 } else if current.status == Status::Blocked
                     || current.blocked_reason.is_some()
                 {
                     assignments.push("blocked_reason = NONE".to_string());
                 }
-                if current.status == Status::Draft
-                    && target_status == Status::Ready
+                if current.status == Status::Draft && target_status == Status::Ready
                 {
-                    assignments.push("approved_scope = $approved_scope".to_string());
+                    assignments
+                        .push("approved_scope = $approved_scope".to_string());
                 }
                 if current.status == Status::Ready
                     && target_status == Status::InProgress
                 {
                     assignments.push("baseline = $baseline".to_string());
                 }
-                let vars = json!({
+                let mut vars = json!({
                     "status": target_status.as_str(),
                     "stage": target_stage.map(|stage| stage.as_str()),
                     "attempts": attempts,
@@ -708,6 +713,9 @@ impl SurrealTasks {
                     "baseline": request.baseline.clone().unwrap_or_default(),
                     "at": now,
                 });
+                if owner {
+                    vars["assignee"] = json!(actor);
+                }
                 let (task, key) = update_versioned(
                     &tx,
                     project,
@@ -722,11 +730,9 @@ impl SurrealTasks {
                 let from = position(current.status, current.stage);
                 let to = position(target_status, target_stage);
                 let (kind, body, data) = match target_status {
-                    Status::Done => (
-                        EventKind::Accepted,
-                        "",
-                        Some(json!({ "from": from })),
-                    ),
+                    Status::Done => {
+                        (EventKind::Accepted, "", Some(json!({ "from": from })))
+                    }
                     Status::Blocked => (
                         EventKind::Blocked,
                         blocked_reason.as_deref().unwrap_or_default(),
@@ -746,12 +752,102 @@ impl SurrealTasks {
                     }
                 };
                 append_event(&tx, &key, now, actor, kind, body, data).await?;
+                // Each event after the move gets a later time of its own, so
+                // a timeline ordered by time shows the claim after the start.
+                if owner {
+                    append_event(
+                        &tx,
+                        &key,
+                        now_ms(),
+                        actor,
+                        EventKind::Owner,
+                        "",
+                        None,
+                    )
+                    .await?;
+                }
+                if let Some(reason) = request.overlap_reason.as_deref() {
+                    record_overlap(
+                        &tx, project, actor, &resolved, &overlaps, reason,
+                    )
+                    .await?;
+                }
                 Ok(task)
             }
             .await;
             finish(tx, written).await
         })
         .await
+    }
+
+    /// Replace the task's `touches` edges with `files` in one transaction.
+    /// Each path's `file` row is created for the project once and left as it
+    /// is after; then the task's edges are deleted and made anew.
+    async fn replace_files(
+        &self,
+        project: &str,
+        id: &str,
+        files: Vec<String>,
+    ) -> Result<FilesReply, Refusal> {
+        self.write(|db| {
+            // The repository takes its own copy: a retry runs this again.
+            let files = sorted(files.clone());
+            async move {
+                let tx = db.begin().await?;
+                let written = async {
+                    let resolved = resolve_task(&tx, project, id).await?;
+                    let mut vars = json!({
+                        "project": project,
+                        "key": resolved.key,
+                        "paths": files,
+                    });
+                    // Only generated variable names are formatted; every
+                    // path is bound.
+                    let mut sql = String::new();
+                    for (index, path) in files.iter().enumerate() {
+                        let name = format!("p{index}");
+                        sql.push_str(&format!(
+                            "UPSERT file SET project = $project, path = ${name} \
+                             WHERE project = $project AND path = ${name}; "
+                        ));
+                        vars[name] = json!(path);
+                    }
+                    sql.push_str(
+                        "LET $task = type::record('task', $key); \
+                         DELETE touches WHERE `in` = $task; \
+                         LET $files = (SELECT VALUE id FROM file \
+                                       WHERE project = $project AND path IN $paths); \
+                         RELATE $task->touches->$files",
+                    );
+                    run(&tx, &sql, vars).await?;
+                    Ok(FilesReply {
+                        task: resolved.short,
+                        files,
+                    })
+                }
+                .await;
+                finish(tx, written).await
+            }
+        })
+        .await
+    }
+
+    /// The files the task plans to change, as stored.
+    async fn load_files(
+        &self,
+        db: &Surreal<Any>,
+        project: &str,
+        id: &str,
+    ) -> Result<FilesReply, Refusal> {
+        let resolved = resolve_task(db, project, id).await?;
+        let sql = "SELECT VALUE out.path FROM touches \
+                   WHERE `in` = type::record('task', $key)";
+        let files =
+            strings(select_client(db, sql, json!({ "key": resolved.key })).await?)?;
+        Ok(FilesReply {
+            task: resolved.short,
+            files: sorted(files),
+        })
     }
 
     async fn add_comment(
@@ -1117,6 +1213,292 @@ impl TaskRepo for SurrealTasks {
             }
         })
     }
+
+    fn set_files<'a>(
+        &'a self,
+        project: &'a str,
+        actor: &'a str,
+        id: &'a str,
+        files: Vec<String>,
+    ) -> BoxFuture<'a, Result<FilesReply, TaskError>> {
+        Box::pin(async move {
+            check_name(actor, "the caller")?;
+            check_files(&files)?;
+            match self.replace_files(project, id, files).await {
+                Ok(reply) => Ok(reply),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn files<'a>(
+        &'a self,
+        project: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<FilesReply, TaskError>> {
+        Box::pin(async move {
+            let result = self
+                .read(|db| async move { self.load_files(&db, project, id).await })
+                .await;
+            match result {
+                Ok(reply) => Ok(reply),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn conflicts<'a>(
+        &'a self,
+        project: &'a str,
+        task: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<Conflict>, TaskError>> {
+        Box::pin(async move {
+            let result = self
+                .read(|db| async move { load_conflicts(&db, project, task).await })
+                .await;
+            match result {
+                Ok(conflicts) => Ok(conflicts),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+}
+
+/// An in-progress task whose files meet another task's on `paths`.
+struct Shared {
+    short: String,
+    key: String,
+    paths: Vec<String>,
+}
+
+/// The checks on a task starting (ready → in progress), inside the move's
+/// transaction: the project's limit, then the files the task shares with
+/// the tasks already in progress. Returns those tasks once the start may go
+/// ahead: there are no overlaps, or a reason was given for them.
+async fn check_start(
+    tx: &Transaction<Any>,
+    project: &str,
+    key: &str,
+    request: &MoveRequest,
+) -> Result<Vec<Shared>, Refusal> {
+    // None and 0 both mean unlimited, so a CLI from before the setting is
+    // never refused for it.
+    let running = in_progress(tx, project, key).await?;
+    if let Some(max) = request.max_in_progress
+        && max > 0
+        && running >= u64::from(max)
+    {
+        return Err(TaskError::Invalid(format!(
+            "{} in progress; [pipeline] max_in_progress is {max} (0 = unlimited)",
+            tasks(running)
+        ))
+        .into());
+    }
+    let shared = shared_files(tx, project, key).await?;
+    if !shared.is_empty() && request.overlap_reason.is_none() {
+        return Err(overlap_refusal(&shared).into());
+    }
+    Ok(shared)
+}
+
+/// How many tasks of the project other than `key` are in progress.
+async fn in_progress(
+    tx: &Transaction<Any>,
+    project: &str,
+    key: &str,
+) -> Result<u64, Refusal> {
+    let sql = "SELECT VALUE count() FROM task WHERE project = $project \
+               AND status = 'in-progress' AND record::id(id) != $key GROUP ALL";
+    let count = select_tx(tx, sql, json!({ "project": project, "key": key }))
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|row| row.as_u64())
+        .unwrap_or(0);
+    Ok(count)
+}
+
+/// The files `key` shares with the project's other tasks in progress: one
+/// [`Shared`] per task, the tasks by short id and each with its paths
+/// sorted. One statement: every edge of another in-progress task that ends
+/// on a file `key` also has an edge to.
+async fn shared_files(
+    tx: &Transaction<Any>,
+    project: &str,
+    key: &str,
+) -> Result<Vec<Shared>, Refusal> {
+    let sql = "SELECT `in`.short AS `short`, record::id(`in`) AS `key`, \
+               out.path AS `path` FROM touches \
+               WHERE `in` != type::record('task', $key) \
+                 AND `in`.project = $project AND `in`.status = 'in-progress' \
+                 AND out IN (SELECT VALUE out FROM touches \
+                             WHERE `in` = type::record('task', $key))";
+    let mut shared: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for row in select_tx(tx, sql, json!({ "project": project, "key": key })).await?
+    {
+        let key = text(&row, "key")?;
+        let short = text(&row, "short")?;
+        let path = text(&row, "path")?;
+        let entry = shared.entry(short).or_insert((key, BTreeSet::new()));
+        entry.1.insert(path);
+    }
+    Ok(shared
+        .into_iter()
+        .map(|(short, (key, paths))| Shared {
+            short,
+            key,
+            paths: paths.into_iter().collect(),
+        })
+        .collect())
+}
+
+/// `1 task`, `2 tasks`.
+fn tasks(count: u64) -> String {
+    if count == 1 {
+        "1 task".into()
+    } else {
+        format!("{count} tasks")
+    }
+}
+
+/// Why a start on files an in-progress task also plans to change is
+/// refused: each task with the files it shares, and the way to go ahead.
+fn overlap_refusal(shared: &[Shared]) -> TaskError {
+    let listed = shared
+        .iter()
+        .map(|shared| format!("{} ({})", shared.short, shared.paths.join(", ")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    TaskError::Invalid(format!(
+        "the task's files overlap tasks in progress: {listed}; \
+         start again with --overlap \"<reason>\" to record why"
+    ))
+}
+
+/// Record a start that went ahead although the task's files overlap tasks
+/// in progress: one `overlap` event on the started task, naming every task
+/// it shares files with, and one on each of those, naming the started task.
+/// Those tasks' history grew, so like a comment it advances `updated`
+/// there, never `version`. Nothing is written without an overlap.
+async fn record_overlap(
+    tx: &Transaction<Any>,
+    project: &str,
+    actor: &str,
+    started: &TaskRef,
+    overlaps: &[Shared],
+    reason: &str,
+) -> Result<(), Refusal> {
+    if overlaps.is_empty() {
+        return Ok(());
+    }
+    let mut paths: Vec<String> = overlaps
+        .iter()
+        .flat_map(|shared| shared.paths.iter().cloned())
+        .collect();
+    paths.sort();
+    let data = OverlapEventData {
+        reason: reason.into(),
+        with: overlaps.iter().map(|shared| shared.short.clone()).collect(),
+        paths,
+    };
+    append_event(
+        tx,
+        &started.key,
+        now_ms(),
+        actor,
+        EventKind::Overlap,
+        "",
+        Some(json!(data)),
+    )
+    .await?;
+    for shared in overlaps {
+        let data = OverlapEventData {
+            reason: reason.into(),
+            with: vec![started.short.clone()],
+            paths: shared.paths.clone(),
+        };
+        let at = now_ms();
+        run(
+            tx,
+            "UPDATE task SET updated = $at \
+             WHERE project = $project AND record::id(id) = $key",
+            json!({ "at": at, "project": project, "key": shared.key }),
+        )
+        .await?;
+        append_event(
+            tx,
+            &shared.key,
+            at,
+            actor,
+            EventKind::Overlap,
+            "",
+            Some(json!(data)),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Every pair of the project's tasks that are neither done nor dropped and
+/// share a file. The store returns each edge of those tasks once and the
+/// pairs are made here; a `BTreeMap` of files gives each pair its paths in
+/// order, and the pairs themselves ordered by the lower short id, then the
+/// higher. With `task`, only the pairs that include it.
+async fn load_conflicts(
+    db: &Surreal<Any>,
+    project: &str,
+    task: Option<&str>,
+) -> Result<Vec<Conflict>, Refusal> {
+    let only = match task {
+        Some(task) => Some(resolve_task(db, project, task).await?.short),
+        None => None,
+    };
+    let sql = "SELECT `in`.short AS `short`, out.path AS `path` FROM touches \
+               WHERE `in`.project = $project \
+                 AND `in`.status NOT IN ['done', 'dropped']";
+    let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for row in select_client(db, sql, json!({ "project": project })).await? {
+        named
+            .entry(text(&row, "path")?)
+            .or_default()
+            .insert(text(&row, "short")?);
+    }
+    let mut pairs: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for (path, tasks) in named {
+        for (index, a) in tasks.iter().enumerate() {
+            for b in tasks.iter().skip(index + 1) {
+                pairs
+                    .entry((a.clone(), b.clone()))
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+    }
+    Ok(pairs
+        .into_iter()
+        .filter(|((a, b), _)| {
+            only.as_deref().is_none_or(|only| a == only || b == only)
+        })
+        .map(|((a, b), paths)| Conflict { a, b, paths })
+        .collect())
+}
+
+/// A stored file set as [`FilesReply`] promises it: distinct and sorted.
+fn sorted(mut files: Vec<String>) -> Vec<String> {
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Every row of a `SELECT VALUE` statement as a string.
+fn strings(rows: Vec<Value>) -> Result<Vec<String>, TaskError> {
+    rows.into_iter()
+        .map(|row| {
+            row.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| unreadable("not a string"))
+        })
+        .collect()
 }
 
 /// Fixed SQL fragments and bound values for every field present in a patch.
@@ -1405,10 +1787,10 @@ mod tests {
     use serde_json::{Value, json};
     use specdev_api::pipeline::{self, Position};
     use specdev_api::task::{
-        ApproveRequest, CommentRequest, EventKind, Kind, LinkKind, LinkRequest,
-        ListQuery, MAX_BODY, MAX_COMMENT, MAX_TITLE, MoveRequest, NewTask,
-        Priority, Risk, ScopeRequest, SetIntent, SetRequest, Stage, Status,
-        TaskPatch, valid_task_id,
+        ApproveRequest, CommentRequest, Conflict, EventKind, FilesReply, Kind,
+        LinkKind, LinkRequest, ListQuery, MAX_BODY, MAX_COMMENT, MAX_FILE_PATH,
+        MAX_FILES, MAX_TITLE, MoveRequest, NewTask, Priority, Risk, ScopeRequest,
+        SetIntent, SetRequest, Stage, Status, TaskPatch, valid_task_id,
     };
     use surrealdb::Surreal;
 
@@ -1571,6 +1953,8 @@ mod tests {
             reason: None,
             max_attempts: None,
             baseline: None,
+            max_in_progress: None,
+            overlap_reason: None,
         }
     }
 
@@ -1617,6 +2001,25 @@ mod tests {
         project: &str,
         title: &str,
     ) -> Task {
+        let ready = ready_task(repo, db, project, title).await;
+        repo.transition(
+            project,
+            "orch",
+            &ready.id,
+            move_to(ready.version, Status::InProgress, Some(Stage::Implement)),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A task created by `orch` and moved straight to `ready`: approved,
+    /// unowned, with no files.
+    async fn ready_task(
+        repo: &SurrealTasks,
+        db: &Surreal<Any>,
+        project: &str,
+        title: &str,
+    ) -> Task {
         let created = repo.create(project, "orch", new(title)).await.unwrap();
         seed_position(
             db,
@@ -1629,23 +2032,61 @@ mod tests {
             true,
         )
         .await;
-        let ready = repo
-            .transition(
-                project,
-                "orch",
-                &created.id,
-                move_to(created.version, Status::Ready, None),
-            )
-            .await
-            .unwrap();
         repo.transition(
             project,
             "orch",
             &created.id,
-            move_to(ready.version, Status::InProgress, Some(Stage::Implement)),
+            move_to(created.version, Status::Ready, None),
         )
         .await
         .unwrap()
+    }
+
+    /// A request to start `ready` under `max` tasks in progress (0 or
+    /// absent: unlimited), giving `reason` for overlaps when there is one.
+    fn start_request(
+        ready: &Task,
+        max: Option<u32>,
+        reason: Option<&str>,
+    ) -> MoveRequest {
+        MoveRequest {
+            max_in_progress: max,
+            overlap_reason: reason.map(str::to_string),
+            ..move_to(ready.version, Status::InProgress, Some(Stage::Implement))
+        }
+    }
+
+    fn files(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    /// The pair of two tasks with its shared files, `a` the lower short id.
+    fn pair(a: &Task, b: &Task, paths: &[&str]) -> Conflict {
+        let (a, b) = if a.id < b.id {
+            (&a.id, &b.id)
+        } else {
+            (&b.id, &a.id)
+        };
+        Conflict {
+            a: a.clone(),
+            b: b.clone(),
+            paths: files(paths),
+        }
+    }
+
+    /// The kinds of a task's events, oldest first.
+    async fn kinds(repo: &SurrealTasks, project: &str, id: &str) -> Vec<EventKind> {
+        repo.events(project, "orch", id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| event.kind)
+            .collect()
+    }
+
+    /// How many rows `file` and `touches` hold.
+    async fn graph(db: &Surreal<Any>) -> (u64, u64) {
+        (count(db, "file").await, count(db, "touches").await)
     }
 
     fn pos(value: &str) -> Position {
@@ -2665,9 +3106,34 @@ mod tests {
                 if from.status == Status::Blocked {
                     assert!(moved.blocked_reason.is_none(), "{from} → {to}");
                 }
+                // A start (ready → in progress) also makes the actor the
+                // owner of a task that had none, and says so after the move.
+                // Coming back from approval or resuming is no start.
+                let starting =
+                    from == pos("ready") && to.status == Status::InProgress;
+                assert_eq!(
+                    moved.assignee.as_deref(),
+                    starting.then_some("orch"),
+                    "{from} → {to}"
+                );
                 let events =
                     repo.events(&project, "orch", &created.id).await.unwrap();
-                let event = events.last().unwrap();
+                let expected = match to.status {
+                    Status::Done => EventKind::Accepted,
+                    Status::Blocked => EventKind::Blocked,
+                    Status::Dropped => EventKind::Dropped,
+                    _ => EventKind::Transition,
+                };
+                let mut kinds = vec![EventKind::Created, expected];
+                if starting {
+                    kinds.push(EventKind::Owner);
+                }
+                assert_eq!(
+                    events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+                    kinds,
+                    "{from} → {to}"
+                );
+                let event = &events[1];
                 match to.status {
                     Status::Done => {
                         assert_eq!(event.kind, EventKind::Accepted);
@@ -2745,44 +3211,878 @@ mod tests {
         });
     }
 
+    /// How many tasks may be in progress at once is the caller's setting,
+    /// counted per project. Absent (a CLI from before the setting) and 0
+    /// both mean unlimited; past a limit the start is refused, naming the
+    /// count and the limit, and nothing changes.
     #[test]
-    fn only_one_task_per_project_can_enter_in_progress() {
+    fn the_limit_refuses_a_start_past_max_in_progress_and_absent_or_zero_is_unlimited()
+     {
         scenario(async {
             let (repo, db) = tasks().await;
-            let holder = start_task(&repo, &db, "project", "Holder").await;
-            let mut waiting = new("Waiting");
-            waiting.scope = vec!["src".into()];
-            let waiting = repo.create("project", "orch", waiting).await.unwrap();
-            seed_position(&db, "project", &waiting.id, pos("draft"), true).await;
-            let ready = repo
-                .transition(
-                    "project",
-                    "orch",
-                    &waiting.id,
-                    move_to(waiting.version, Status::Ready, None),
-                )
-                .await
-                .unwrap();
+            for (unlimited, name) in [(None, "absent"), (Some(0), "zero")] {
+                let project = format!("unlimited-{name}");
+                start_task(&repo, &db, &project, "Holder").await;
+                let ready = ready_task(&repo, &db, &project, "Second").await;
+                let second = repo
+                    .transition(
+                        &project,
+                        "worker-2",
+                        &ready.id,
+                        start_request(&ready, unlimited, None),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(second.status, Status::InProgress, "{unlimited:?}");
+            }
+
+            // Limit 1 is the old single slot.
+            start_task(&repo, &db, "limited", "Holder").await;
+            let ready = ready_task(&repo, &db, "limited", "Waiting").await;
+            let refused = "1 task in progress; [pipeline] max_in_progress is 1 (0 = unlimited)";
             let error = repo
                 .transition(
-                    "project",
+                    "limited",
                     "orch",
-                    &waiting.id,
-                    move_to(
-                        ready.version,
-                        Status::InProgress,
-                        Some(Stage::Implement),
-                    ),
+                    &ready.id,
+                    start_request(&ready, Some(1), None),
                 )
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains(&holder.id), "{error}");
-            let stored = repo.get("project", &waiting.id, None).await.unwrap();
-            assert_eq!(stored.task["status"], "ready");
-            assert_eq!(stored.task["version"], 2);
+            assert!(matches!(error, TaskError::Invalid(_)), "{error}");
+            assert_eq!(error.to_string(), refused);
+            let stored = repo.get("limited", &ready.id, None).await.unwrap();
+            assert_eq!(
+                (
+                    stored.task["status"].clone(),
+                    stored.task["version"].clone()
+                ),
+                (json!("ready"), json!(ready.version))
+            );
+            assert_eq!(kinds(&repo, "limited", &ready.id).await.len(), 2);
+            // A reason for overlaps is no way past a full limit.
+            let error = repo
+                .transition(
+                    "limited",
+                    "orch",
+                    &ready.id,
+                    start_request(&ready, Some(1), Some("anyway")),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), refused);
 
+            // Limit 2: a second starts beside the first, a third does not,
+            // and a slot given up is free again.
+            start_task(&repo, &db, "two", "First").await;
+            let ready = ready_task(&repo, &db, "two", "Second").await;
+            let second = repo
+                .transition(
+                    "two",
+                    "orch",
+                    &ready.id,
+                    start_request(&ready, Some(2), None),
+                )
+                .await
+                .unwrap();
+            let third = ready_task(&repo, &db, "two", "Third").await;
+            let error = repo
+                .transition(
+                    "two",
+                    "orch",
+                    &third.id,
+                    start_request(&third, Some(2), None),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "2 tasks in progress; [pipeline] max_in_progress is 2 (0 = unlimited)"
+            );
+            let mut dropping = move_to(second.version, Status::Dropped, None);
+            dropping.reason = Some("overtaken".into());
+            repo.transition("two", "orch", &second.id, dropping)
+                .await
+                .unwrap();
+            let started = repo
+                .transition(
+                    "two",
+                    "orch",
+                    &third.id,
+                    start_request(&third, Some(2), None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(started.status, Status::InProgress);
+
+            // The limit is the project's: another project counts alone.
             let other = start_task(&repo, &db, "other", "Other project").await;
             assert_eq!(other.status, Status::InProgress);
+        });
+    }
+
+    /// Two agents starting at once cannot both take the last slot, nor both
+    /// start on the same files: the checks run in the transaction of the
+    /// status change, under the store's one write at a time.
+    #[test]
+    fn two_starts_at_once_cannot_both_pass() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let repo = Arc::new(repo);
+            start_task(&repo, &db, "slots", "Holder").await;
+            let one = ready_task(&repo, &db, "slots", "One").await;
+            let two = ready_task(&repo, &db, "slots", "Two").await;
+            let results = start_together(&repo, "slots", &one, &two, Some(2)).await;
+            assert!(
+                results.iter().filter(|result| result.is_ok()).count() == 1,
+                "{results:?}"
+            );
+            let refused =
+                results.into_iter().find_map(|result| result.err()).unwrap();
+            assert!(
+                refused.to_string().contains("max_in_progress is 2"),
+                "{refused}"
+            );
+
+            let one = ready_task(&repo, &db, "files", "One").await;
+            let two = ready_task(&repo, &db, "files", "Two").await;
+            repo.set_files("files", "orch", &one.id, files(&["src/lib.rs"]))
+                .await
+                .unwrap();
+            repo.set_files("files", "orch", &two.id, files(&["src/lib.rs"]))
+                .await
+                .unwrap();
+            let results = start_together(&repo, "files", &one, &two, None).await;
+            assert!(
+                results.iter().filter(|result| result.is_ok()).count() == 1,
+                "{results:?}"
+            );
+            let refused =
+                results.into_iter().find_map(|result| result.err()).unwrap();
+            assert!(refused.to_string().contains("overlap"), "{refused}");
+        });
+    }
+
+    /// Two agents start `one` and `two` at the same moment under `max`;
+    /// their results, in that order.
+    async fn start_together(
+        repo: &Arc<SurrealTasks>,
+        project: &str,
+        one: &Task,
+        two: &Task,
+        max: Option<u32>,
+    ) -> Vec<Result<Task, TaskError>> {
+        let mut starts = Vec::new();
+        for (actor, task) in [("worker-1", one), ("worker-2", two)] {
+            let repo = repo.clone();
+            let task = task.clone();
+            let project = project.to_string();
+            starts.push(tokio::spawn(async move {
+                repo.transition(
+                    &project,
+                    actor,
+                    &task.id,
+                    start_request(&task, max, None),
+                )
+                .await
+            }));
+        }
+        let mut results = Vec::new();
+        for start in starts {
+            results.push(start.await.unwrap());
+        }
+        results
+    }
+
+    /// A start makes the actor the owner of a task that had none and says
+    /// so with an `owner` event after the move; an owner is never replaced.
+    /// A resume or a return from approval is no start: none of the three
+    /// checks applies to it, so what was accepted at the start stands.
+    #[test]
+    fn a_start_claims_an_unowned_task_and_never_replaces_an_owner() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let ready = ready_task(&repo, &db, "project", "Unowned").await;
+            assert!(ready.assignee.is_none());
+            let started = repo
+                .transition(
+                    "project",
+                    "worker-1",
+                    &ready.id,
+                    start_request(&ready, None, None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(started.assignee.as_deref(), Some("worker-1"));
+            assert_eq!(started.version, ready.version + 1);
+            assert_eq!(
+                kinds(&repo, "project", &ready.id).await,
+                [
+                    EventKind::Created,
+                    EventKind::Transition,
+                    EventKind::Transition,
+                    EventKind::Owner
+                ]
+            );
+            let events = repo.events("project", "orch", &ready.id).await.unwrap();
+            let owner = events.last().unwrap();
+            assert_eq!(owner.actor, "worker-1");
+            assert!(owner.body.is_empty() && owner.data.is_null());
+            assert!(
+                owner.at > events[events.len() - 2].at,
+                "ordered after the move"
+            );
+
+            // An owner stays: another actor starts the task and nothing
+            // says it was claimed.
+            let owned = repo.create("project", "orch", new("Owned")).await.unwrap();
+            let owned = repo
+                .update_fields(
+                    "project",
+                    "orch",
+                    &owned.id,
+                    set_request(
+                        owned.version,
+                        TaskPatch {
+                            assignee: Some("orch".into()),
+                            ..empty_patch()
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            seed_position(&db, "project", &owned.id, pos("ready"), true).await;
+            let started = repo
+                .transition(
+                    "project",
+                    "worker-2",
+                    &owned.id,
+                    start_request(&owned, None, None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(started.assignee.as_deref(), Some("orch"));
+            assert_eq!(
+                kinds(&repo, "project", &owned.id).await,
+                [EventKind::Created, EventKind::Set, EventKind::Transition]
+            );
+
+            // A task in progress without an owner, blocked, then resumed by
+            // another agent beside a task in progress on the same files and
+            // under a limit of one: it is resumed and stays unowned.
+            let holder = start_task(&repo, &db, "resumes", "Holder").await;
+            repo.set_files("resumes", "orch", &holder.id, files(&["src/lib.rs"]))
+                .await
+                .unwrap();
+            let resumed = repo
+                .create("resumes", "orch", new("Resumed"))
+                .await
+                .unwrap();
+            repo.set_files("resumes", "orch", &resumed.id, files(&["src/lib.rs"]))
+                .await
+                .unwrap();
+            seed_position(
+                &db,
+                "resumes",
+                &resumed.id,
+                pos("in-progress/fix"),
+                true,
+            )
+            .await;
+            let mut blocking = move_to(resumed.version, Status::Blocked, None);
+            blocking.reason = Some("waiting".into());
+            let blocked = repo
+                .transition("resumes", "worker-3", &resumed.id, blocking)
+                .await
+                .unwrap();
+            assert_eq!(kinds(&repo, "resumes", &resumed.id).await.len(), 2);
+            let mut resuming =
+                move_to(blocked.version, Status::InProgress, Some(Stage::Fix));
+            resuming.max_in_progress = Some(1);
+            let resumed = repo
+                .transition("resumes", "worker-3", &resumed.id, resuming)
+                .await
+                .unwrap();
+            assert_eq!(
+                (resumed.status, resumed.stage),
+                (Status::InProgress, Some(Stage::Fix))
+            );
+            assert!(resumed.assignee.is_none(), "a resume claims nothing");
+            assert_eq!(
+                kinds(&repo, "resumes", &resumed.id).await,
+                [
+                    EventKind::Created,
+                    EventKind::Blocked,
+                    EventKind::Transition
+                ]
+            );
+
+            // Coming back from approval to fix is no start either.
+            let returning = repo
+                .create("resumes", "orch", new("Returning"))
+                .await
+                .unwrap();
+            repo.set_files(
+                "resumes",
+                "orch",
+                &returning.id,
+                files(&["src/lib.rs"]),
+            )
+            .await
+            .unwrap();
+            seed_position(&db, "resumes", &returning.id, pos("approval"), true)
+                .await;
+            let mut fixing =
+                move_to(returning.version, Status::InProgress, Some(Stage::Fix));
+            fixing.max_in_progress = Some(1);
+            let returned = repo
+                .transition("resumes", "worker-4", &returning.id, fixing)
+                .await
+                .unwrap();
+            assert_eq!(returned.status, Status::InProgress);
+            assert!(returned.assignee.is_none());
+            assert_eq!(
+                kinds(&repo, "resumes", &returning.id).await,
+                [EventKind::Created, EventKind::Transition]
+            );
+        });
+    }
+
+    /// A start on files that tasks in progress also plan to change is
+    /// refused, naming each task and the files it shares; with a reason the
+    /// start goes ahead and an `overlap` event lands on every task involved.
+    /// Tasks that are ready, done, or of another project do not count, and
+    /// a task with its own files starts beside the rest.
+    #[test]
+    fn a_start_on_shared_files_is_refused_unless_a_reason_is_recorded_on_both_sides()
+     {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let holder = start_task(&repo, &db, "project", "Holder").await;
+            repo.set_files(
+                "project",
+                "orch",
+                &holder.id,
+                files(&["src/lib.rs", "src/main.rs"]),
+            )
+            .await
+            .unwrap();
+            // Not in progress, so no answer needed: a ready task, a done
+            // task, and an in-progress task of another project.
+            let ready = ready_task(&repo, &db, "project", "Waiting").await;
+            let done = repo.create("project", "orch", new("Done")).await.unwrap();
+            repo.set_files("project", "orch", &done.id, files(&["src/lib.rs"]))
+                .await
+                .unwrap();
+            seed_position(&db, "project", &done.id, pos("done"), true).await;
+            start_task(&repo, &db, "other", "Foreign").await;
+            repo.set_files("other", "orch", "task-foreign", files(&["src/lib.rs"]))
+                .await
+                .unwrap();
+
+            // A second task in progress shares another of the files.
+            let second = start_task(&repo, &db, "project", "Second").await;
+            repo.set_files("project", "orch", &second.id, files(&["src/util.rs"]))
+                .await
+                .unwrap();
+            repo.set_files(
+                "project",
+                "orch",
+                &ready.id,
+                files(&["src/lib.rs", "src/util.rs", "docs/new.md"]),
+            )
+            .await
+            .unwrap();
+
+            let error = repo
+                .transition(
+                    "project",
+                    "worker-2",
+                    &ready.id,
+                    start_request(&ready, None, None),
+                )
+                .await
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(matches!(error, TaskError::Invalid(_)), "{error}");
+            assert!(
+                message.contains(&format!("{} (src/lib.rs)", holder.id))
+                    && message.contains(&format!("{} (src/util.rs)", second.id)),
+                "{message}"
+            );
+            assert!(
+                !message.contains("src/main.rs")
+                    && !message.contains("docs/new.md"),
+                "only the shared files: {message}"
+            );
+            assert!(
+                message.contains("start again with --overlap \"<reason>\""),
+                "{message}"
+            );
+            // Refused: neither task changed.
+            let stored = repo.get("project", &ready.id, None).await.unwrap();
+            assert_eq!(stored.task["status"], json!("ready"));
+            assert!(stored.task.get("assignee").is_none(), "not claimed");
+            assert_eq!(kinds(&repo, "project", &ready.id).await.len(), 2);
+            assert_eq!(kinds(&repo, "project", &holder.id).await.len(), 4);
+
+            // A blank reason is no reason, with or without an overlap.
+            for reason in ["", " \n"] {
+                let error = repo
+                    .transition(
+                        "project",
+                        "worker-2",
+                        &ready.id,
+                        start_request(&ready, None, Some(reason)),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "the overlap reason is empty");
+            }
+            let long = "é".repeat(MAX_COMMENT + 1);
+            let error = repo
+                .transition(
+                    "project",
+                    "worker-2",
+                    &ready.id,
+                    start_request(&ready, None, Some(&long)),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, TaskError::Invalid(_)), "{error}");
+
+            // With a reason the start goes ahead, and every task involved
+            // records why: the started one naming both, each of those naming
+            // it with only the files the two share.
+            let before = repo.get("project", &holder.id, None).await.unwrap().task;
+            let started = repo
+                .transition(
+                    "project",
+                    "worker-2",
+                    &ready.id,
+                    start_request(&ready, None, Some("the edits do not meet")),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (started.status, started.assignee.as_deref()),
+                (Status::InProgress, Some("worker-2"))
+            );
+            let mut with = vec![holder.id.clone(), second.id.clone()];
+            with.sort();
+            let events = repo.events("project", "orch", &ready.id).await.unwrap();
+            assert_eq!(
+                events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+                [
+                    EventKind::Created,
+                    EventKind::Transition,
+                    EventKind::Transition,
+                    EventKind::Owner,
+                    EventKind::Overlap
+                ]
+            );
+            let overlap = events.last().unwrap();
+            assert_eq!(overlap.actor, "worker-2");
+            assert_eq!(
+                overlap.data,
+                json!({
+                    "reason": "the edits do not meet",
+                    "with": with,
+                    "paths": ["src/lib.rs", "src/util.rs"]
+                })
+            );
+
+            let after = repo.get("project", &holder.id, None).await.unwrap().task;
+            assert_eq!(after["version"], before["version"], "not mutated");
+            assert_eq!(after["assignee"], before["assignee"], "still orch's");
+            assert!(
+                after["updated"].as_i64() > before["updated"].as_i64(),
+                "its history grew"
+            );
+            let events = repo.events("project", "orch", &holder.id).await.unwrap();
+            let overlap = events.last().unwrap();
+            assert_eq!(overlap.kind, EventKind::Overlap);
+            assert_eq!(overlap.actor, "worker-2");
+            assert_eq!(
+                overlap.data,
+                json!({
+                    "reason": "the edits do not meet",
+                    "with": [ready.id],
+                    "paths": ["src/lib.rs"]
+                })
+            );
+            let events = repo.events("project", "orch", &second.id).await.unwrap();
+            assert_eq!(
+                events.last().unwrap().data,
+                json!({
+                    "reason": "the edits do not meet",
+                    "with": [ready.id],
+                    "paths": ["src/util.rs"]
+                })
+            );
+
+            // A task with its own files starts beside all three; a reason
+            // given then records nothing.
+            let apart = ready_task(&repo, &db, "project", "Apart").await;
+            repo.set_files("project", "orch", &apart.id, files(&["docs/apart.md"]))
+                .await
+                .unwrap();
+            let started = repo
+                .transition(
+                    "project",
+                    "worker-3",
+                    &apart.id,
+                    start_request(&apart, None, Some("just in case")),
+                )
+                .await
+                .unwrap();
+            assert_eq!(started.status, Status::InProgress);
+            assert_eq!(
+                kinds(&repo, "project", &apart.id).await.last(),
+                Some(&EventKind::Owner)
+            );
+        });
+    }
+
+    /// A task's files are replaced as a whole set, in one transaction: the
+    /// edges not named again are deleted, and a file row is made once for a
+    /// project and path and shared by the tasks naming it. Nothing else
+    /// about the task moves.
+    #[test]
+    fn set_files_replaces_the_whole_set_and_shares_file_rows() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let first = repo.create("project", "orch", new("First")).await.unwrap();
+            let second =
+                repo.create("project", "orch", new("Second")).await.unwrap();
+            let foreign =
+                repo.create("other", "orch", new("Foreign")).await.unwrap();
+
+            let reply = repo
+                .set_files(
+                    "project",
+                    "worker-1",
+                    &first.id,
+                    files(&["src/b.rs", "src/a.rs"]),
+                )
+                .await
+                .unwrap();
+            let sorted = FilesReply {
+                task: first.id.clone(),
+                files: files(&["src/a.rs", "src/b.rs"]),
+            };
+            assert_eq!(reply, sorted);
+            assert_eq!(repo.files("project", &first.id).await.unwrap(), sorted);
+            assert_eq!(repo.files("project", "task-first").await.unwrap(), sorted);
+            assert_eq!(graph(&db).await, (2, 2));
+
+            // Replacing keeps a file named again, adds a new one, and drops
+            // the edges to the rest; the file rows stay.
+            let reply = repo
+                .set_files(
+                    "project",
+                    "worker-1",
+                    "task-first",
+                    files(&["src/c.rs", "src/a.rs"]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.files, ["src/a.rs", "src/c.rs"]);
+            assert_eq!(graph(&db).await, (3, 2));
+
+            // Another task of the project shares those rows; another
+            // project gets rows of its own.
+            repo.set_files(
+                "project",
+                "worker-2",
+                &second.id,
+                files(&["src/a.rs", "src/b.rs"]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(graph(&db).await, (3, 4));
+            repo.set_files("other", "orch", &foreign.id, files(&["src/a.rs"]))
+                .await
+                .unwrap();
+            assert_eq!(graph(&db).await, (4, 5));
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT project, path FROM file WHERE path = 'src/a.rs' ORDER BY project"
+                )
+                .await,
+                [
+                    json!({"project": "other", "path": "src/a.rs"}),
+                    json!({"project": "project", "path": "src/a.rs"})
+                ]
+            );
+
+            // An empty set clears the task's files and nothing else's.
+            let reply = repo
+                .set_files("project", "orch", &first.id, Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(reply.files, Vec::<String>::new());
+            assert_eq!(graph(&db).await, (4, 3));
+            assert_eq!(
+                repo.files("project", &second.id).await.unwrap().files,
+                ["src/a.rs", "src/b.rs"]
+            );
+
+            // Nothing about the task moved, and no event was written.
+            let stored = repo.get("project", &first.id, None).await.unwrap().task;
+            assert_eq!(
+                (stored["version"].clone(), stored["updated"].clone()),
+                (json!(first.version), json!(first.updated))
+            );
+            assert_eq!(
+                kinds(&repo, "project", &first.id).await,
+                [EventKind::Created]
+            );
+
+            // A path at the length limit is stored; what the API refuses is
+            // refused here too, before anything is written.
+            let mut longest = format!("a/{}", "b".repeat(MAX_FILE_PATH - 2));
+            assert_eq!(longest.chars().count(), MAX_FILE_PATH);
+            repo.set_files("project", "orch", &first.id, vec![longest.clone()])
+                .await
+                .unwrap();
+            longest.push('c');
+            let invalid = [
+                (files(&["src/a.rs", "src/a.rs"]), "occurs more than once"),
+                (files(&["/abs.rs"]), "invalid file path \"/abs.rs\""),
+                (files(&["../x.rs"]), "invalid file path"),
+                (files(&["src/../x.rs"]), "invalid file path"),
+                (files(&["./x.rs"]), "invalid file path"),
+                (files(&["src//x.rs"]), "invalid file path"),
+                (files(&["src/"]), "invalid file path"),
+                (vec![String::new()], "invalid file path"),
+                (vec![longest], "invalid file path"),
+                (files(&["ok.rs", "bad/../rs"]), "invalid file path"),
+            ];
+            for (files, expected) in invalid {
+                let error = repo
+                    .set_files("project", "orch", &first.id, files)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, TaskError::Invalid(_)), "{error}");
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+            let too_many: Vec<String> =
+                (0..=MAX_FILES).map(|n| format!("src/{n}.rs")).collect();
+            let error = repo
+                .set_files("project", "orch", &first.id, too_many)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the task names {} files; the maximum is {MAX_FILES}",
+                    MAX_FILES + 1
+                )
+            );
+            assert!(matches!(
+                repo.set_files("project", "Bad Actor", &first.id, files(&["x.rs"]))
+                    .await,
+                Err(TaskError::Invalid(_))
+            ));
+            assert_eq!(graph(&db).await, (5, 4));
+
+            // An unknown task, and a task of another project, are not found.
+            for (project, id) in [
+                ("project", "zzzz".to_string()),
+                ("project", "task-foreign".to_string()),
+                ("other", first.id.clone()),
+            ] {
+                assert!(matches!(
+                    repo.set_files(project, "orch", &id, files(&["x.rs"])).await,
+                    Err(TaskError::NotFound(_))
+                ));
+                assert!(matches!(
+                    repo.files(project, &id).await,
+                    Err(TaskError::NotFound(_))
+                ));
+            }
+            assert_eq!(graph(&db).await, (5, 4));
+        });
+    }
+
+    /// Conflicts are every pair of the project's tasks that are neither done
+    /// nor dropped and share a file, each with the shared files, listed once
+    /// with the lower short id first and ordered by it. `task` keeps the
+    /// pairs it is in.
+    #[test]
+    fn conflicts_pair_every_two_tasks_that_share_a_file_unless_closed() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let active = start_task(&repo, &db, "project", "Active").await;
+            repo.set_files(
+                "project",
+                "orch",
+                &active.id,
+                files(&["src/lib.rs", "src/main.rs"]),
+            )
+            .await
+            .unwrap();
+            let ready = ready_task(&repo, &db, "project", "Ready").await;
+            repo.set_files(
+                "project",
+                "orch",
+                &ready.id,
+                files(&["src/main.rs", "src/lib.rs", "docs/new.md"]),
+            )
+            .await
+            .unwrap();
+            let third = ready_task(&repo, &db, "project", "Third").await;
+            repo.set_files("project", "orch", &third.id, files(&["src/lib.rs"]))
+                .await
+                .unwrap();
+            let blocked = repo
+                .create("project", "orch", new("Blocked"))
+                .await
+                .unwrap();
+            repo.set_files(
+                "project",
+                "orch",
+                &blocked.id,
+                files(&["src/main.rs", "docs/new.md"]),
+            )
+            .await
+            .unwrap();
+            seed_position(&db, "project", &blocked.id, pos("blocked"), true).await;
+            // Done and dropped tasks are out, whatever they name.
+            let done = repo.create("project", "orch", new("Done")).await.unwrap();
+            let dropped = repo
+                .create("project", "orch", new("Dropped"))
+                .await
+                .unwrap();
+            for closed in [&done, &dropped] {
+                repo.set_files(
+                    "project",
+                    "orch",
+                    &closed.id,
+                    files(&["src/lib.rs"]),
+                )
+                .await
+                .unwrap();
+                let status = if closed.id == done.id {
+                    Status::Done
+                } else {
+                    Status::Dropped
+                };
+                seed_position(
+                    &db,
+                    "project",
+                    &closed.id,
+                    Position {
+                        status,
+                        stage: None,
+                    },
+                    true,
+                )
+                .await;
+            }
+            let apart = ready_task(&repo, &db, "project", "Apart").await;
+            repo.set_files("project", "orch", &apart.id, files(&["docs/apart.md"]))
+                .await
+                .unwrap();
+            let foreign = start_task(&repo, &db, "other", "Foreign").await;
+            repo.set_files("other", "orch", &foreign.id, files(&["src/lib.rs"]))
+                .await
+                .unwrap();
+
+            let mut expected = vec![
+                pair(&active, &ready, &["src/lib.rs", "src/main.rs"]),
+                pair(&active, &third, &["src/lib.rs"]),
+                pair(&ready, &third, &["src/lib.rs"]),
+                pair(&active, &blocked, &["src/main.rs"]),
+                pair(&ready, &blocked, &["docs/new.md", "src/main.rs"]),
+            ];
+            expected.sort_by(|x, y| (&x.a, &x.b).cmp(&(&y.a, &y.b)));
+            assert_eq!(expected.len(), 5);
+            assert_eq!(repo.conflicts("project", None).await.unwrap(), expected);
+            let none = Vec::<Conflict>::new();
+            assert!(repo.conflicts("other", None).await.unwrap().is_empty());
+
+            // One task's pairs, by id or by slug.
+            let including = |task: &Task| -> Vec<Conflict> {
+                expected
+                    .iter()
+                    .filter(|pair| pair.a == task.id || pair.b == task.id)
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(
+                repo.conflicts("project", Some(&active.id)).await.unwrap(),
+                including(&active)
+            );
+            assert_eq!(
+                repo.conflicts("project", Some("task-ready")).await.unwrap(),
+                including(&ready)
+            );
+            assert_eq!(including(&active).len(), 3);
+            for closed in [&done, &dropped, &apart] {
+                assert_eq!(
+                    repo.conflicts("project", Some(&closed.id)).await.unwrap(),
+                    none
+                );
+            }
+            for task in ["zzzz", "task-foreign"] {
+                assert!(matches!(
+                    repo.conflicts("project", Some(task)).await,
+                    Err(TaskError::NotFound(_))
+                ));
+            }
+            assert!(matches!(
+                repo.conflicts("other", Some(&active.id)).await,
+                Err(TaskError::NotFound(_))
+            ));
+        });
+    }
+
+    /// Deleting a task takes its file edges with it; the file rows stay for
+    /// the tasks that still name them.
+    #[test]
+    fn deleting_a_task_removes_its_file_edges() {
+        scenario(async {
+            let (repo, db) = tasks().await;
+            let closed =
+                repo.create("project", "orch", new("Closed")).await.unwrap();
+            let kept = repo.create("project", "orch", new("Kept")).await.unwrap();
+            repo.set_files(
+                "project",
+                "orch",
+                &closed.id,
+                files(&["src/a.rs", "src/b.rs"]),
+            )
+            .await
+            .unwrap();
+            repo.set_files("project", "orch", &kept.id, files(&["src/a.rs"]))
+                .await
+                .unwrap();
+            assert_eq!(graph(&db).await, (2, 3));
+            db.query("UPDATE task SET status = 'done' WHERE short = $short")
+                .bind(json!({ "short": closed.id }))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            assert_eq!(
+                repo.delete("project", "orch", &closed.id, closed.version)
+                    .await
+                    .unwrap(),
+                closed.id
+            );
+            assert_eq!(graph(&db).await, (2, 1));
+            assert!(matches!(
+                repo.files("project", &closed.id).await,
+                Err(TaskError::NotFound(_))
+            ));
+            assert_eq!(
+                repo.files("project", &kept.id).await.unwrap().files,
+                ["src/a.rs"]
+            );
+            assert!(repo.conflicts("project", None).await.unwrap().is_empty());
         });
     }
 

@@ -1,4 +1,5 @@
--- Stored tasks, their append-only history, and directed links between tasks.
+-- Stored tasks, their append-only history, directed links between tasks, and
+-- the files each task plans to change.
 -- Applied with `surrealkit sync` from the repository root (docs/server.md);
 -- the server never changes the schema. All access goes through TaskRepo.
 --
@@ -61,7 +62,7 @@ DEFINE FIELD OVERWRITE task ON task_event TYPE record<task>;
 DEFINE FIELD OVERWRITE at ON task_event TYPE int;
 DEFINE FIELD OVERWRITE actor ON task_event TYPE string;
 DEFINE FIELD OVERWRITE kind ON task_event TYPE string
-	ASSERT $value INSIDE ['created', 'set', 'transition', 'draft-approved', 'scope', 'blocked', 'dropped', 'accepted', 'comment', 'report', 'review', 'approval', 'remark'];
+	ASSERT $value INSIDE ['created', 'set', 'transition', 'draft-approved', 'scope', 'blocked', 'dropped', 'accepted', 'comment', 'report', 'review', 'approval', 'remark', 'owner', 'overlap'];
 DEFINE FIELD OVERWRITE body ON task_event TYPE string
 	ASSERT string::len($value) <= 4000;
 DEFINE FIELD OVERWRITE data ON task_event TYPE option<object> FLEXIBLE;
@@ -74,3 +75,20 @@ DEFINE FIELD OVERWRITE kind ON task_link TYPE string
 	ASSERT $value INSIDE ['blocks', 'depends', 'relates', 'duplicates'];
 
 DEFINE INDEX OVERWRITE task_link_by_in_out_kind ON task_link FIELDS `in`, out, kind UNIQUE;
+
+-- The task → files graph. A `file` is one project-relative path of one
+-- project; a `touches` edge says the task plans to change it. The CLI derives
+-- the edges from the task's scope and replaces a task's edges on every sync,
+-- so they are a planning aid (`check` stays the guard against real changes).
+-- Two tasks whose edges meet on one file overlap.
+DEFINE TABLE OVERWRITE file SCHEMAFULL;
+
+DEFINE FIELD OVERWRITE project ON file TYPE string;
+DEFINE FIELD OVERWRITE path ON file TYPE string
+	ASSERT string::len($value) > 0 AND string::len($value) <= 1024;
+
+DEFINE INDEX OVERWRITE file_by_project_path ON file FIELDS project, path UNIQUE;
+
+DEFINE TABLE OVERWRITE touches TYPE RELATION IN task OUT file SCHEMAFULL;
+
+DEFINE INDEX OVERWRITE touches_by_in_out ON touches FIELDS `in`, out UNIQUE;

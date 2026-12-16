@@ -38,8 +38,8 @@ A unit (or a task) is an umbrella, not one handoff. Before dispatch, list its pa
   - **M:** two or three modules, or one new concept;
   - **L:** a new external system, a new layer, or more than three modules. **L is never dispatched: split it first.**
 - **One package, one fresh context.** A worker never carries a context from one package into the next.
-- **Independent packages run in parallel,** on different workers at the same time. Dispatch them all before you wait on any.
-- **Packages that touch the same crate** (or build unit) go to one worker, one after the other: in a shared working tree, one worker's half-done edit breaks the other's build. True parallel work needs different crates, or a git worktree per worker.
+- **Independent packages run in parallel,** on different workers at the same time. Dispatch them all before you wait on any. Pick them with `specdev task next`: it lists the ready tasks that can start together and why the others wait.
+- **Packages that touch the same crate** (or build unit) go to one worker, one after the other: in a shared working tree, one worker's half-done edit breaks the other's build. The same holds for a single file: every worker shares one working tree, and `specdev task conflicts` lists the pairs of open tasks that plan to change the same file. A start whose files overlap a task in progress is refused.
 - **Calibrate:** every report ends with turns, tokens (or context %) and minutes. At a checkpoint, compare them with the grades and note the result under the track's `## Learned`.
 
 ## Dispatch a package
@@ -47,28 +47,30 @@ A unit (or a task) is an umbrella, not one handoff. Before dispatch, list its pa
 1. **Write the whole brief yourself** (a scratch file helps). A fresh worker knows nothing; "read message m7k2a1" or "do task k7f3" is too little. Include:
    - its name and role for this package (`You are worker-1, role: implementer`), and "don't load the specdev skill";
    - the goal, and why it matters;
+   - the task id it works on, and the files it may edit;
    - what is already done and where (paths, functions, types), and the pattern to copy;
-   - the files it may edit, and what the other worker is editing right now;
+   - what the other worker is editing right now;
    - the numbered steps and the end state, including the tests to write;
    - the narrow checks;
-   - the don'ts (no commit, no specs, no task state commands, no builds in a copy of the tree);
+   - the don'ts (no commit, no specs, no task state commands, no builds in a copy of the tree); you start the task in the worker's name, so the worker never advances it;
    - how to report: `specdev msg send --as <name> --to orch --subject "<package> stuck" --kind question` when stuck, and `--subject "<package> done" --kind report` (at most 6 lines) when finished. Address another project's orchestrator with `--to orch@<slug>`; bare names stay local.
 
    A stored task's brief (`specdev task brief <id>`) can carry the goal and plan; the prompt still adds the files, checks and reporting.
 2. **Fresh context:** `herdr agent prompt <worker> "/new"`, then `herdr agent wait <worker> --until idle --until done --timeout 15000`.
-3. **Send the brief as the prompt:** `herdr agent prompt <worker> "$(cat <brief file>)"`.
-4. **Check the pane:** herdr may drop the pane's name with the first prompt after `/new`. Run `herdr agent list`; if the name is gone, `herdr agent rename <pane_id> <worker>`. For opencode, check that the footer says `Build ·`, not `Plan ·` (`herdr agent read <worker> --source visible`).
-5. **Wait per worker in the background:** a stuck worker reports and goes idle too, so one wait covers both.
+3. **Start the task in the worker's name.** `specdev task conflicts <id>` shows whether the task shares a file with another open task; a pair with one in progress means the start will be refused. Then run `specdev task advance <id> --as <worker>`: the start makes the worker the task's owner, so `specdev task next` and `specdev task list` show who holds what. One task per worker at a time; start its next one only when the last left in-progress. A refusal names the limit (`max_in_progress`) or the overlapping files: give the package to the worker who owns those files instead of forcing it. Pass `--overlap "<reason>"` only for edits that truly don't meet; the reason is logged on both tasks.
+4. **Send the brief as the prompt:** `herdr agent prompt <worker> "$(cat <brief file>)"`.
+5. **Check the pane:** herdr may drop the pane's name with the first prompt after `/new`. Run `herdr agent list`; if the name is gone, `herdr agent rename <pane_id> <worker>`. For opencode, check that the footer says `Build ·`, not `Plan ·` (`herdr agent read <worker> --source visible`).
+6. **Wait per worker in the background:** a stuck worker reports and goes idle too, so one wait covers both.
 
    ```sh
    herdr agent wait <worker> --until idle --until done --until blocked --timeout 3600000; specdev msg inbox --as orch
    ```
 
-6. **Read the report:** `specdev msg show <mid> --as orch`, then `git diff` of the named files. Read the screen (`herdr agent read <worker> --source recent-unwrapped --lines 30`) only when a worker went idle without a message.
-7. **Stuck:** answer with `specdev msg reply <mid> --as orch --kind answer`, or make the small blocking change yourself (for example a shared type in a crate the worker may not touch). Then prompt the worker to read the thread and go on with the same package.
-8. **Review, then run the full checks once per unit yourself.** Small leftovers (a flag, a log line, a measurement) you finish yourself rather than spending a worker's full context on them. Close finished threads (`specdev msg close <tid> --as orch`).
-9. **Keep both workers busy:** when one finishes early, pull forward the next package that stays clear of the other worker's crate instead of letting it idle.
-10. **Stop a worker:** `herdr agent send-keys <worker> esc` interrupts its turn. Check `git diff` for half-done edits before anyone else takes the work over.
+7. **Read the report:** `specdev msg show <mid> --as orch`, then `git diff` of the named files. Read the screen (`herdr agent read <worker> --source recent-unwrapped --lines 30`) only when a worker went idle without a message.
+8. **Stuck:** answer with `specdev msg reply <mid> --as orch --kind answer`, or make the small blocking change yourself (for example a shared type in a crate the worker may not touch). Then prompt the worker to read the thread and go on with the same package.
+9. **Review, then run the full checks once per unit yourself.** Small leftovers (a flag, a log line, a measurement) you finish yourself rather than spending a worker's full context on them. Close finished threads (`specdev msg close <tid> --as orch`).
+10. **Keep both workers busy:** when one finishes early, pull forward the next package instead of letting it idle. Ask `specdev task next` again: it leaves out what shares a file with the tasks still in progress, and what would pass `max_in_progress`.
+11. **Stop a worker:** `herdr agent send-keys <worker> esc` interrupts its turn. Check `git diff` for half-done edits before anyone else takes the work over.
 
 ## Context
 
@@ -107,3 +109,4 @@ Experiment on a scratch workspace, never on the live crew:
 - **A timeout or `agent_prompt_stalled`** doesn't prove the prompt was lost: read the screen before resending.
 - **`herdr agent read`** prints plain text, and fails with `agent_not_idle` while a full-screen agent works (`--source visible` still works).
 - **A worker edited outside its scope:** revert it, or widen the scope with the operator's agreement, before review.
+- **A refused start** (`2 tasks in progress; [pipeline] max_in_progress is 2` or `the task's files overlap tasks in progress: …`) is specdev keeping tasks apart, not an error to force through: wait for a task to finish, or give the package to the worker who owns those files.

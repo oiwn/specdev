@@ -116,6 +116,9 @@ enum Commands {
         /// Check only staged changes, as in a pre-commit hook
         #[arg(long)]
         staged: bool,
+        /// Guard changes with this task's scope and baseline alone (id or slug), instead of every active task's
+        #[arg(long, value_name = "ID")]
+        task: Option<String>,
     },
     /// List spec files
     List {
@@ -316,9 +319,11 @@ fn main() {
         }
         Commands::Scan => scan::run(Path::new(""), format),
         Commands::Status => status::run(Path::new(""), format),
-        Commands::Check { verbose, staged } => {
-            check::run(Path::new(""), staged, verbose, format)
-        }
+        Commands::Check {
+            verbose,
+            staged,
+            task,
+        } => check::run(Path::new(""), staged, verbose, task.as_deref(), format),
         Commands::Fmt { files, check } => {
             let root = Path::new("");
             let lock = if check {
@@ -478,6 +483,7 @@ mod tests {
             Commands::Check {
                 verbose: false,
                 staged: false,
+                task: None,
             }
         );
         assert_eq!(
@@ -485,6 +491,7 @@ mod tests {
             Commands::Check {
                 verbose: true,
                 staged: false,
+                task: None,
             }
         );
         assert_eq!(
@@ -492,8 +499,18 @@ mod tests {
             Commands::Check {
                 verbose: false,
                 staged: true,
+                task: None,
             }
         );
+        assert_eq!(
+            cli(&["check", "--task", "ship-task-cli"]).unwrap(),
+            Commands::Check {
+                verbose: false,
+                staged: false,
+                task: Some("ship-task-cli".into()),
+            }
+        );
+        assert!(cli(&["check", "--task"]).is_err(), "--task needs an id");
     }
 
     #[test]

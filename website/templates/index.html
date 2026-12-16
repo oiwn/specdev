@@ -23,12 +23,12 @@
   <section class="section shell" aria-labelledby="parts-title">
     <div class="section-head"><h2 id="parts-title">Features</h2></div>
     <div class="cards">
-      <article class="card"><h3>CLI</h3><p>One Rust binary to manage task state and history, and check and format specs from the command line.</p><a class="more" href="{{ get_url(path='@/docs/commands.md') }}">Command reference →</a></article>
-      <article class="card"><h3>TUI</h3><p>Browse specs, tracks, and stored tasks. Read the timeline, leave remarks, and approve drafts.</p><a class="more" href="{{ get_url(path='@/tui.md') }}">Terminal review →</a></article>
-      <article class="card"><h3>Agent skills</h3><p>Six bundled skills teach agents the workflow and their roles: <code>specdev</code>, <code>orchestrator</code>, <code>crew</code>, <code>workspace</code>, <code>decide</code>, and <code>code-health</code>.</p><a class="more" href="{{ get_url(path='@/docs/getting-started.md') }}">Set up your agents →</a></article>
-      <article class="card"><h3>Task store</h3><p>Tasks, their history, and agent mail live in a local SurrealDB database behind <code>specdev-server</code>, not in loose files.</p><a class="more" href="{{ get_url(path='@/docs/server.md') }}">Server setup →</a></article>
-      <article class="card"><h3><code>specdev-server</code></h3><p>The local server provides the task store, agent mail, and Rust code stats over a Unix socket. Its experimental <code>decide</code> command queries a hosted model for advisory probabilities.</p><a class="more" href="{{ get_url(path='@/docs/server.md') }}">Server setup →</a></article>
-      <article class="card"><h3>herdr workspace</h3><p>Agents run in <a href="https://herdr.dev">herdr</a>, a terminal multiplexer for agents. Bring up named agent panes, the TUI, and a shell from one <code>.ws.ron</code> file.</p><a class="more" href="{{ get_url(path='@/crew.md') }}">Crew setup →</a></article>
+      <article class="card"><span class="card-ribbon" aria-hidden="true">Rust</span><h3>CLI</h3><p>One Rust binary to manage task state and history, and check and format specs from the command line.</p><a class="more" href="{{ get_url(path='@/docs/commands.md') }}">Command reference →</a></article>
+      <article class="card"><span class="card-ribbon" aria-hidden="true">terminal</span><h3>TUI</h3><p>Browse specs, tracks, and stored tasks. Read the timeline, leave remarks, and approve drafts.</p><a class="more" href="{{ get_url(path='@/tui.md') }}">Terminal review →</a></article>
+      <article class="card"><span class="card-ribbon" aria-hidden="true">6 skills</span><h3>Agent skills</h3><p>Six bundled skills teach agents the workflow and their roles: <code>specdev</code>, <code>orchestrator</code>, <code>crew</code>, <code>workspace</code>, <code>decide</code>, and <code>code-health</code>.</p><a class="more" href="{{ get_url(path='@/docs/getting-started.md') }}">Set up your agents →</a></article>
+      <article class="card"><span class="card-ribbon" aria-hidden="true">embedded</span><h3>Task store</h3><p>Tasks, their history, and agent mail live in an embedded SurrealDB store inside <code>specdev-server</code>, not in loose files. No database to set up.</p><a class="more" href="{{ get_url(path='@/docs/server.md') }}">Server setup →</a></article>
+      <article class="card"><span class="card-ribbon" aria-hidden="true">local</span><h3><code>specdev-server</code></h3><p>The local server provides the task store, agent mail, and Rust code stats over a Unix socket. Its experimental <code>decide</code> command queries a hosted model for advisory probabilities.</p><a class="more" href="{{ get_url(path='@/docs/server.md') }}">Server setup →</a></article>
+      <article class="card"><span class="card-ribbon card-ribbon-pink" aria-hidden="true">optional</span><h3>herdr workspace</h3><p>Agents run in <a href="https://herdr.dev">herdr</a>, a terminal multiplexer for agents. Bring up named agent panes, the TUI, and a shell from one <code>.ws.ron</code> file.</p><a class="more" href="{{ get_url(path='@/crew.md') }}">Crew setup →</a></article>
     </div>
   </section>
 
@@ -53,6 +53,10 @@
       <li><a href="{{ get_url(path='@/workflow.md') }}#accept">approval</a><span>You accept the result.</span></li>
       <li><a href="{{ get_url(path='@/workflow.md') }}#accept">done</a><span>Summary lands in <code>CHANGELOG.md</code>.</span></li>
     </ol>
+    <aside class="research" aria-label="Related research">
+      <p class="research-kicker">Related research</p>
+      <p>Nguyen &amp; Nguyen, <a href="https://arxiv.org/abs/2608.20341"><cite>SDAD: Spec-Driven Agentic Development for the AI-Native SDLC</cite></a> (arXiv:2608.20341, 2026) describe the same pattern: specs as the authoritative input to agents, explicit gates, independent verification, and human sign-off. specdev is a working tool for that workflow.</p>
+    </aside>
   </section>
 
   <section class="section shell" aria-labelledby="crew-title">

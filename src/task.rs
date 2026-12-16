@@ -1,12 +1,16 @@
 //! `specdev task`: tasks stored by `specdev-server`. `show` renders one
 //! Markdown body; lists, events, and writes stay compact. JSON and TOON keep
 //! the server's records, and `show --field` prints only the requested values.
+//! `next` is computed here from the task list, so its structured output has
+//! a shape of its own.
 
 // Consumed by the TUI task browser; kept here beside the task client calls.
 mod body;
 #[allow(dead_code)]
 pub(crate) mod cache;
 mod diff;
+mod files;
+mod next;
 mod pipeline;
 
 use std::fmt;
@@ -172,6 +176,9 @@ pub enum TaskCommands {
         /// Target: draft, ready, approval, or an in-progress stage
         #[arg(long)]
         to: Option<String>,
+        /// Why this start may go ahead although the task's files overlap an in-progress task's; the reason goes on both timelines
+        #[arg(long, value_name = "REASON", allow_hyphen_values = true)]
+        overlap: Option<String>,
     },
     /// Block an open task until the human decides where it goes next
     Block {
@@ -254,6 +261,13 @@ pub enum TaskCommands {
         #[arg(long, value_name = "N")]
         last: Option<usize>,
     },
+    /// List pairs of open tasks that plan to change the same file
+    Conflicts {
+        /// Only the pairs that include this task (id or slug)
+        id: Option<String>,
+    },
+    /// Suggest which ready tasks can start together, and why the others wait
+    Next,
 }
 
 #[derive(Subcommand, Debug, PartialEq)]
@@ -362,7 +376,15 @@ pub fn run(
                 acceptance: String::new(),
             };
             let reply: Value = client.post(routes::TASKS, &request)?;
-            output::emit(&CreatedReport::new(reply)?, format)
+            let created = CreatedReport::new(reply)?;
+            // The new task's scope names the files it plans to change; the
+            // store learns them now so `conflicts` and `next` can see them.
+            if !created.task.scope.is_empty()
+                && let Some(warning) = files::sync_at(&client, &created.task)
+            {
+                warn(&warning);
+            }
+            output::emit(&created, format)
         }
         TaskCommands::Show { id, field } => {
             let path = routes::TASK.replace("{id}", &id);
@@ -514,9 +536,13 @@ pub fn run(
                 .map_err(|err| conflict_error(err, &id, version))?;
             output::emit(&SetReport::new(reply, id, fields)?, format)
         }
-        TaskCommands::Advance { id, to } => {
-            pipeline::advance(&client, &id, to.as_deref(), format)
-        }
+        TaskCommands::Advance { id, to, overlap } => pipeline::advance(
+            &client,
+            &id,
+            to.as_deref(),
+            overlap.as_deref(),
+            format,
+        ),
         TaskCommands::Block { id, reason } => {
             pipeline::block(&client, &id, &reason, format)
         }
@@ -568,7 +594,17 @@ pub fn run(
                 client.get(&routes::TASK_EVENTS.replace("{id}", &id))?;
             output::emit(&BriefReport::new(view, history, last), format)
         }
+        TaskCommands::Conflicts { id } => {
+            files::conflicts(&client, id.as_deref(), format)
+        }
+        TaskCommands::Next => next::next(&client, format),
     }
+}
+
+/// A problem that doesn't stop the command. It goes to stderr, so stdout
+/// stays parseable in every format.
+fn warn(message: &str) {
+    eprintln!("warning: {message}");
 }
 
 fn task_config() -> Result<Config, Error> {
@@ -1016,8 +1052,8 @@ fn task_header(task: &Task) -> String {
     if !task.labels.is_empty() {
         lines.push(format!("labels: {}", task.labels.join(", ")));
     }
-    if let Some(assignee) = &task.assignee {
-        lines.push(format!("assignee: {assignee}"));
+    if let Some(owner) = &task.assignee {
+        lines.push(format!("owner: {owner}"));
     }
     if !task.scope.is_empty() {
         lines.push(format!("scope: {}", task.scope.join(", ")));
@@ -1093,7 +1129,8 @@ fn field_value(task: &Value, field: &str) -> String {
     }
 }
 
-/// `list`: one line per task, or `no tasks`.
+/// `list`: one line per task, or `no tasks`. The owner column is the
+/// assignee: the agent that started the task, or `-` while there is none.
 #[derive(Serialize)]
 struct ListReport {
     #[serde(flatten)]
@@ -1121,9 +1158,10 @@ impl Report for ListReport {
             .iter()
             .map(|task| {
                 format!(
-                    "{}  {}  {}{}  {}  {}  {}",
+                    "{}  {}  {}  {}{}  {}  {}  {}",
                     task.id,
                     task.slug.as_deref().unwrap_or("-"),
+                    task.assignee.as_deref().unwrap_or("-"),
                     task.status,
                     approval_mark(task),
                     task.priority,
@@ -1621,7 +1659,7 @@ mod tests {
             ListReport::new(serde_json::to_value(&list).unwrap())
                 .unwrap()
                 .text(),
-            "k7f3  -  in-progress  p1  feature  Ship task commands"
+            "k7f3  -  worker-2  in-progress  p1  feature  Ship task commands"
         );
         assert_eq!(
             ListReport::new(serde_json::json!({"tasks": []}))
@@ -1655,7 +1693,7 @@ mod tests {
             "# Ship task commands\n\
              k7f3 · in-progress/implement · feature · p1 · version 3\n\
              labels: api, task-store\n\
-             assignee: worker-2\n\
+             owner: worker-2\n\
              scope: src/task.rs\n\n\
              ## Plan\n\n- [ ] Call the task routes.\n\n## Acceptance\n\n- [ ] The CLI tests pass.\n"
         );
@@ -1703,6 +1741,7 @@ mod tests {
         approved.stage = None;
         approved.version = 1;
         approved.approved = true;
+        approved.assignee = None;
         let view = TaskView {
             task: approved.clone(),
             links: vec![],
@@ -1731,15 +1770,16 @@ mod tests {
         fresh.approved = false;
         let mut started = task();
         started.approved = true;
+        // Only the started task has an owner: the agent that started it.
         let list = TaskList {
             tasks: vec![approved, fresh, started],
         };
         let report = ListReport::new(serde_json::to_value(&list).unwrap()).unwrap();
         assert_eq!(
             report.text(),
-            "a1b2  add-search-filters  draft · approved  p1  feature  Add search filters\n\
-             c3d4  -  draft  p1  feature  Add search filters\n\
-             k7f3  -  in-progress  p1  feature  Ship task commands"
+            "a1b2  add-search-filters  -  draft · approved  p1  feature  Add search filters\n\
+             c3d4  -  -  draft  p1  feature  Add search filters\n\
+             k7f3  -  worker-2  in-progress  p1  feature  Ship task commands"
         );
         assert_eq!(
             serde_json::from_str::<Value>(

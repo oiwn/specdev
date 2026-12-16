@@ -21,6 +21,8 @@ optional_sections = ["Summary", "Manual checks", "Context", "Findings", "Review"
 [pipeline]
 # Failed verifies (verify → fix) before a task is blocked; revisions don't count.
 max_attempts = 3
+# Tasks of one project that may be in progress at once; 0 = unlimited.
+max_in_progress = 0
 
 [acceptance]
 # Acceptance items every task gets, e.g. ["cargo test"]. specdev never runs them.
@@ -306,6 +308,8 @@ pub struct TaskDef {
 #[serde(default, deny_unknown_fields)]
 pub struct Pipeline {
     pub max_attempts: u32,
+    /// Tasks of one project that may be in progress at once; 0 = unlimited.
+    pub max_in_progress: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -406,7 +410,10 @@ impl Default for TaskDef {
 
 impl Default for Pipeline {
     fn default() -> Self {
-        Self { max_attempts: 3 }
+        Self {
+            max_attempts: 3,
+            max_in_progress: 0,
+        }
     }
 }
 
@@ -504,8 +511,31 @@ mod tests {
     fn missing_keys_fall_back_to_defaults() {
         let c = Config::parse("[pipeline]\nmax_attempts = 5\n").unwrap();
         assert_eq!(c.pipeline.max_attempts, 5);
+        assert_eq!(c.pipeline.max_in_progress, 0, "0 = unlimited");
         assert_eq!(c.task, TaskDef::default());
         assert_eq!(c.quality, Quality::default());
+    }
+
+    #[test]
+    fn in_progress_limit_defaults_to_unlimited_and_is_a_setting() {
+        assert_eq!(Config::default().pipeline.max_in_progress, 0);
+        assert_eq!(Pipeline::default().max_in_progress, 0);
+        let c = Config::parse("[pipeline]\nmax_in_progress = 2\n").unwrap();
+        assert_eq!(c.pipeline.max_in_progress, 2);
+        assert_eq!(
+            c.pipeline.max_attempts, 3,
+            "the other key keeps its default"
+        );
+        // A limit of one is the old single-task rule; zero is the default.
+        assert_eq!(
+            Config::parse("[pipeline]\nmax_in_progress = 1\n")
+                .unwrap()
+                .pipeline
+                .max_in_progress,
+            1
+        );
+        assert!(Config::parse("[pipeline]\nmax_in_progress = -1\n").is_err());
+        assert!(Config::parse("[pipeline]\nmax_in_progress = 1.5\n").is_err());
     }
 
     #[test]

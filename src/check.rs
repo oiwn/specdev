@@ -24,6 +24,7 @@ pub fn run(
     root: &Path,
     staged: bool,
     verbose: bool,
+    task: Option<&str>,
     format: Format,
 ) -> Result<(), Error> {
     if !root.join("specs").is_dir() {
@@ -37,7 +38,10 @@ pub fn run(
     // A missing server or failing store skips only those rules.
     let mut diagnostics = match task::load_tasks() {
         Ok(tasks) => {
-            let mut stored = scope_check(&tasks, &config, root, staged);
+            let mut stored = match task {
+                Some(id) => named_scope_check(&tasks, id, &config, root, staged)?,
+                None => scope_check(&tasks, &config, root, staged),
+            };
             stored.extend(ctx_task_refs(root, &tasks)?);
             stored.extend(stored_remark_diagnostics(&tasks));
             stored
@@ -89,9 +93,11 @@ pub fn run(
     }
 }
 
-/// Changed files against the in-progress task, or against every task in
-/// approval when none is in progress. The server permits only one in-progress
-/// task per project. With no task in either position there is nothing to guard.
+/// Changed files against the tasks that own them: every task in progress or,
+/// when none is, every task in approval. Several tasks can be in progress at
+/// once; a path is fine when it is in the scope of any one of them, and a
+/// path in none is reported against all of them. With no task in either
+/// position there is nothing to guard.
 fn scope_check(
     tasks: &[Task],
     config: &Config,
@@ -106,13 +112,50 @@ fn scope_check(
         tasks
             .iter()
             .filter(|task| task.status == Status::Approval)
-            .collect::<Vec<_>>()
+            .collect()
     } else {
         in_progress
     };
-    let Some(first) = owners.first() else {
+    guard(owners, tasks, config, root, staged)
+}
+
+/// `check --task <id>`: the same rule with the named task (id or slug) as
+/// the only owner, whatever its status.
+fn named_scope_check(
+    tasks: &[Task],
+    id: &str,
+    config: &Config,
+    root: &Path,
+    staged: bool,
+) -> Result<Vec<Diagnostic>, Error> {
+    let owner = owner(tasks, id)?;
+    Ok(guard(vec![owner], tasks, config, root, staged))
+}
+
+/// The task `id` (a short id or a slug) names.
+fn owner<'a>(tasks: &'a [Task], id: &str) -> Result<&'a Task, Error> {
+    tasks
+        .iter()
+        .find(|task| task.id == id || task.slug.as_deref() == Some(id))
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "no task `{id}` in the store; --task takes a task id or slug"
+            ))
+        })
+}
+
+/// Report each changed path that no owner accounts for: its baseline, its
+/// scope, a path specdev owns, or one the project always allows.
+fn guard(
+    owners: Vec<&Task>,
+    tasks: &[Task],
+    config: &Config,
+    root: &Path,
+    staged: bool,
+) -> Vec<Diagnostic> {
+    if owners.is_empty() {
         return Vec::new();
-    };
+    }
     match vcs::changed_files(root, staged) {
         vcs::Changes::Files(changed) => {
             let others: Vec<&Task> = tasks
@@ -123,7 +166,6 @@ fn scope_check(
                 })
                 .collect();
             scope_violations(
-                first,
                 &owners,
                 root,
                 &changed,
@@ -132,7 +174,7 @@ fn scope_check(
             )
         }
         vcs::Changes::Unavailable(reason) => vec![Diagnostic::warning(
-            task_label(first),
+            tasks_label(&owners),
             None,
             "scope-skipped",
             format!("scope check skipped: {reason}"),
@@ -140,11 +182,10 @@ fn scope_check(
     }
 }
 
-/// Paths no active owner covers, after removing every owner's baseline and the
-/// paths specdev owns or the project always allows. A path covered by another
-/// open task names that task so the change can be moved to its proper owner.
+/// A path no owner covers. A path another open task covers names that task
+/// so the change can be moved to its proper owner; with several owners the
+/// message lists them all, since any of them could take the path.
 fn scope_violations(
-    first: &Task,
     owners: &[&Task],
     root: &Path,
     changed: &[String],
@@ -172,21 +213,47 @@ fn scope_violations(
             } else {
                 format!("; in scope of {}", covered.join(", "))
             };
+            let [owner] = owners else {
+                let listed = owners
+                    .iter()
+                    .map(|owner| format!("`{}`", owner.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Diagnostic::warning(
+                    root.join(path),
+                    None,
+                    "out-of-scope",
+                    format!(
+                        "changed but not in the scope of any active task ({listed}){owner_note}; if one of them needs it: `specdev task scope <id> add {path} --reason \"...\"`"
+                    ),
+                );
+            };
             Diagnostic::warning(
                 root.join(path),
                 None,
                 "out-of-scope",
                 format!(
                     "changed but not in the scope of `{}`{owner_note}; if the task needs it: `specdev task scope {} add {path} --reason \"...\"`",
-                    first.id, first.id
+                    owner.id, owner.id
                 ),
             )
         })
         .collect()
 }
 
+/// The label of a diagnostic about one stored task.
 fn task_label(task: &Task) -> PathBuf {
     PathBuf::from(format!("task {}", task.id))
+}
+
+/// The label of a diagnostic about several stored tasks.
+fn tasks_label(tasks: &[&Task]) -> PathBuf {
+    let ids = tasks
+        .iter()
+        .map(|task| task.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    PathBuf::from(format!("task {ids}"))
 }
 
 /// Open remarks in open stored bodies, using the synthetic task label rather
@@ -404,7 +471,6 @@ mod tests {
         ]
         .map(String::from);
         let diagnostics = scope_violations(
-            &active,
             &[&active],
             Path::new(""),
             &changed,
@@ -422,10 +488,100 @@ mod tests {
                 .message
                 .contains("in scope of `a2b3` (draft)")
         );
+        assert_eq!(
+            diagnostics[0].message,
+            "changed but not in the scope of `k7f3`; if the task needs it: `specdev task scope k7f3 add src/stray.rs --reason \"...\"`"
+        );
+    }
+
+    /// Two tasks in progress: a path in either scope is fine, and a path in
+    /// neither is reported against both, not just the first.
+    #[test]
+    fn several_tasks_in_progress_own_their_paths_together() {
+        let first = stored_task("a100", "in-progress", &["src/search.rs"], "", &[]);
+        let second = stored_task(
+            "b200",
+            "in-progress",
+            &["src/footer.rs", "docs/ui"],
+            "",
+            &[],
+        );
+        let other = stored_task("c300", "ready", &["docs/new.md"], "", &[]);
+        let changed = [
+            "src/search.rs",
+            "src/footer.rs",
+            "docs/ui/x.md",
+            "src/stray.rs",
+            "docs/new.md",
+        ]
+        .map(String::from);
+        let diagnostics = scope_violations(
+            &[&first, &second],
+            Path::new(""),
+            &changed,
+            &[],
+            &[&other],
+        );
+        let files: Vec<String> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.file.display().to_string())
+            .collect();
+        assert_eq!(files, ["src/stray.rs", "docs/new.md"]);
+        assert_eq!(
+            diagnostics[0].message,
+            "changed but not in the scope of any active task (`a100`, `b200`); if one of them needs it: `specdev task scope <id> add src/stray.rs --reason \"...\"`"
+        );
+        assert!(
+            diagnostics[1]
+                .message
+                .contains("; in scope of `c300` (ready); "),
+            "{}",
+            diagnostics[1].message
+        );
+        assert_eq!(
+            tasks_label(&[&first, &second]).display().to_string(),
+            "task a100, b200"
+        );
+    }
+
+    /// `--task` guards with that task alone, whatever its status, and a task
+    /// that isn't there is a usage error rather than a silent pass.
+    #[test]
+    fn a_named_task_is_the_only_owner() {
+        let active = stored_task("a100", "in-progress", &["src/owned.rs"], "", &[]);
+        let mut ready = stored_task("b200", "ready", &["src/ready.rs"], "", &[]);
+        ready.slug = Some("ship-ready".into());
+        let tasks = [active, ready];
+
+        // The in-progress task's own scope doesn't count for another task.
+        let changed = ["src/owned.rs", "src/ready.rs"].map(String::from);
+        let diagnostics = scope_violations(
+            &[&tasks[1]],
+            Path::new(""),
+            &changed,
+            &[],
+            &[&tasks[0]],
+        );
+        let files: Vec<String> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.file.display().to_string())
+            .collect();
+        assert_eq!(files, ["src/owned.rs"]);
         assert!(
             diagnostics[0]
                 .message
-                .contains("task scope k7f3 add src/stray.rs")
+                .contains("in scope of `a100` (in-progress)"),
+            "{}",
+            diagnostics[0].message
+        );
+
+        // Both the id and the slug name the task.
+        assert_eq!(owner(&tasks, "b200").unwrap().id, "b200");
+        assert_eq!(owner(&tasks, "ship-ready").unwrap().id, "b200");
+        let error = owner(&tasks, "zz99").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "no task `zz99` in the store; --task takes a task id or slug"
         );
     }
 

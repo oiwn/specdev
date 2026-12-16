@@ -75,5 +75,11 @@ Design for the Zola site in `website/` (draft 2026-12-14; work in the stored tas
 
 ## Open
 
-- The final headline and lead wording (operator).
+- The final headline and lead wording (operator). Candidates besides the current "Specs your agents follow. Tasks you approve." (2026-12-16):
+  ^^^ all headlines not sound let's keep current one
+  1. "Your agents write the code. You keep the plan."
+  2. "Spec first. Agents build. You sign off."
+  3. "Agentic coding with a paper trail."
+  4. "Plans in your repo. Agents on the hook."
+  5. "Let agents run. Keep the specs, the gates and the last word."
 - Whether the home hero shows the TUI demo or a still frame on phone width.

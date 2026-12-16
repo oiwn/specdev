@@ -118,6 +118,8 @@ async fn export_project(
     project: &Project,
 ) -> Result<ProjectExport, TransferError> {
     let slug = project.slug.as_str();
+    // `file` and `touches` are left out on purpose: the CLI derives them
+    // from the tasks' scope and syncs them again before anything reads.
     let sql = concat!(
         "SELECT record::id(id) AS `key`, short AS id, project, slug, title, kind, status, \
          stage, priority, risk, grade, labels, assignee, parent, source, scope, body, \
@@ -1230,6 +1232,120 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// How many records `table` holds.
+    async fn count(db: &Surreal<Any>, table: &str) -> u64 {
+        let mut response = db
+            .query(format!("SELECT count() FROM {table} GROUP ALL"))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let rows: Vec<Value> = response.take(0).unwrap();
+        rows.first()
+            .and_then(|row| row["count"].as_u64())
+            .unwrap_or(0)
+    }
+
+    /// The task → files graph is derived from scope, so a backup leaves it
+    /// out: a restored project has no edges until the CLI syncs again, and
+    /// importing once more over the same rows leaves what was rebuilt.
+    #[test]
+    fn a_round_trip_leaves_the_file_graph_out_until_the_next_sync() {
+        scenario(async {
+            let (source_db, source) = store().await;
+            seed(&source_db, "alpha-one").await;
+            let files = vec!["src/lib.rs".into(), "src/main.rs".into()];
+            SurrealTasks::on(source_db.clone())
+                .set_files("alpha-one", "orch", "first-task", files.clone())
+                .await
+                .unwrap();
+            SurrealTasks::on(source_db.clone())
+                .set_files(
+                    "alpha-one",
+                    "orch",
+                    "second-task",
+                    vec!["src/lib.rs".into()],
+                )
+                .await
+                .unwrap();
+            let backup = export_store(&source, None).await.unwrap();
+            assert_eq!(backup.projects[0].counts().task, 2);
+            let document = serde_json::to_string(&backup).unwrap();
+            assert!(
+                !document.contains("src/lib.rs"),
+                "the graph is not in the backup: {document}"
+            );
+
+            let (target_db, target) = store().await;
+            import_store(&target, &request(backup.clone(), false, false))
+                .await
+                .unwrap();
+            assert_eq!(export_store(&target, None).await.unwrap(), backup);
+            assert_eq!(
+                (
+                    count(&target_db, "file").await,
+                    count(&target_db, "touches").await
+                ),
+                (0, 0)
+            );
+            let restored = SurrealTasks::on(target_db.clone());
+            assert_eq!(
+                restored
+                    .files("alpha-one", "first-task")
+                    .await
+                    .unwrap()
+                    .files,
+                Vec::<String>::new()
+            );
+            assert!(
+                restored
+                    .conflicts("alpha-one", None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // The next sync rebuilds it, and a replace over the same rows
+            // does not undo that.
+            restored
+                .set_files("alpha-one", "orch", "first-task", files.clone())
+                .await
+                .unwrap();
+            restored
+                .set_files(
+                    "alpha-one",
+                    "orch",
+                    "second-task",
+                    vec!["src/lib.rs".into()],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                restored
+                    .files("alpha-one", "first-task")
+                    .await
+                    .unwrap()
+                    .files,
+                files
+            );
+            assert_eq!(
+                restored.conflicts("alpha-one", None).await.unwrap().len(),
+                1
+            );
+            import_store(&target, &request(backup, false, true))
+                .await
+                .unwrap();
+            assert_eq!(
+                restored
+                    .files("alpha-one", "first-task")
+                    .await
+                    .unwrap()
+                    .files,
+                files
+            );
+        });
     }
 
     #[test]

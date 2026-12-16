@@ -2,6 +2,23 @@
 
 What the operator can do in the TUI, written as stories: the situation, the keys, what happens. Layout, the key reference and the rules live in `specs/tui.md`; this file is the walk-through. Keep it in step with the key handlers (`src/tui/files.rs`, `src/tui/view.rs`, `src/tui/app.rs`) and the help popup (`src/tui/help.rs`): a new key gets a story here. Stories marked **planned** aren't built yet.
 
+## 0. Task workflow: when it's my move
+
+Two different things are both called "approval", and that's what makes it confusing:
+
+- **Approve the plan** (draft approval): the `approved` mark on a draft, set with `a` in the TUI or `specdev task approve <id>`. Without it no agent can move the draft to `ready`. It covers the body I read; open `^^^` remarks block it.
+- **Accept the result** (the `approval` status, magenta): the agent has finished implement, verify and review. I run the Manual checks and say yes; the agent runs `task done`, which refuses while a Manual check is unticked.
+
+Everything else is the agent's move. The task header's "waits for" line says whose move it is.
+
+1. **No task at all.** A small fix, a spec edit, a `^^^` remark: the agent just does it, without a task and without an approval. Nothing waits on me except reading the diff.
+2. **An agent drafts a task.** It appears gray (`draft`) and waits for me. I read the Plan, scope and Acceptance, and leave `^^^` remarks; the agent answers with `&&&` and edits. When I'm happy: `a`, `y`. The row reads `draft · approved`.
+3. **Approved, but still a draft.** `draft · approved` is the agent's move, not mine: it compresses the resolved remarks into the plan and advances the task to `ready` (blue). If it sits there, tell the agent to pick it up.
+4. **The agent builds it.** `ready → in progress`: implement, then verify (Acceptance boxes ticked with evidence), then review (`## Review` written). A failed verify or requested changes loop through `fix`. I'm not involved; I can read the timeline.
+5. **The result waits for me.** The task turns magenta, "waits for your acceptance". I read the Summary and the Review, run the Manual checks and tick them (Space), then tell the agent to finish; `task done` closes the task and the Summary goes into `CHANGELOG.md`. If something's wrong, I say so and the agent moves the task back to fix.
+6. **Stuck or not wanted.** A blocked task is red and says why; it goes back once the blocker is gone. A task nobody wants is dropped. Done and dropped tasks can be deleted with `d` (section 6).
+7. **Several at once** (**planned**, task kql5). Several tasks can be in progress; starting one makes the agent its owner, and a start whose files overlap another in-progress task is refused unless the agent gives a reason. Each task still has the same two approvals of mine.
+
 ## 1. Start and orient
 
 1. **Open the project.** Run `specdev tui` in the project. The files pane (left) lists `tracks`, `tasks` and `specs`; the view (right) previews the entry under the cursor; the status bar at the bottom shows the hint line for the current mode and any notice.

@@ -40,7 +40,7 @@ pub fn check_move(
     if from.0 == Status::Draft && to.0 == Status::Ready {
         if !draft_approved {
             return Err(GateError::new(
-                "task is not approved; the human approves it in `specdev tui` (`A`), or says so and you run `specdev task approve <id>`",
+                "task is not approved; the human approves it in `specdev tui` (`a`), or says so and you run `specdev task approve <id>`",
             ));
         }
         let open = scan::count_markers(body).0;

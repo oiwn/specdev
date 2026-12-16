@@ -1133,7 +1133,7 @@ fn opening_a_stored_task_shows_its_view_and_refreshes_from_the_worker() {
         "k7f3 · Show stored tasks",
         "k7f3 · show-stored-tasks · in-progress/implement · feature · p1 · v3",
         "in progress (implement)",
-        "assignee: worker-2",
+        "owner: worker-2",
         "labels: api, task-store",
         "plan: 0/2 · acceptance: 0/1",
         "[ ] one",
@@ -1146,6 +1146,10 @@ fn opening_a_stored_task_shows_its_view_and_refreshes_from_the_worker() {
     assert!(
         !screen.contains("kind: feature"),
         "the old field dump is gone"
+    );
+    assert!(
+        !screen.contains("assignee:"),
+        "the owner is named as `task show` names it:\n{screen}"
     );
     assert!(
         !screen.contains("cached item"),

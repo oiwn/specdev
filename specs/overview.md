@@ -4,6 +4,19 @@ specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspe
 
 Related work: Nguyen & Nguyen, *SDAD: Spec-Driven Agentic Development for the AI-Native SDLC* (arXiv:2608.20341, 2026) is independent academic work that reaches the same conclusions: discipline moves upstream into precise specs, explicit gates, verification separate from synthesis, and human sign-off. It is a position paper (illustrative numbers, no experiment), so cite it as related work, not as evidence. Ideas from it specdev doesn't have yet: verifier agents independent of the implementer (ideally another model family), and per-task provenance (spec revision, model, agent, gate outcomes).
 
+## Core idea (operator, 2026-12-16)
+
+1. **Specs and tracks live in the repo.** The operator writes specifications that describe how each part of the system should work. Tracks are large units of work, worked through unit by unit.
+2. **The task is the core unit.** Tasks are not files in the repo: they are created and kept in the database (specdev-server), and agents and the operator change them through the CLI and the TUI.
+3. **The task lifecycle:**
+   1. **Draft.** An agent turns a note, an idea or other operator input into a task.
+   2. **Review the plan.** The operator reads the draft and leaves `^^^` remarks; the agent answers with `&&&` and edits the task.
+   3. **Approve the plan.** Once every remark is settled, the operator presses `a`. This is a gate: no open remark may be left. From then on, agents can pick up the task.
+   4. **Build.** An agent implements the task, then verifies it.
+   5. **Review.** The orchestrator reviews the work (to be defined in the orchestrator skill).
+   6. **Approve the result.** The operator presses `a` again, or an agent approves the result when the operator asked it to.
+   7. **Done.** The task is closed. A done task can later be deleted with `d`.
+
 ## Architecture
 
 - `src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `tui`, `skill`, `task`, `track`, with the `service` feature `service`, `stats`, `decide`, and with the `herdr` feature `ws`; global `--format text|json|toon`; crate-level `Error`.

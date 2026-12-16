@@ -33,7 +33,7 @@
           <dl class="stage-facts">
             <div><dt>You</dt><dd>Nothing to do.</dd></div>
             <div><dt>Agent</dt><dd>Start the task with <code>specdev task advance &lt;id&gt;</code>.</dd></div>
-            <div><dt>specdev checks</dt><dd>No other task may be in progress.</dd></div>
+            <div><dt>specdev checks</dt><dd>The start claims the task for the agent. It is refused when the task's files overlap a task in progress, unless the agent gives a reason with <code>--overlap</code>. An optional limit, <code>[pipeline] max_in_progress</code>, caps how many run at once.</dd></div>
           </dl>
         </li>
         <li class="stage-group">
@@ -132,7 +132,7 @@ scope: src/search.rs
         <p class="doc-links"><a href="{{ commands }}#tui">TUI commands and keys</a></p>
 
         <h2 id="implement">Implement, verify, and review</h2>
-        <p>One task can be <code>in-progress</code> at a time. The agent implements the plan, ticks the Plan items, runs the Acceptance commands, and ticks only the checks that passed. Each step has a gate: every Plan item ticked before <code>verify</code>, every Acceptance item before <code>review</code>, and a written <code>## Review</code> before <code>approval</code>. Failures and review findings go to <code>fix</code>, then back to verify.</p>
+        <p>Several tasks can be <code>in-progress</code> at once when their files don't overlap; <code>specdev task next</code> suggests which ready tasks can start together. The agent implements the plan, ticks the Plan items, runs the Acceptance commands, and ticks only the checks that passed. Each step has a gate: every Plan item ticked before <code>verify</code>, every Acceptance item before <code>review</code>, and a written <code>## Review</code> before <code>approval</code>. Failures and review findings go to <code>fix</code>, then back to verify.</p>
         <p>A real obstacle can <code>block</code> a task; <code>drop</code> closes one that will not be done. Both take a reason. <code>specdev task log &lt;id&gt;</code> shows who changed what.</p>
 <pre><code>$ specdev task log k3f9
 09:12 orch edited Plan (+6 −2 lines)

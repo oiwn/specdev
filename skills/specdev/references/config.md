@@ -24,14 +24,17 @@ Removed and rejected: `[task] extra_fields`, `[task] explicit_only`, `[quality.t
 
 A task's `grade` is free text with no configured limits; no grade names or per-grade size tables are defined.
 
-## `[pipeline]` — repair budget
+## `[pipeline]` — repair budget and parallel work
 
 ```toml
 [pipeline]
 max_attempts = 3
+max_in_progress = 0
 ```
 
 **`max_attempts`** caps failed verifies: each `verify → fix` move counts, and past the cap the server blocks the task instead of looping. Revisions (review notes, user feedback) never count — new or changed work is not a failure.
+
+**`max_in_progress`** caps how many tasks of one project may be in progress at once. `0` (the default) is unlimited: parallel work is kept apart by the files each task's scope covers, not by a single slot. `1` restores one task at a time. A start (ready → in-progress) past the cap is refused with `2 tasks in progress; [pipeline] max_in_progress is 2 (0 = unlimited)`; tasks in approval never count, and a reason for a file overlap (`task advance --overlap`) is no way past it. The value is a whole number from 0 up; anything else is a config error.
 
 ## `[acceptance]` — pre-filled checks
 
@@ -123,3 +126,4 @@ selection = "#ffd75f"
 - **Repo-wide Acceptance:** put the exact hook and CI commands in `[acceptance] default` so every new task starts with them.
 - **Local Markdown discipline:** set `[quality] forbid_tables = true`, or tune one file kind's line and word limits.
 - **Minimal repo:** no file at all — every default applies; add the file only when a default is wrong for this project.
+- **One task at a time:** set `[pipeline] max_in_progress = 1`; a second start is then refused until the first task leaves in-progress.
