@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}{{ page.title }} — specdev{% endblock title %}
+{% block description %}{{ page.description }}{% endblock description %}
+{% block canonical %}<link rel="canonical" href="{{ page.permalink | safe }}">{% endblock canonical %}
+{% block content %}
+{% set guides = get_section(path="docs/_index.md") %}
+<main id="main" class="shell docs-layout">
+  <aside class="docs-sidebar">
+    <details open><summary>Documentation</summary><nav aria-label="Documentation">
+      <a href="{{ guides.permalink | safe }}">Overview</a>
+      {% for guide in guides.pages %}<a href="{{ guide.permalink | safe }}" {% if guide.path == page.path %}aria-current="page"{% endif %}>{{ guide.title }}</a>{% endfor %}
+    </nav></details>
+    <a class="sidebar-source" href="{{ config.extra.repository }}/blob/main/docs/{{ page.extra.source }}">View source on GitHub</a>
+  </aside>
+  <article class="doc-article">
+    <p class="eyebrow">Docs / {{ page.title }}</p>
+    <div class="prose">{{ page.content
+      | replace(from=page.permalink ~ 'server.md', to=config.base_url ~ 'docs/server/')
+      | replace(from=page.permalink ~ 'commands.md', to=config.base_url ~ 'docs/commands/')
+      | replace(from=page.permalink ~ 'configuration.md', to=config.base_url ~ 'docs/configuration/')
+      | replace(from='href="../skills/specdev/SKILL.md', to='href="https://github.com/oiwn/specdev/blob/main/skills/specdev/SKILL.md')
+      | replace(from='href="../skills/specdev/references/config.md', to='href="https://github.com/oiwn/specdev/blob/main/skills/specdev/references/config.md')
+      | replace(from='href="../skills/specdev/references/cli.md', to='href="https://github.com/oiwn/specdev/blob/main/skills/specdev/references/cli.md')
+      | safe }}</div>
+    <div class="doc-bottom"><a href="{{ guides.permalink | safe }}">← All guides</a><a href="{{ config.extra.repository }}/edit/main/docs/{{ page.extra.source }}">Edit this page on GitHub</a></div>
+  </article>
+  <aside class="docs-toc" aria-label="On this page"><p class="eyebrow">On this page</p><nav>{% for heading in page.toc %}{% for child in heading.children %}<a href="#{{ child.id }}">{{ child.title }}</a>{% endfor %}{% endfor %}</nav></aside>
+</main>
+{% endblock content %}

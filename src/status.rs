@@ -55,13 +55,16 @@ pub fn run(root: &Path, format: Format) -> Result<(), Error> {
         });
     }
 
-    let mut extra: Vec<String> = Vec::new();
-    for entry in fs::read_dir(&specs_dir)? {
-        let fname = entry?.file_name().to_string_lossy().to_string();
-        if fname.ends_with(".md") && !CORE_FILES.contains(&fname.as_str()) {
-            extra.push(fname);
-        }
-    }
+    let mut extra: Vec<String> = crate::fmt::markdown_files(&specs_dir)?
+        .iter()
+        .map(|path| {
+            path.strip_prefix(&specs_dir)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
+        .filter(|name| !CORE_FILES.contains(&name.as_str()))
+        .collect();
     extra.sort();
     for name in extra {
         let content = fs::read_to_string(specs_dir.join(&name))?;
@@ -76,6 +79,8 @@ pub fn run(root: &Path, format: Format) -> Result<(), Error> {
         });
     }
 
+    report.tracks = crate::track::cmd::summaries(root)?;
+    report.server = Some(crate::service::presence());
     report.warnings = spec_diagnostics(root)?;
     output::emit(&report, format)
 }
@@ -178,6 +183,11 @@ fn root_file_diagnostics(root: &Path) -> Vec<Diagnostic> {
 struct StatusReport {
     core: Vec<CoreFile>,
     extra: Vec<ExtraFile>,
+    /// Open tracks in `specs/tracks/`.
+    tracks: Vec<crate::track::cmd::TrackSummary>,
+    /// Whether specdev-server answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<crate::service::Presence>,
     open: usize,
     resolved: usize,
     warnings: Vec<Diagnostic>,
@@ -249,10 +259,19 @@ impl Report for StatusReport {
                 }
             }
         }
+        if !self.tracks.is_empty() {
+            out.push("\nTracks:".to_string());
+            for track in &self.tracks {
+                out.push(format!("  {}", track.line()));
+            }
+        }
         out.push(format!(
             "\nMarkers: {} open, {} resolved",
             self.open, self.resolved
         ));
+        if let Some(server) = &self.server {
+            out.push(format!("Server: {}", server.line()));
+        }
         if !self.warnings.is_empty() {
             out.push("\nWarnings:".to_string());
             for w in &self.warnings {
@@ -264,7 +283,7 @@ impl Report for StatusReport {
     }
 }
 
-/// Count Markdown task checkboxes, ignoring code blocks. Returns (checked, total).
+/// Count Markdown checkboxes, ignoring code blocks. Returns (checked, total).
 pub fn count_checkboxes(content: &str) -> (usize, usize) {
     md::outline(content).checkbox_counts()
 }

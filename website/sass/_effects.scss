@@ -1,0 +1,46 @@
+body {
+  isolation: isolate;
+  overflow-x: clip;
+}
+
+.backdrop {
+  position: fixed;
+  z-index: -1;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.backdrop-grid, .backdrop-voronoi, .backdrop-grain { position: absolute; inset: 0; }
+.backdrop-grid {
+  background: radial-gradient(circle, var(--backdrop-dot) 1px, transparent 1.5px) 0 0 / 24px 24px;
+}
+.backdrop-voronoi {
+  background: url("textures/voronoi.svg") 0 0 / 640px repeat;
+  opacity: .075;
+  mix-blend-mode: screen;
+  mask-image: radial-gradient(ellipse 52% 58% at 88% 16%, #000 0%, rgba(0, 0, 0, .55) 45%, transparent 78%);
+  -webkit-mask-image: radial-gradient(ellipse 52% 58% at 88% 16%, #000 0%, rgba(0, 0, 0, .55) 45%, transparent 78%);
+}
+.backdrop-grain {
+  background: url("textures/grain.svg") repeat;
+  opacity: var(--texture-opacity);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .backdrop-voronoi {
+    animation: voronoi-pulse 16s ease-in-out infinite alternate;
+  }
+
+  @keyframes voronoi-pulse {
+    from { opacity: .05; }
+    to { opacity: .1; }
+  }
+}
+
+@media (max-width: 48rem) {
+  .backdrop-voronoi {
+    mask-image: radial-gradient(ellipse 80% 42% at 50% 14%, #000 0%, rgba(0, 0, 0, .5) 45%, transparent 78%);
+    -webkit-mask-image: radial-gradient(ellipse 80% 42% at 50% 14%, #000 0%, rgba(0, 0, 0, .5) 45%, transparent 78%);
+  }
+}

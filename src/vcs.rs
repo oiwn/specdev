@@ -18,10 +18,8 @@ pub enum Changes {
 /// Files changed in the working tree (vs `HEAD`, plus untracked files), or
 /// only the staged ones.
 pub fn changed_files(root: &Path, staged: bool) -> Changes {
-    match git(root, &["rev-parse", "--is-inside-work-tree"]) {
-        Ok(out) if out.trim() == "true" => {}
-        Ok(_) => return Changes::Unavailable("not inside a git work tree".into()),
-        Err(reason) => return Changes::Unavailable(reason),
+    if let Err(reason) = in_work_tree(root) {
+        return Changes::Unavailable(reason);
     }
     let cached = ["diff", "--cached", "--name-only", "-z", "--relative"];
     let lists = if staged {
@@ -49,6 +47,47 @@ pub fn changed_files(root: &Path, staged: bool) -> Changes {
     files.sort();
     files.dedup();
     Changes::Files(files)
+}
+
+/// Every file git knows in the working tree: tracked ones, plus untracked
+/// ones no ignore rule excludes. Project-relative, sorted, deduped. This is
+/// the list a task's scope resolves to (see `scope::files`), so a scope
+/// entry names files whether or not they are committed yet.
+pub fn repo_files(root: &Path) -> Changes {
+    if let Err(reason) = in_work_tree(root) {
+        return Changes::Unavailable(reason);
+    }
+    match git(
+        root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    ) {
+        Ok(out) => {
+            let mut files: Vec<String> = split_nul(&out).collect();
+            files.sort();
+            files.dedup();
+            Changes::Files(files)
+        }
+        Err(reason) => Changes::Unavailable(reason),
+    }
+}
+
+/// Fail with the reason when `root` is not inside a git work tree: a bare
+/// repository answers `false`, and no repository at all fails to say so.
+fn in_work_tree(root: &Path) -> Result<(), String> {
+    match git(root, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(out) if out.trim() == "true" => Ok(()),
+        Ok(_) => Err("not inside a git work tree".into()),
+        Err(reason) if reason.contains("not a git repository") => {
+            Err("not inside a git work tree".into())
+        }
+        Err(reason) => Err(reason),
+    }
 }
 
 /// A path's content as it is now: git's blob id (shortened) for a file,

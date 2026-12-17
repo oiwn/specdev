@@ -1,0 +1,15 @@
+base_url = "https://oiwn.github.io/specdev/"
+title = "specdev"
+description = "Keep your agents in the loop. Keep your specs in the repo."
+compile_sass = true
+minify_html = true
+build_search_index = false
+
+[extra]
+repository = "https://github.com/oiwn/specdev"
+torus_meridians = 24
+torus_dots = 16
+torus_size = "min(40rem, 55vw)"
+torus_x = "84%"
+torus_y = "15rem"
+torus_opacity = 0.85

@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::Error;
+use crate::diag::Diagnostic;
 use crate::fmt;
 use crate::md;
 use crate::output::{self, Format, Report};
+use crate::task;
 
 #[derive(Serialize)]
 pub struct Remark {
@@ -32,8 +34,9 @@ pub fn run(root: &Path, format: Format) -> Result<(), Error> {
         files: Vec::new(),
         open: 0,
         resolved: 0,
+        warnings: Vec::new(),
     };
-    // Spec files plus open task files (remarks gate `advance` there too).
+    // Spec Markdown under specs/ and open tracks.
     for path in fmt::default_files(root)? {
         let remarks = parse_remarks(&fs::read_to_string(&path)?);
         for r in &remarks {
@@ -48,6 +51,34 @@ pub fn run(root: &Path, format: Format) -> Result<(), Error> {
             remarks,
         });
     }
+
+    // One list request supplies every open stored body. A down server or
+    // failing store leaves the local scan intact and adds one warning.
+    match task::load_tasks() {
+        Ok(mut tasks) => {
+            tasks.sort_by(|left, right| left.id.cmp(&right.id));
+            for stored in tasks.iter().filter(|stored| task::is_open(stored)) {
+                let remarks = parse_remarks(&stored.body);
+                for remark in &remarks {
+                    if remark.resolved {
+                        report.resolved += 1;
+                    } else {
+                        report.open += 1;
+                    }
+                }
+                report.files.push(FileRemarks {
+                    path: PathBuf::from(format!("task {}", stored.id)),
+                    remarks,
+                });
+            }
+        }
+        Err(error) => report.warnings.push(Diagnostic::warning(
+            specs_dir,
+            None,
+            "store-unreachable",
+            format!("stored-task remarks skipped: {error}"),
+        )),
+    }
     output::emit(&report, format)
 }
 
@@ -56,14 +87,19 @@ struct ScanReport {
     files: Vec<FileRemarks>,
     open: usize,
     resolved: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<Diagnostic>,
 }
 
 impl Report for ScanReport {
     fn text(&self) -> String {
-        if self.files.is_empty() {
+        if self.files.is_empty() && self.warnings.is_empty() {
             return "No spec files found in specs/".to_string();
         }
         let mut out = Vec::new();
+        if self.files.is_empty() {
+            out.push("No spec files found in specs/".to_string());
+        }
         for fr in &self.files {
             out.push(fr.path.display().to_string());
             if fr.remarks.is_empty() {
@@ -74,13 +110,16 @@ impl Report for ScanReport {
                 out.push(format!("  L{:>3}  [{:>8}]  {}", r.line, status, r.text));
             }
         }
-        out.push(String::new());
-        out.push(format!(
-            "Total: {} open, {} resolved across {} files",
-            self.open,
-            self.resolved,
-            self.files.len()
-        ));
+        out.extend(self.warnings.iter().map(ToString::to_string));
+        if !self.files.is_empty() {
+            out.push(String::new());
+            out.push(format!(
+                "Total: {} open, {} resolved across {} files",
+                self.open,
+                self.resolved,
+                self.files.len()
+            ));
+        }
         out.join("\n")
     }
 }

@@ -1,0 +1,30 @@
+<div class="crew-screen">
+  <ul class="crew-tabs" aria-label="Workspace tabs">
+    <li data-tab="spec">spec</li>
+    <li data-tab="crew" aria-current="true">crew</li>
+    <li data-tab="code">code</li>
+  </ul>
+  <div class="crew-stage">
+    <div class="crew-panes">
+      <section class="crew-pane" data-pane="orch" data-status="idle">
+        <h3>orch <span class="crew-status">idle</span></h3>
+        <pre style="--cols:38">a101 add-search-filters: plan approved</pre>
+      </section>
+      <section class="crew-pane" data-pane="worker-1" data-status="idle">
+        <h3>worker-1 <span class="crew-status">idle</span></h3>
+        <pre></pre>
+      </section>
+      <section class="crew-pane" data-pane="worker-2" data-status="idle">
+        <h3>worker-2 <span class="crew-status">idle</span></h3>
+        <pre></pre>
+      </section>
+    </div>
+    <div class="crew-spec" hidden>
+      {% include "partials/tui-review.html" %}
+    </div>
+  </div>
+  <div class="crew-mailbox">
+    <strong>Mailbox</strong>
+    <p>No reports yet</p>
+  </div>
+</div>

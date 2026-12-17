@@ -1,79 +1,111 @@
 # specdev — overview
 
-specdev is a small Rust CLI plus a bundled agent skill. The CLI scaffolds, inspects, and (for tasks) manages structured spec state; the skill teaches the spec workflow to any coding agent. This file overviews **developing specdev itself** — the workflow the skill teaches is documented in `skills/SKILL.md`, not here. Design: `specs/factory.md`. What's next: `specs/roadmap.md`.
+specdev is a Rust CLI, a local server and bundled agent skills for specification-driven development with coding agents. Specs and tracks live in the repo as Markdown. Tasks live in a store behind specdev-server, and agents and the operator change them through the CLI and the TUI. specdev also measures code: `specdev stats` gives per-function complexity, nesting and length, with Rust as the first-class language. This file is the entry point for developing specdev itself; the workflow the skill teaches is in `skills/specdev/SKILL.md`.
 
-## Architecture
+Related work: Nguyen & Nguyen, *SDAD: Spec-Driven Agentic Development for the AI-Native SDLC* (arXiv:2608.20341, 2026), a position paper that reaches the same conclusions: precise specs, explicit gates, verification separate from synthesis, human sign-off. Cite it as related work, not evidence. Ideas from it that specdev doesn't have yet: verifiers independent of the implementer, and per-task provenance.
 
-- `src/main.rs` — clap CLI: `init`, `scan`, `status`, `check`, `fmt`, `list`, `skill`, `task`; global `--format text|json|toon`; crate-level `Error`.
-- `src/md.rs` — the shared Markdown parser (comrak): headings, checkboxes, sections, code-block awareness, tables/diagrams, and `fmt_facts`. All Markdown analysis goes through it.
-- `src/diag.rs` — `Diagnostic` (file, line, severity, stable code, message).
-- `src/output.rs` — `Format` and the `Report` trait; renders every migrated command as text, JSON, or TOON.
-- `src/config.rs` — `specdev.toml` (task contract, pipeline, acceptance, scope, quality) with built-in defaults.
-- `src/task.rs` — `Task`, `Status`, `Stage`; parse and `render()` (frontmatter + `## Log` regenerated, body byte-for-byte).
-  - `src/task/id.rs` — `TaskId` (`0007-slug`).
-  - `src/task/frontmatter.rs` — hand-written flat-YAML subset parser.
-  - `src/task/log.rs` — `## Log` line format.
-  - `src/task/store.rs` — `TaskStore`: loads `specs/tasks/` and `done/`, lookup, queue order, `_index.md`.
-  - `src/task/transition.rs` — the legal status/stage moves (`is_legal`, `targets`, `next`) and `## Log` replay.
-  - `src/task/cmd.rs` — `task new|list|show|index`.
-  - `src/task/state.rs` — `task advance|block|set|scope`: frontmatter + `## Log` only, stage gates, and a before/after `check` safety net.
-  - `src/task/done.rs` — `task done`: approval → done, archive to `done/`, CHANGELOG entry from `## Summary`, index.
-- `src/check.rs` — `specdev check [--staged]`: task contract, log consistency, one active task, index freshness, scope vs changed files, quality gate, `unformatted`, plus the spec warnings from `status`. Errors exit 1.
-- `src/vcs.rs` — changed files from the `git` CLI (read-only, `-z`, `--relative`).
-- `src/quality.rs` — `Metrics` per file (also behind `list --stats`) and the `[quality.*]` thresholds.
-- `src/fmt.rs` — `specdev fmt`: soft-wrap paragraphs, `-` bullets, blank lines around headings, by position from `md::fmt_facts` (no re-render).
-- `src/init.rs` — scaffolds `specs/`, `specs/tasks/done/`, `specdev.toml`, root `CHANGELOG.md`/`AGENTS.md` (AGENTS.md is append-aware, idempotent via `<!-- BEGIN/END specdev -->`).
-- `src/scan.rs` — parses `^^^`/`&&&` remark markers.
-- `src/status.rs` — health summary; `spec_diagnostics` (forbidden ctx content, archive nudge, missing root files) is shared with `check`.
-- `src/list.rs` — `list` and `list --stats`.
-- `src/skill.rs` — installs `skills/SKILL.md` + `references/examples.md`.
-- `skills/SKILL.md` — the shipped agent skill; `references/examples.md` — before/after examples bundled with it.
-- `tests/cli.rs` — end-to-end binary tests.
+## Core idea (operator, 2026-12-16)
+
+1. **Specs and tracks live in the repo.** Specs describe how each part should work. Tracks are large pieces of work, done unit by unit.
+2. **The task is the core unit.** Tasks live in the store, not in files. The lifecycle is in `specs/tasks.md`:
+   1. an agent drafts a task from a note or an idea;
+   2. the operator reviews the plan with `^^^` remarks, and the agent answers with `&&&`;
+   3. the operator approves the plan with `a` (no open remark may be left);
+   4. an agent builds and verifies it;
+   5. the orchestrator reviews it;
+   6. the operator approves the result;
+   7. done.
+3. **A crew does the work:** an orchestrator talks to the operator and briefs cheap workers in a herdr workspace (`specs/crew.md`).
+
+## Design principles
+
+The rules are in `AGENTS.md`, "Design principles":
+- a tool for agents, not an orchestrator;
+- agent-agnostic, with the herdr workspace as the one exception;
+- runs no project commands;
+- structured state goes through commands, prose stays agent-edited;
+- macOS first, then Linux.
+
+## Map of the specs
+
+- **How things work:**
+  - `specs/tasks.md`: the task lifecycle, gates, scope, parallel tasks;
+  - `specs/tracks.md`: tracks;
+  - `specs/crew.md`: the orchestrator and workers;
+  - `specs/tui.md` and `specs/stories.md`: the TUI;
+  - `specs/website.md`: the site;
+  - `specs/assistant.md`: an always-on assistant (draft).
+- **What crosses a boundary:** `specs/protocols/`:
+  - `client-server.md`: CLI to server;
+  - `store.md`: what the server keeps;
+  - `events.md`: the call log;
+  - `export.md`: backups;
+  - `herdr.md`: the workspace.
+- **The binaries:** `specs/binaries.md`: builds, features, lifecycle, releases, measurements.
+- **Planning:**
+  - `specs/ctx.md`: now;
+  - `specs/roadmap.md`: committed;
+  - `specs/ideas.md`: maybe;
+  - `specs/tracks/`: work in progress.
+
+## Code map
+
+- **`src/`**, the `specdev` CLI:
+  - commands in `main.rs`;
+  - the shared Markdown parser `md.rs` (all Markdown analysis goes through it);
+  - `check`, `fmt`, `scan`, `status`, `list`;
+  - `task/` (the client side of stored tasks, gates in `gate.rs`);
+  - `track/`;
+  - `service/` (server commands and the HTTP client);
+  - `ws/` (herdr workspace);
+  - `tui/` (tui-realm);
+  - `skill.rs` (bundled skills via `include_str!`);
+  - `stats.rs` (thresholds over the server's metrics).
+- **`crates/api`** (`specdev-api`): types both binaries share: routes, events, the task model and pipeline moves, export, paths, trust. Its split is point 1 of `specs/tracks/refactoring.md`.
+- **`crates/server`** (`specdev-server`): axum on a Unix socket; repositories over SurrealDB for tasks, mail, projects and events; the syn stats engine; the decider.
+- **`crates/herdr`** (`specdev-herdr`): the herdr socket client.
+- **`skills/`:** the shipped skills, in their install layout.
+- **`database/schema/`:** the SurrealDB schema.
+- **`website/`:** the Zola site.
 
 ## Build & test
 
-`cargo fmt --check && cargo build && cargo test && cargo clippy --all-targets -- -D warnings`. `prek.toml` runs the same plus `specdev check --staged`, `typos`, `gitleaks`.
-
-## Public surfaces
-
-- `specdev` binary (via `cargo install`).
-- Installable skill (`specdev skill install`) — global at `~/.agents/skills/specdev/`, or local at `.agents/skills/specdev/`.
-
-## Task pipeline rules (as implemented)
-
-- **Transitions** (`transition::is_legal`): draft ⇄ ready; ready → implement; implement → verify; verify → review | fix; review → fix | approval; fix → verify; approval → fix | done; blocked → draft | ready | any stage. Blocking is the `Blocked` log event, legal from any status but done/blocked.
-- **Replay**: `created` comes first and its title and date must match the file; `scope approved` only while ready and required before ready → in-progress; `ready → draft` drops the approval; scope add/rm count only after approval (draft scope is free); `set` events are informational (`source`/`depends` aren't compared). `draft approved` (`task approve`) is legal only in draft and cleared by re-entering draft; the gate itself is enforced by `advance`, not replay, so logs from before 0.4.0 stay valid.
-- **`advance`** without `--to` takes the happy-path successor (draft → ready → implement → verify → review → approval; fix → verify); from approval and blocked `--to` is required. `--to` takes a status or a bare stage name.
-- **Gates**: no open `^^^` and a recorded `task approve` for draft → ready; all Plan boxes ticked for implement → verify; all Acceptance boxes for verify → review; one active task (in-progress or approval). Entering fix past `max_attempts` blocks the task instead, exit 0 with a note.
-- **Safety net**: every state command runs `check::task_diagnostics` before and after on a copy and refuses if the change adds errors (exact diagnostic match). Any `log-*` error beforehand refuses outright.
-- **`set`**: empty value clears and logs `set <field> ""`; `depends` values resolve through `TaskStore::find`. Scope paths can't contain `, ` or ` — ` (log separators).
-- **`task done`**: only from approval; refuses while `## Manual checks` has unticked boxes or `## Summary` is missing (first prose line becomes the CHANGELOG entry). Write order: archived file → remove old → CHANGELOG → index, all computed and checked first. The entry goes above the newest dated `##` entry (`[YYYY-MM-DD]` brackets tolerated); with no dated entries, above the first level-2 heading of any kind.
-- **Completeness** (`scope-empty`, `plan-empty`, `acceptance-empty`) is a warning in draft and blocked, an error otherwise. A missing `_index.md` is fine while there are no tasks.
-- **Scope check**: only with exactly one active task. Exempt: anything under `specs/`, `[scope] always_allowed` globs; a plain entry covers its subtree. `--staged` → warnings; working tree → errors, unless `[task] explicit_only = true` (the default) — then warnings too, so small direct fixes don't force task creation (#19). No git → one `scope-skipped` warning. Changed files = `git diff HEAD` + untracked, so earlier commits of a multi-commit task aren't re-checked; before the first commit every file counts.
-- **Quality gate**: kinds task (open task files), ctx, overview, changelog; other `specs/*.md` get only the table rule. Defaults: task 150 lines / 8 plan steps / 6 scope, ctx 120, overview 200, changelog 400. Warnings unless `[quality] errors = true`. Omitted keys in a kind's table keep their defaults; `0` turns a limit off. Diagrams = plain/`text` code blocks with box-drawing characters or `+--`/`--+`; arrows alone don't count.
-- **`fmt`**: joins a paragraph's lines (not across hard breaks or `^^^`/`&&&` lines; blockquotes untouched), `*`/`+` bullets → `-` (task items found from the parent `List`, since comrak emits `TaskItem`), one blank line around ATX headings except right after frontmatter. Covers `specs/*.md` + open task files, same set as the `unformatted` warning.
+`cargo fmt --check && cargo build && cargo test && cargo clippy --all-targets -- -D warnings`. `prek.toml` adds `specdev check --staged`, `typos` and `gitleaks`. Tests stay network-free: the decider is tested against a fake.
 
 ## Dependencies
 
-Keep the tree small; justify any addition in the change that adds it. Runtime: ~54 unique crates.
+Keep the tree small; justify any addition in the change that adds it.
 
-- `comrak` (defaults off) — Markdown AST with source positions; never used to re-render.
-- `serde` + `toml` (config), `serde_json` (JSON), `toon-format` (TOON, defaults off — its `cli` feature pulls clap, ratatui, syntect).
-- `chrono` (`clock`, `std`) — local dates.
-- `glob` 0.3 (zero deps) — scope matching with `require_literal_separator`; `globset` rejected (regex + aho-corasick).
-- `clap`, `thiserror`. Frontmatter is a hand-written flat-YAML parser; no YAML crate.
-- Git: the `git` CLI, read-only; no `git2`/`gix` (C build, large tree, can diverge from the user's git). Revisit only for bulk history access or no-git environments; then prefer `gix`.
+- **CLI:**
+  - `clap`, `thiserror`;
+  - `serde`, `toml`, `serde_json`, and `toon-format` (defaults off);
+  - `chrono`;
+  - `comrak` (defaults off; an AST with positions, never used to re-render);
+  - `glob` (no dependencies; `globset` rejected);
+  - `ratatui` 0.30 and `tuirealm` 4.1 (crossterm only), for the TUI;
+  - `ron`, for `.ws.ron` (`herdr` feature).
+- **Git:** the `git` CLI, read-only; no `git2` or `gix`.
+- **Server:**
+  - `axum` and `tokio`, serving HTTP on the socket;
+  - `syn` and `proc-macro2`, for code stats (tree-sitter rejected: it needs a C toolchain);
+  - `ureq` with rustls and `dotenvy`, for the hosted decider;
+  - `tracing-subscriber`;
+  - `surrealdb` 4 (`protocol-ws`, plus `kv-surrealkv` behind `embedded`). Its cost is in `specs/binaries.md`, Measurements.
+- **Shared:** the CLI shares only `specdev-api` with the server, and `specdev-api` adds nothing the CLI doesn't already have.
 
-## Gotchas / Knowledge
+## Gotchas
 
-- `skills/SKILL.md` and `references/examples.md` are embedded via `include_str!` (`src/skill.rs`); editing them changes the installed skill on reinstall. `skill check` compares versions, so without a version bump an updated bundle shows as "LOCALLY MODIFIED".
-- `AGENTS.md` injection is the only append-aware path in `init`; all other files are write-if-missing.
-- `init` and `skill` are still text-only; `--format json|toon` on them errors (`output::require_text`).
-- `check::task_diagnostics` decides "archived" from the file's location, so the safety net checks `task done`'s moved file as archived.
-- The git environment passes through unchanged so `--staged` inside a hook reads the hook's `GIT_INDEX_FILE`. E2e tests run every spawned command through `isolated()` (hook variables stripped, `GIT_CEILING_DIRECTORIES` set) and point `HOME` at a tempdir for skill tests.
-- Test fixtures needing trailing spaces (Markdown hard breaks) use `concat!` with escapes — editors strip them from multi-line literals.
-- comrak counts `1. [x]` as a task item (GFM); `md` counts only bullet-list task items.
-- Log diagnostics have no line numbers (`LogEntry` doesn't keep its source line).
-- Task lookup accepts the full id, the sequence number (`1`, `0001`), or the slug. Broken task files are warnings, and their number stays reserved.
-- `TaskId` and `Status` serialize as strings; TOON quotes ids that start with digits.
-- This repo dogfoods its own `specs/` and `specdev.toml` (`forbid_tables = true`).
+- **Skills are embedded** via `include_str!`. Changes reach users only after a reinstall and `specdev skill update`. Without a version bump, `skill check` shows an updated bundle as locally modified.
+- **`init`** appends to `AGENTS.md` (the managed block); every other file is written only if missing. `init` and `skill` are text-only, so `--format json|toon` on them errors.
+- **The git environment passes through,** so `--staged` in a hook reads the hook's index. End-to-end tests run spawned commands through `isolated()` and point `HOME` at a tempdir.
+- **Test fixtures with trailing spaces** use `concat!` with escapes, because editors strip them.
+- **comrak** counts `1. [x]` as a task item; `md` counts only bullet task items.
+- **Server logs** ignore `RUST_LOG`; use `SPECDEV_SERVER_LOG`.
+- **macOS limits a socket path to 103 bytes;** the server refuses longer ones and suggests `SPECDEV_SERVER_SOCKET`.
+- **Code-stats paths** are relative to the caller's folder (the `specdev-root` header). The server never reads `specdev.toml`; the CLI applies the thresholds.
+- **Socket tests must not bind listeners** in the test process: on macOS a server spawned by a parallel test can inherit them. Make a stale socket by SIGKILLing a real server.
+- **`service start`** can't be covered end to end from the CLI tests; the failure paths go through `SPECDEV_SERVER_BIN`.
+- **ratatui 0.30** is split into several crates and moved APIs compared with most examples; trust its own docs. Render tests run headless on `TestBackend`.
+- **tui-realm:** no listener thread; keys go through `Model::handle`. Its spelling `umount` fails `typos` in prose.
+- **The TUI never holds the project lock** while running; it polls mtime and size every 250 ms.
+- **This repo dogfoods** its own `specs/` and `specdev.toml` (`forbid_tables = true`).

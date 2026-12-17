@@ -1,0 +1,173 @@
+{% extends "base.html" %}
+{% block title %}Workflow — specdev{% endblock title %}
+{% block description %}Write specs, approve tasks, and take changes from draft to done with specdev.{% endblock description %}
+{% block canonical %}<link rel="canonical" href="{{ page.permalink | safe }}">{% endblock canonical %}
+{% block content %}
+{% set commands = get_url(path='@/docs/commands.md') %}
+<main id="main" class="workflow-page">
+  <section class="hero shell" aria-labelledby="workflow-title">
+    <div>
+      <p class="eyebrow">Workflow</p>
+      <h1 id="workflow-title">From draft to <span>done</span></h1>
+      <p class="hero-lead">Keep project knowledge in Markdown and move each change through a local task store. Agents draft, implement, and review. You approve and accept.</p>
+    </div>
+    <div class="flow">
+      <div class="flow-head">
+        <h2 id="pipeline-title">The pipeline</h2>
+        <p>specdev runs no project commands and never approves for you. It holds the state and checks each gate; the agent runs the project checks and records what passed.</p>
+      </div>
+      <div class="stages-head" aria-hidden="true">
+        <span>Stage</span><span>You</span><span>Agent</span><span>specdev checks</span>
+      </div>
+      <ol class="stages" aria-labelledby="pipeline-title">
+        <li class="stage stage-you">
+          <h3 class="stage-name"><span class="stage-index" aria-hidden="true">01</span><a href="#draft">draft</a><span class="stage-actor">you</span></h3>
+          <dl class="stage-facts">
+            <div><dt>You</dt><dd>Read the plan and remark with <code>^^^</code> in the TUI. Approve it with <kbd>a</kbd>.</dd></div>
+            <div><dt>Agent</dt><dd>Write the plan, scope, and acceptance checks; answer with <code>&amp;&amp;&amp;</code>.</dd></div>
+            <div><dt>specdev checks</dt><dd>Required sections such as Plan and Acceptance. It needs your recorded approval and no open <code>^^^</code> before <code>ready</code>.</dd></div>
+          </dl>
+        </li>
+        <li class="stage">
+          <h3 class="stage-name"><span class="stage-index" aria-hidden="true">02</span><a href="#approve">ready</a><span class="stage-actor">agent</span></h3>
+          <dl class="stage-facts">
+            <div><dt>You</dt><dd>Nothing to do.</dd></div>
+            <div><dt>Agent</dt><dd>Start the task with <code>specdev task advance &lt;id&gt;</code>.</dd></div>
+            <div><dt>specdev checks</dt><dd>The start claims the task for the agent. It is refused when the task's files overlap a task in progress, unless the agent gives a reason with <code>--overlap</code>. An optional limit, <code>[pipeline] max_in_progress</code>, caps how many run at once.</dd></div>
+          </dl>
+        </li>
+        <li class="stage-group">
+          <div class="stage-group-head">
+            <h3 class="stage-name"><span class="stage-index" aria-hidden="true">03</span><a href="#implement">in-progress</a><span class="stage-actor">agent</span></h3>
+            <p class="stage-what">The agent implements, runs the checks, and reviews the diff; <code>specdev task advance &lt;id&gt;</code> moves the task from one to the next. Failures loop back through <code>fix</code>.</p>
+          </div>
+          <ol class="stage-subs">
+            <li class="stage-sub">
+              <h4 class="stage-subname"><a href="#implement">implement</a></h4>
+              <dl class="stage-facts">
+                <div><dt>You</dt><dd>Answer the agent's questions.</dd></div>
+                <div><dt>Agent</dt><dd>Code within scope, tick Plan items, add paths with <code>task scope</code>.</dd></div>
+                <div><dt>specdev checks</dt><dd>Edits outside the scope are reported. Every Plan item must be ticked before <code>verify</code>.</dd></div>
+              </dl>
+            </li>
+            <li class="stage-sub">
+              <h4 class="stage-subname"><a href="#implement">verify</a></h4>
+              <dl class="stage-facts">
+                <div><dt>You</dt><dd>Give evidence or a waiver for a Manual check.</dd></div>
+                <div><dt>Agent</dt><dd>Run the Acceptance commands and tick only what passed. A failure goes to <code>fix</code>, then back to verify.</dd></div>
+                <div><dt>specdev checks</dt><dd>Every Acceptance item must be ticked before <code>review</code>.</dd></div>
+              </dl>
+            </li>
+            <li class="stage-sub">
+              <h4 class="stage-subname"><a href="#implement">review</a></h4>
+              <dl class="stage-facts">
+                <div><dt>You</dt><dd>Read the review once the agent shows you the result.</dd></div>
+                <div><dt>Agent</dt><dd>Review the diff against Plan and scope; write <code>## Review</code>.</dd></div>
+                <div><dt>specdev checks</dt><dd>A <code>## Review</code> with text must exist before <code>approval</code>.</dd></div>
+              </dl>
+            </li>
+          </ol>
+        </li>
+        <li class="stage stage-you">
+          <h3 class="stage-name"><span class="stage-index" aria-hidden="true">04</span><a href="#accept">approval</a><span class="stage-actor">you</span></h3>
+          <dl class="stage-facts">
+            <div><dt>You</dt><dd>Accept the result, or say what still needs work.</dd></div>
+            <div><dt>Agent</dt><dd>Show you the result; resolve Manual checks with evidence.</dd></div>
+            <div><dt>specdev checks</dt><dd>Nothing here: your yes is a rule for the agent, not a command. A task can wait here while another starts.</dd></div>
+          </dl>
+        </li>
+        <li class="stage">
+          <h3 class="stage-name"><span class="stage-index" aria-hidden="true">05</span><a href="#accept">done</a><span class="stage-actor">agent</span></h3>
+          <dl class="stage-facts">
+            <div><dt>You</dt><dd>Commit and merge happen outside specdev.</dd></div>
+            <div><dt>Agent</dt><dd>Close the task with <code>specdev task done &lt;id&gt;</code> after your yes.</dd></div>
+            <div><dt>specdev checks</dt><dd>Manual checks ticked and a one-line <code>## Summary</code>. It archives the task, writes <code>CHANGELOG.md</code>, and commits nothing.</dd></div>
+          </dl>
+        </li>
+      </ol>
+      <p class="flow-note">Two side exits take a reason: <code>specdev task block &lt;id&gt; --reason "..."</code> for a real obstacle, <code>specdev task drop &lt;id&gt; --reason "..."</code> for work that will not be done.</p>
+    </div>
+  </section>
+
+  <section class="section shell" aria-labelledby="detail-title">
+    <div class="section-head">
+      <h2 id="detail-title">Each stage in detail</h2>
+      <p>The commands and output behind the pipeline. The <a href="{{ commands }}">command reference</a> stays the source.</p>
+    </div>
+    <div class="workflow-detail">
+      <article class="doc-article prose">
+        <h2 id="specs">Write the specs</h2>
+        <ul>
+          <li><code>specs/ctx.md</code> is the session entry point: the current focus, open questions, and next action.</li>
+          <li><code>specs/overview.md</code> holds the architecture and project knowledge agents will need again.</li>
+          <li><code>specs/tracks/</code> holds ongoing work in one area, organized into units with checkpoints.</li>
+          <li><code>specs/ideas.md</code> holds ideas to explore. <code>specs/roadmap.md</code> records work you intend to pursue.</li>
+          <li><code>specdev.toml</code> sets the task contract, acceptance defaults, and other project settings.</li>
+        </ul>
+        <p class="doc-links"><a href="{{ get_url(path='@/docs/getting-started.md') }}">Getting started</a> · <a href="{{ get_url(path='@/docs/configuration.md') }}">Configuration</a></p>
+
+        <h2 id="draft">Draft a stored task</h2>
+        <p>Your agent writes a draft with a plan, scope, and acceptance checks. The local <code>specdev-server</code> holds the task. <code>specdev task list</code> finds it and <code>specdev task show &lt;id&gt;</code> reads it.</p>
+<pre><code>$ specdev task show k3f9
+# Add search filters
+k3f9 · add-search-filters · draft · feature · p2 · version 1
+scope: src/search.rs
+
+## Plan
+
+- [ ] Add a tag filter to search.
+
+## Acceptance
+
+- [ ] Search returns only results with the selected tag.
+- [ ] cargo test passes</code></pre>
+        <p class="doc-links"><a href="{{ commands }}#task-commands">Task commands</a> · <a href="{{ get_url(path='@/docs/server.md') }}">Local server</a></p>
+
+        <h2 id="approve">Review and approve the draft</h2>
+        <p>In the <a href="{{ get_url(path='@/tui.md') }}">TUI</a>, select a line and press <kbd>c</kbd> to leave a <code>^^^</code> remark. The agent answers with <code>&amp;&amp;&amp;</code> below it. The remark and reply form a thread in place.</p>
+<pre><code>- [ ] Add a tag filter to search.
+  ^^^ What should happen when no tag is selected?
+  &amp;&amp;&amp; Search will return all matching results.</code></pre>
+        <p>When the plan is ready, approve it with <kbd>a</kbd> in the TUI or <code>specdev task approve &lt;id&gt;</code>. <code>specdev task advance &lt;id&gt;</code> then moves it from <code>draft</code> to <code>ready</code>; open remarks block that move.</p>
+        <p class="doc-links"><a href="{{ commands }}#tui">TUI commands and keys</a></p>
+
+        <h2 id="implement">Implement, verify, and review</h2>
+        <p>Several tasks can be <code>in-progress</code> at once when their files don't overlap; <code>specdev task next</code> suggests which ready tasks can start together. The agent implements the plan, ticks the Plan items, runs the Acceptance commands, and ticks only the checks that passed. Each step has a gate: every Plan item ticked before <code>verify</code>, every Acceptance item before <code>review</code>, and a written <code>## Review</code> before <code>approval</code>. Failures and review findings go to <code>fix</code>, then back to verify.</p>
+        <p>A real obstacle can <code>block</code> a task; <code>drop</code> closes one that will not be done. Both take a reason. <code>specdev task log &lt;id&gt;</code> shows who changed what.</p>
+<pre><code>$ specdev task log k3f9
+09:12 orch edited Plan (+6 −2 lines)
+09:20 operator set priority p2 → p1
+10:05 operator ticked Acceptance 2 "cargo test passes"</code></pre>
+        <p class="doc-links"><a href="{{ commands }}#task-workflow">Task workflow, gates, and acceptance</a></p>
+
+        <h2 id="accept">Accept the result</h2>
+        <p>You review the result and accept it. <code>specdev task done &lt;id&gt;</code> then closes the task. It needs every Manual check ticked and a one-line <code>## Summary</code>, which becomes the changelog entry. Nothing is committed or merged for you.</p>
+
+        <h2 id="tracks">Choose a track or a task</h2>
+        <p>Use a stored task for a bounded change such as adding search filters. Use a track for work such as improving search across several releases. A track keeps related units, findings, and checkpoints together so the next session can pick up where you stopped.</p>
+        <p class="doc-links"><a href="{{ commands }}#tracks">Track commands</a></p>
+
+        <h2 id="background">Background</h2>
+        <p>Independent academic work arrives at the same pattern. Nguyen &amp; Nguyen, <a href="https://arxiv.org/abs/2608.20341"><cite>SDAD: Spec-Driven Agentic Development for the AI-Native SDLC</cite></a> (arXiv:2608.20341, 2026), argue that agentic speed moves engineering discipline upstream: precise specs as the agent's input, explicit gates, verification separate from synthesis, and human sign-off. specdev puts that workflow into a tool.</p>
+
+        <h2 id="checks">Check and format specs</h2>
+        <p><code>specdev check</code> validates specs and tracks and reports quality or formatting issues. <code>specdev fmt</code> normalizes spec Markdown. The experimental <code>specdev decide</code> command asks a hosted model for advisory probabilities; approval stays with you.</p>
+        <p class="doc-links"><a href="{{ commands }}#check-and-format">Check and format commands</a> · <a href="{{ get_url(path='@/docs/server.md') }}">Decision model setup</a></p>
+      </article>
+      <aside class="docs-toc" aria-label="On this page">
+        <p class="eyebrow">On this page</p>
+        <nav>
+          <a href="#specs">Write the specs</a>
+          <a href="#draft">Draft a stored task</a>
+          <a href="#approve">Review and approve</a>
+          <a href="#implement">Implement, verify, review</a>
+          <a href="#accept">Accept the result</a>
+          <a href="#tracks">Track or task</a>
+          <a href="#background">Background</a>
+          <a href="#checks">Check and format</a>
+        </nav>
+      </aside>
+    </div>
+  </section>
+</main>
+{% endblock content %}

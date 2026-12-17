@@ -4,3 +4,18 @@
 .claude/
 .codex/
 .opencode/
+.agents/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# misc
+tmp/
+.env
+.DS_Store
+
+# Website build output
+/website/content/
+/website/public/

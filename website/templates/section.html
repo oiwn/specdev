@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Documentation — specdev{% endblock title %}
+{% block canonical %}<link rel="canonical" href="{{ section.permalink | safe }}">{% endblock canonical %}
+{% block content %}
+{% set agents = get_section(path="agents/_index.md") %}
+<main id="main" class="shell docs-index">
+  <p class="eyebrow">specdev docs</p>
+  <h1>Documentation</h1>
+  <p class="docs-intro">Guides for setup, the CLI and task workflow, configuration including the TUI, and the optional local <code>specdev-server</code>.</p>
+  <h2 class="docs-group-title" id="for-people">For people</h2>
+  <div class="guide-grid">
+    {% for guide in section.pages %}
+    <a class="card" href="{{ guide.permalink | safe }}"><h3>{{ guide.title }}</h3><p>{{ guide.description }}</p><span class="more">Read guide →</span></a>
+    {% endfor %}
+  </div>
+  <h2 class="docs-group-title" id="for-agents">For agents <a href="{{ agents.permalink | safe }}">All agent skills →</a></h2>
+  <div class="guide-grid">
+    {% for subpath in agents.subsections %}
+    {% set sub = get_section(path=subpath) %}
+    <a class="card" href="{{ sub.permalink | safe }}"><h3>{{ sub.title }}</h3><p>{{ sub.description }}</p><span class="more">Read skill →</span></a>
+    {% endfor %}
+    {% for guide in agents.pages %}
+    <a class="card" href="{{ guide.permalink | safe }}"><h3>{{ guide.title }}</h3><p>{{ guide.description }}</p><span class="more">Read skill →</span></a>
+    {% endfor %}
+  </div>
+  <p class="docs-source">The same guides are Markdown files in the repo: <a href="{{ config.extra.repository }}/tree/main/docs">docs/ on GitHub</a>. Every page is also served as plain Markdown and listed in <a href="{{ config.base_url | safe }}llms.txt">llms.txt</a>.</p>
+</main>
+{% endblock content %}

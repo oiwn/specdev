@@ -1,0 +1,12 @@
+# Symposium workspace plugin for this repo.
+# skills/ is specdev's bundled skill source (embedded in the CLI), not skills
+# for this workspace: installing it too duplicated every skill. Only the
+# skills installed in .agents/skills (by `specdev skill install`) sync to
+# the agents.
+
+[defaults]
+skills = false
+
+[[skills]]
+predicates = ["workspace-member()"]
+source.path = ".agents/skills"

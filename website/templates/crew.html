@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Crew — specdev{% endblock title %}
+{% block description %}Set up a herdr workspace and see how an orchestrator and workers deliver a specdev task together.{% endblock description %}
+{% block canonical %}<link rel="canonical" href="{{ page.permalink | safe }}">{% endblock canonical %}
+{% block content %}
+<main id="main" class="crew-page">
+  <section class="hero shell" aria-labelledby="crew-title">
+    <div>
+      <h1 id="crew-title">Run a <span>crew of agents</span></h1>
+      <p class="hero-lead"><a href="https://herdr.dev">herdr</a> is a terminal multiplexer for agents, with a server that owns terminals and a CLI and socket API for working with agents in their panes.</p>
+    </div>
+  </section>
+
+  <section class="section shell" aria-labelledby="workspace-title">
+    <div class="section-head">
+      <h2 id="workspace-title">Define the workspace in <code>.ws.ron</code></h2>
+      <p>The <code>spec</code> tab opens the TUI and <code>code</code> opens the editor. The <code>crew</code> tab opens with orch on the left and two workers stacked on the right.</p>
+    </div>
+    <div class="crew-workspace">
+<pre class="crew-config" tabindex="0" aria-label="Example .ws.ron"><code>(
+    session: "alpha",
+    workspace: (label: "alpha", cwd: "."),
+    tabs: [
+        (label: "spec", layout: Cmd("specdev tui")),
+        (label: "crew", focus: true, layout: Split(Right, 0.5,
+            Agent(name: "orch", kind: "claude"),
+            Split(Down, 0.5,
+                Agent(name: "worker-1", kind: "codex"),
+                Agent(name: "worker-2", kind: "opencode"),
+            ),
+        )),
+        (label: "code", layout: Cmd("hx")),
+    ],
+)</code></pre>
+      <ul class="crew-notes">
+        <li><strong><code>specdev ws up</code></strong> builds the tabs, splits, and agent panes, then attaches. If the workspace is already up with its agents live, it attaches to it; if herdr restored the layout as idle shells with the agents gone, it rebuilds it fresh.</li>
+        <li><strong><code>specdev ws status</code></strong> compares the configuration with the running workspace.</li>
+        <li><strong><code>specdev ws down</code></strong> stops each running agent gracefully, closes the workspace, and stops and deletes the herdr session when it holds only this project's workspace, so herdr quits and restores nothing; a session with other workspaces keeps running.</li>
+        <li>The <code>workspace</code> skill helps you write the configuration.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="section shell" aria-labelledby="story-title">
+    <div class="section-head">
+      <h2 id="story-title">Follow an approved task through the crew</h2>
+      <p>Orch advances <code>a101</code>, splits the search-index and filter UI work between two agents, then brings their changes together for review.</p>
+    </div>
+    <figure class="crew-demo" data-demo="{{ get_url(path='demos/crew.json') }}">
+      <figcaption class="demo-title">herdr · alpha</figcaption>
+      {% include "partials/crew.html" %}
+    </figure>
+  </section>
+
+  <section class="section shell" aria-labelledby="roles-title">
+    <div class="section-head"><h2 id="roles-title">Roles and packages</h2></div>
+    <ul class="crew-notes">
+      <li><strong>Orch</strong> talks to the operator, plans the unit, and writes a complete brief for each package. After the reports arrive, orch reviews the combined diff, runs the full checks, and advances the task when it passes. The <code>orchestrator</code> skill explains the workflow.</li>
+      <li><strong>Workers</strong> start with fresh context, implement one package each, stay within their assigned files, and report the changes and checks. The <code>crew</code> skill explains their responsibilities.</li>
+      <li><strong>Grades</strong> describe package size. Give each worker a small (S) or medium (M) package. Split large (L) packages before assigning them.</li>
+    </ul>
+  </section>
+
+  <section class="section shell" aria-labelledby="mailbox-title">
+    <div class="section-head">
+      <h2 id="mailbox-title">Send reports through the mailbox</h2>
+      <p>Use <code>--kind report</code> for completed work and <code>--kind question</code> when a worker needs an answer to proceed.</p>
+    </div>
+<pre class="crew-config" tabindex="0" aria-label="Example mailbox commands"><code>specdev msg send --as worker-1 --to orch --subject "P1 done" --kind report
+specdev msg inbox --as orch
+specdev msg show --as orch &lt;id&gt;</code></pre>
+  </section>
+
+  <section class="section shell" aria-labelledby="handoff-title">
+    <div class="section-head">
+      <h2 id="handoff-title">specdev builds the workspace. herdr handles agent control.</h2>
+      <p>Orch calls herdr directly to prompt workers and wait for them to go idle. The <code>orchestrator</code> skill teaches these commands. See the <a href="{{ get_url(path='@/docs/commands.md') }}">command reference</a> for workspace and mailbox commands.</p>
+    </div>
+<pre class="crew-config" tabindex="0" aria-label="Example herdr commands"><code>herdr agent prompt worker-1 "$(cat brief.md)"
+herdr agent wait worker-1 --until idle --timeout 3600000</code></pre>
+  </section>
+</main>
+<script src="{{ get_url(path='js/demo.js') }}" defer></script>
+{% endblock content %}

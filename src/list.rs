@@ -84,21 +84,21 @@ fn list_report(specs_dir: &Path, files: &[String]) -> Result<ListReport, Error> 
 }
 
 #[derive(Serialize)]
-struct StatsReport {
-    files: Vec<FileStats>,
+pub(crate) struct StatsReport {
+    pub(crate) files: Vec<FileStats>,
 }
 
 #[derive(Serialize)]
-struct FileStats {
+pub(crate) struct FileStats {
     file: String,
     h1: usize,
     h2: usize,
     h3: usize,
     h4_plus: usize,
-    checked: usize,
-    unchecked: usize,
+    pub(crate) checked: usize,
+    pub(crate) unchecked: usize,
     #[serde(flatten)]
-    metrics: Metrics,
+    pub(crate) metrics: Metrics,
 }
 
 impl Report for StatsReport {
@@ -144,7 +144,10 @@ impl Report for StatsReport {
     }
 }
 
-fn stats_report(specs_dir: &Path, files: &[String]) -> Result<StatsReport, Error> {
+pub(crate) fn stats_report(
+    specs_dir: &Path,
+    files: &[String],
+) -> Result<StatsReport, Error> {
     let mut stats = Vec::new();
     for name in files {
         let content = fs::read_to_string(specs_dir.join(name))?;
@@ -165,16 +168,18 @@ fn stats_report(specs_dir: &Path, files: &[String]) -> Result<StatsReport, Error
     Ok(StatsReport { files: stats })
 }
 
-/// List specs/*.md in canonical order first, then the rest alphabetically.
-fn collect_ordered(specs_dir: &Path) -> Result<Vec<String>, Error> {
-    let mut found: Vec<String> = Vec::new();
-    for entry in fs::read_dir(specs_dir)? {
-        let entry = entry?;
-        let fname = entry.file_name().to_string_lossy().to_string();
-        if fname.ends_with(".md") {
-            found.push(fname);
-        }
-    }
+/// List Markdown under `specs/` in canonical order first, then the rest
+/// alphabetically by specs-relative path.
+pub(crate) fn collect_ordered(specs_dir: &Path) -> Result<Vec<String>, Error> {
+    let found: Vec<String> = crate::fmt::markdown_files(specs_dir)?
+        .iter()
+        .map(|path| {
+            path.strip_prefix(specs_dir)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
+        .collect();
 
     let mut ordered: Vec<String> = Vec::new();
     for c in CANONICAL_ORDER {
@@ -188,21 +193,6 @@ fn collect_ordered(specs_dir: &Path) -> Result<Vec<String>, Error> {
         .collect();
     rest.sort();
     ordered.extend(rest);
-
-    // Open task files follow, as `tasks/<id>.md` (done/ and `_index.md` stay
-    // out: they're history and generated).
-    let tasks = specs_dir.join("tasks");
-    if tasks.is_dir() {
-        let mut open: Vec<String> = fs::read_dir(&tasks)?
-            .filter_map(Result::ok)
-            .filter(|e| e.path().is_file())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|f| f.ends_with(".md") && !f.starts_with('_'))
-            .map(|f| format!("tasks/{f}"))
-            .collect();
-        open.sort();
-        ordered.extend(open);
-    }
     Ok(ordered)
 }
 
@@ -298,6 +288,8 @@ mod tests {
         fs::write(specs.join("ctx.md"), "# c").unwrap();
         fs::write(specs.join("overview.md"), "# o").unwrap();
         fs::write(specs.join("alpha.md"), "# a").unwrap();
+        fs::create_dir_all(specs.join("research")).unwrap();
+        fs::write(specs.join("research/latency.md"), "# latency").unwrap();
 
         let order = collect_ordered(&specs).unwrap();
         assert_eq!(
@@ -306,6 +298,7 @@ mod tests {
                 "overview.md".to_string(),
                 "ctx.md".to_string(),
                 "alpha.md".to_string(),
+                "research/latency.md".to_string(),
                 "zebra.md".to_string(),
             ]
         );

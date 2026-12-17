@@ -1,0 +1,395 @@
+// Google Fonts' JetBrains Mono WOFF2 subsets omit box drawing (U+2500-25FF),
+// geometric shapes (▶ ▸ ◉ ▪), ←/→, the hooked arrow of the task icons, and
+// the math operators and the check mark they use (U+2200-22FF, U+2713); and
+// macOS Menlo Bold omits box drawing altogether (falling back to 1em
+// Helvetica Bold / Hiragino). Scale fallbacks to JetBrains Mono's 0.6em
+// advance and keep box drawing at regular weight.
+@font-face {
+  font-family: "TuiJetBrainsLocal";
+  font-weight: 400 700;
+  font-style: normal;
+  src: local("JetBrains Mono Regular"), local("JetBrainsMono-Regular");
+  unicode-range: U+2190-21FF, U+2200-22FF, U+2500-25FF, U+2713;
+}
+
+@font-face {
+  font-family: "TuiBox";
+  font-weight: 400 700;
+  font-style: normal;
+  src: local("Menlo Regular"), local("Menlo-Regular"), local("DejaVu Sans Mono"), local("DejaVuSansMono");
+  size-adjust: 99.65%;
+  unicode-range: U+2500-257F;
+}
+
+@font-face {
+  font-family: "TuiBoxNoto";
+  font-weight: 400 700;
+  font-style: normal;
+  src: local("Noto Sans Mono Regular"), local("NotoSansMono-Regular"), local("Roboto Mono Regular"), local("RobotoMono-Regular");
+  unicode-range: U+2500-257F;
+}
+
+@font-face {
+  font-family: "TuiBoxCascadia";
+  font-weight: 400 700;
+  font-style: normal;
+  src: local("Cascadia Mono"), local("CascadiaMono-Regular");
+  size-adjust: 102.57%;
+  unicode-range: U+2500-257F;
+}
+
+@font-face {
+  font-family: "TuiBoxConsolas";
+  font-weight: 400 700;
+  font-style: normal;
+  src: local("Consolas");
+  size-adjust: 109.13%;
+  unicode-range: U+2500-257F;
+}
+
+@font-face {
+  font-family: "TuiMenlo";
+  font-weight: 400;
+  font-style: normal;
+  src: local("Menlo Regular"), local("Menlo-Regular"), local("DejaVu Sans Mono"), local("DejaVuSansMono");
+  size-adjust: 99.65%;
+}
+
+@font-face {
+  font-family: "TuiMenlo";
+  font-weight: 500 700;
+  font-style: normal;
+  src: local("Menlo Bold"), local("Menlo-Bold"), local("DejaVu Sans Mono Bold"), local("DejaVuSansMono-Bold");
+  size-adjust: 99.65%;
+}
+
+@font-face {
+  font-family: "TuiCascadia";
+  font-weight: 400 700;
+  font-style: normal;
+  src: local("Cascadia Mono"), local("CascadiaMono-Regular");
+  size-adjust: 102.57%;
+}
+
+@font-face {
+  font-family: "TuiConsolas";
+  font-weight: 400 700;
+  font-style: normal;
+  src: local("Consolas");
+  size-adjust: 109.13%;
+}
+
+.demo-terminal, [data-demo] {
+  min-width: 0;
+  max-width: 100%;
+  container-type: inline-size;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.demo-title, .hero .demo[data-demo]::before {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  font: 12px/1.5 var(--font-mono);
+}
+
+.hero .demo[data-demo]::before {
+  content: "specdev tui";
+  display: block;
+}
+
+pre.tui, .crew-pane pre {
+  --tui-padding: 12px;
+  max-width: 100%;
+  overflow: auto;
+  overflow-wrap: normal;
+  font: 12px/1 var(--font-mono);
+  // Leave one pixel for rounding the font size and glyph positions.
+  font-size: min(var(--tui-max-size, 15px), calc((100cqi - 2 * var(--tui-padding) - 1px) / (var(--cols) * 0.6)));
+  font-variant-ligatures: none;
+  letter-spacing: 0;
+  white-space: pre;
+}
+
+pre.tui {
+  --tui-font: "JetBrains Mono", "TuiJetBrainsLocal", "TuiBox", "TuiBoxNoto", "TuiBoxCascadia", "TuiBoxConsolas", "TuiMenlo", "Noto Sans Mono", "Roboto Mono", "TuiCascadia", "TuiConsolas", Menlo, "DejaVu Sans Mono", Consolas, monospace;
+  --tui-ink: var(--text);
+  --tui-surface: var(--bg);
+  padding: var(--tui-padding);
+  border: 0;
+  border-radius: 0;
+  background: var(--tui-surface);
+  color: var(--tui-ink);
+  font-family: var(--tui-font);
+  line-height: 1.12;
+  font-kerning: none;
+  font-synthesis: none;
+  font-variant-east-asian: normal;
+  text-rendering: auto;
+
+  > .tui-grid {
+    display: block;
+    width: calc(var(--cols) * 1ch);
+    margin-inline: auto;
+    white-space: normal;
+  }
+
+  .tui-row {
+    display: flex;
+    flex-wrap: nowrap;
+    width: 100%;
+    height: 1.12em;
+    height: 1lh;
+    line-height: inherit;
+    white-space: pre;
+
+    > span {
+      flex: none;
+      height: 100%;
+      line-height: inherit;
+      color: var(--tui-fg, var(--tui-ink));
+      background-color: var(--tui-bg, transparent);
+    }
+
+    > span.tui-cell {
+      flex: 0 0 1ch;
+      text-align: center;
+    }
+
+    > span.b { font-weight: 600; }
+    > span.tui-box { font-weight: 400; }
+    > span.i { font-style: italic; }
+    > span.d { opacity: .72; }
+    > span.u { text-decoration: underline; }
+    > span.r {
+      color: var(--tui-bg, var(--tui-surface));
+      background-color: var(--tui-fg, var(--tui-ink));
+    }
+  }
+
+  &.tui-light {
+    --tui-ink: var(--bg);
+    --tui-surface: var(--text);
+  }
+}
+
+$tui-colors: (
+  "black": var(--bg),
+  "red": #ff727e,
+  "green": #7edcaf,
+  "yellow": #ffd370,
+  "blue": #83a7ff,
+  "magenta": var(--pink),
+  "cyan": var(--cyan),
+  "gray": var(--muted),
+  "dark-gray": var(--faint),
+  "white": var(--text),
+  "light-red": #ffa8ae,
+  "light-green": #acf2cf,
+  "light-yellow": #ffe5a4,
+  "light-blue": #b7ccff,
+  "light-magenta": var(--primary-hover),
+  "light-cyan": #a0f0fa,
+);
+
+@each $name, $color in $tui-colors {
+  .tui #{".fg-" + $name} { --tui-fg: #{$color}; }
+  .tui #{".bg-" + $name} { --tui-bg: #{$color}; }
+}
+
+.demo-caption {
+  padding: 10px 14px 0;
+  color: var(--prose);
+  font-size: 14px;
+  min-height: 3.5em;
+}
+
+.demo-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px 14px;
+
+  button {
+    min-width: 70px;
+    padding: 5px 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    color: var(--text);
+    font: 500 13px/1.5 var(--font-sans);
+    cursor: pointer;
+
+    &:hover { border-color: var(--cyan); }
+  }
+}
+
+.demo-controls button:focus-visible, pre.tui:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+
+.tui-page {
+  .hero { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .hero-description { margin-bottom: 0; }
+
+  .tui-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 24px;
+  }
+
+  .tui-notes {
+    display: grid;
+    gap: 12px;
+    color: var(--prose);
+
+    strong { color: var(--text); }
+  }
+
+  kbd {
+    color: var(--text);
+    font: .87em var(--font-mono);
+  }
+}
+
+@media (max-width: 760px) {
+  .tui-page .tui-layout { grid-template-columns: minmax(0, 1fr); }
+}
+
+.crew-page {
+  .hero { grid-template-columns: minmax(0, 1fr); gap: 12px; padding-bottom: 36px; }
+
+  .crew-workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: 24px;
+    align-items: start;
+  }
+
+  .crew-config {
+    padding: 16px;
+    overflow: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    font: 13px/1.6 var(--font-mono);
+  }
+
+  .crew-notes {
+    display: grid;
+    gap: 14px;
+    color: var(--prose);
+    overflow-wrap: anywhere;
+
+    strong { color: var(--text); }
+    a { color: var(--cyan); }
+  }
+
+  .crew-demo { margin-top: 28px; }
+}
+
+.crew-screen {
+  --crew-idle: var(--muted);
+  --crew-working: #{map-get($tui-colors, "yellow")};
+  --crew-done: #{map-get($tui-colors, "green")};
+  --crew-blocked: #{map-get($tui-colors, "red")};
+  font: 13px/1.5 var(--font-mono);
+}
+
+.crew-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 12px 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+
+  li { padding: 4px 12px; border-bottom: 2px solid transparent; }
+  [aria-current] { color: var(--text); border-color: var(--pink); }
+}
+
+.crew-stage {
+  display: grid;
+  background: var(--bg);
+
+  > div { grid-area: 1 / 1; min-width: 0; }
+  > [hidden] { display: block; visibility: hidden; }
+  > .crew-panes { display: grid; }
+}
+
+.crew-panes {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(10rem, auto));
+  gap: 1px;
+  background: var(--border);
+}
+
+.crew-pane {
+  min-width: 0;
+  container-type: inline-size;
+  background: var(--bg);
+
+  &[data-pane="orch"] { grid-row: span 2; }
+
+  h3 {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    padding: 8px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+
+  pre {
+    --tui-max-size: 13px;
+    padding: 10px var(--tui-padding);
+    color: var(--prose);
+  }
+}
+
+.crew-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--status-color, var(--crew-idle));
+
+  &::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+}
+
+.crew-pane[data-status="working"] { --status-color: var(--crew-working); }
+.crew-pane[data-status="done"] { --status-color: var(--crew-done); }
+.crew-pane[data-status="blocked"] { --status-color: var(--crew-blocked); }
+
+.crew-mailbox {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+  min-height: 4.5em;
+  padding: 9px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+
+  strong { color: var(--cyan); }
+  p { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+
+@media (max-width: 760px) {
+  .crew-page .crew-workspace { grid-template-columns: minmax(0, 1fr); }
+  .crew-panes { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .crew-pane { min-height: 7rem; }
+  .crew-pane[data-pane="orch"] { grid-row: auto; }
+}

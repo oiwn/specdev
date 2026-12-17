@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}{{ section.title }} — specdev{% endblock title %}
+{% block description %}{{ section.description }}{% endblock description %}
+{% block canonical %}<link rel="canonical" href="{{ section.permalink | safe }}">{% endblock canonical %}
+{% block content %}
+{% set agents = get_section(path="agents/_index.md") %}
+<main id="main" class="shell docs-layout">
+  <aside class="docs-sidebar">
+    <details open><summary>Agent skills</summary><nav aria-label="Agent skills">
+      <a href="{{ agents.permalink | safe }}">Overview</a>
+      {% for subpath in agents.subsections %}
+      {% set sub = get_section(path=subpath) %}
+      <a href="{{ sub.permalink | safe }}"{% if sub.path == section.path %} aria-current="page"{% endif %}>{{ sub.title }}</a>
+      {% for child in sub.pages %}<a class="sidebar-sub" href="{{ child.permalink | safe }}">{{ child.title }}</a>{% endfor %}
+      {% endfor %}
+      {% for guide in agents.pages %}<a href="{{ guide.permalink | safe }}">{{ guide.title }}</a>{% endfor %}
+    </nav></details>
+    {% if section.extra.skill_source is defined %}<a class="sidebar-source" href="{{ config.extra.repository }}/blob/main/{{ section.extra.skill_source }}">View source on GitHub</a>{% endif %}
+    {% if section.extra.markdown is defined %}<a class="sidebar-source" href="{{ config.base_url | safe }}{{ section.extra.markdown }}">Plain Markdown</a>{% endif %}
+  </aside>
+  <article class="doc-article">
+    <p class="eyebrow">Agents / {{ section.title }}</p>
+    <div class="prose">{{ section.content | safe }}</div>
+    {% if section.pages %}
+    <section class="agent-refs">
+      <h2>Reference pages</h2>
+      <div class="guide-grid">
+        {% for child in section.pages %}
+        <a class="card" href="{{ child.permalink | safe }}"><h3>{{ child.title }}</h3><p>{{ child.description }}</p><span class="more">Read reference →</span></a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+    <div class="doc-bottom">
+      <a href="{{ agents.permalink | safe }}">← All skills</a>
+      {% if section.extra.markdown is defined %}<a href="{{ config.base_url | safe }}{{ section.extra.markdown }}">Markdown copy</a>{% endif %}
+    </div>
+  </article>
+  <aside class="docs-toc" aria-label="On this page"><p class="eyebrow">On this page</p><nav>{% for heading in section.toc %}{% for child in heading.children %}<a href="#{{ child.id }}">{{ child.title }}</a>{% endfor %}{% endfor %}</nav></aside>
+</main>
+{% endblock content %}

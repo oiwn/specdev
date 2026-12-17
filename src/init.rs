@@ -14,7 +14,7 @@ const OVERVIEW_TEMPLATE: &str = "\
 ## Gotchas / Knowledge
 ";
 
-/// ctx.md always carries this header; the no-task state is header-only, not blank.
+/// ctx.md always carries this header; the initial state is header-only, not blank.
 const CTX_TEMPLATE: &str = "# Current Task Context\n";
 
 const ROADMAP_TEMPLATE: &str = "\
@@ -42,7 +42,7 @@ Code smells, duplication, and refactor notes. Read on demand only — not sessio
 const CHANGELOG_TEMPLATE: &str = "\
 # Changelog
 
-Completed tasks, newest entry at the top, dated. `specdev task done` adds an entry for each finished task file; work done directly in `specs/ctx.md` is moved here once every checkbox in its plan is done. Coexists with any conventional release notes already here.
+Completed tasks, newest entry at the top, dated. `specdev task done` adds an entry for each finished stored task; work done directly in `specs/ctx.md` is moved here once every checkbox in its plan is done. Coexists with any conventional release notes already here.
 
 <!-- Entry template:
 ## YYYY-MM-DD — <task title>
@@ -54,15 +54,18 @@ Completed tasks, newest entry at the top, dated. `specdev task done` adds an ent
 
 /// The specdev section injected into a project's `AGENTS.md`. Deliberately a
 /// minimal pointer — the full workflow lives in the agent skill
-/// (`skills/SKILL.md`). Wrapped in markers so `init` can append idempotently.
+/// (`skills/specdev/SKILL.md`). Wrapped in markers so `init` can append idempotently.
 const AGENTS_MARKER: &str = "<!-- BEGIN specdev -->";
 const AGENTS_SECTION: &str = "\
 <!-- BEGIN specdev -->
 ## specdev
 
-This project uses **specdev** (specification-driven development). Load the
-specdev skill when starting a session, continuing from specs, or picking up a
-task. Always read `specs/overview.md` and `specs/ctx.md` before coding.
+This project uses **specdev** (specification-driven development). The
+specdev skill is for the orchestrator or a solo agent: load it when starting a
+session, continuing from specs, or picking up a task, and always read
+`specs/overview.md` and `specs/ctx.md` before coding. A worker prompted by an
+orchestrator follows only that prompt and the `crew` skill, and
+does not load the specdev skill.
 <!-- END specdev -->
 ";
 
@@ -74,8 +77,28 @@ const SPEC_CORE_FILES: [&str; 5] = [
     "cleanup.md",
 ];
 
-pub fn run() -> Result<(), Error> {
-    init_at(Path::new("specs"))
+/// Scaffold `specs/`, then offer to trust this directory for specdev-server.
+/// The trust step runs on every `init`, also when specs/ is complete.
+pub fn run(yes: bool) -> Result<(), Error> {
+    use std::io::IsTerminal;
+    init_at(Path::new("specs"))?;
+    let root = crate::trust::project_root()?;
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let input: Option<&mut dyn std::io::BufRead> = if stdin.is_terminal() {
+        Some(&mut lock)
+    } else {
+        None
+    };
+    let outcome = crate::trust::offer(&root, &crate::trust::home(), yes, input)?;
+    if matches!(
+        outcome,
+        crate::trust::Outcome::Added | crate::trust::Outcome::AlreadyTrusted
+    ) {
+        let slug = crate::trust::project_slug(&root)?;
+        crate::project::show_if_running(&slug)?;
+    }
+    Ok(())
 }
 
 pub fn init_at(specs_dir: &Path) -> Result<(), Error> {
@@ -89,7 +112,6 @@ pub fn init_at(specs_dir: &Path) -> Result<(), Error> {
             && root.join("CHANGELOG.md").exists()
             && agents_has_section(root)
             && root.join(CONFIG_FILE).exists()
-            && specs_dir.join("tasks").join("done").is_dir()
         {
             println!("specs/ already initialized with all core files.");
             return Ok(());
@@ -108,18 +130,8 @@ pub fn init_at(specs_dir: &Path) -> Result<(), Error> {
     write_if_missing(&root.join("CHANGELOG.md"), CHANGELOG_TEMPLATE)?;
     ensure_agents_section(root)?;
     write_if_missing(&root.join(CONFIG_FILE), DEFAULT_TOML)?;
-    ensure_dir(&specs_dir.join("tasks"))?;
-    ensure_dir(&specs_dir.join("tasks").join("done"))?;
 
     println!("Done.");
-    Ok(())
-}
-
-fn ensure_dir(path: &Path) -> Result<(), Error> {
-    if !path.is_dir() {
-        fs::create_dir_all(path)?;
-        println!("  Created {}/", path.display());
-    }
     Ok(())
 }
 
@@ -184,8 +196,7 @@ mod tests {
         }
         assert!(tmp.path().join("CHANGELOG.md").exists());
         assert!(tmp.path().join("AGENTS.md").exists());
-        assert!(specs.join("tasks").is_dir());
-        assert!(specs.join("tasks").join("done").is_dir());
+        assert!(!specs.join("tasks").exists(), "no Markdown task directory");
         let config = fs::read_to_string(tmp.path().join(CONFIG_FILE)).unwrap();
         assert_eq!(config, DEFAULT_TOML);
     }
@@ -385,11 +396,13 @@ mod tests {
         // user content fully preserved
         assert!(agents.starts_with("# My Project"));
         assert!(agents.contains("Custom rules go here."));
-        // section appended
+        // section appended: the specdev skill is for the orchestrator or a
+        // solo agent; a worker prompted by an orchestrator stays on `crew`
         assert!(agents.contains("<!-- BEGIN specdev -->"));
         assert!(agents.contains("<!-- END specdev -->"));
-        assert!(agents.contains("Load the"));
-        assert!(agents.contains("specdev skill"));
+        assert!(agents.contains("for the orchestrator or a solo agent"));
+        assert!(agents.contains("`crew` skill"));
+        assert!(agents.contains("does not load the specdev skill"));
         // exactly one section, not duplicated
         assert_eq!(agents.matches("<!-- BEGIN specdev -->").count(), 1);
     }

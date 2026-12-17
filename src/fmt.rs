@@ -4,6 +4,7 @@
 //! are comes from `md::fmt_facts`; nothing here parses Markdown.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +14,6 @@ use crate::Error;
 use crate::diag::Diagnostic;
 use crate::md;
 use crate::output::{self, Format, Report};
-use crate::task::TASKS_DIR;
 
 pub fn run(
     root: &Path,
@@ -52,7 +52,7 @@ pub fn run(
         if normalized == content {
             report.unchanged += 1;
         } else {
-            fs::write(&path, normalized)?;
+            crate::lock::write_atomic(&path, normalized)?;
             report.changed.push(path.display().to_string());
         }
     }
@@ -60,8 +60,8 @@ pub fn run(
 }
 
 /// Explicit paths may only narrow the default set: every target must be one
-/// of `default_files`. Anything else (`README.md`, `specs/tasks/done/…`,
-/// `_index.md`) is refused before a single read or write.
+/// of `default_files`. Anything else (`README.md`, ignored generated files)
+/// is refused before a single read or write.
 fn resolve_targets(
     root: &Path,
     files: &[PathBuf],
@@ -89,14 +89,14 @@ fn resolve_targets(
         Ok(targets)
     } else {
         Err(Error::Usage(format!(
-            "fmt covers only specs/*.md and open task files; not {}",
+            "fmt covers only Markdown under specs/ and open tracks; not {}",
             rejected.join(", ")
         )))
     }
 }
 
-/// `specs/*.md` and the open task files `specs/tasks/*.md` (no generated
-/// `_` files, nothing in `done/`).
+/// Markdown under `specs/` (no generated `_` files, nested tracks, or legacy
+/// tasks) and the open tracks `specs/tracks/*.md`.
 pub fn default_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let specs = root.join("specs");
     if !specs.is_dir() {
@@ -104,28 +104,73 @@ pub fn default_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
             "No specs/ directory found. Run `specdev init` first.".to_string(),
         ));
     }
-    let mut files = markdown_in(&specs)?;
-    let tasks = root.join(TASKS_DIR);
-    if tasks.is_dir() {
-        files.extend(markdown_in(&tasks)?);
-    }
+    let mut files = markdown_files(&specs)?;
+    files.extend(crate::track::files(root)?);
     Ok(files)
 }
 
-fn markdown_in(dir: &Path) -> Result<Vec<PathBuf>, Error> {
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension().is_some_and(|e| e == "md")
-                && !p
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('_'))
-        })
-        .collect();
-    files.sort();
-    Ok(files)
+/// The Markdown files and directories found by the recursive specs walker.
+#[derive(Debug)]
+pub struct MarkdownListing {
+    pub files: Vec<PathBuf>,
+    pub directories: Vec<PathBuf>,
+}
+
+/// Markdown files under `dir`, sorted by relative path, and every directory
+/// visited. `dir` is expected to be `specs/`: its `tracks/` and legacy `tasks/`
+/// children are left to their own handling, hidden and `_`-prefixed entries
+/// are ignored, symlinked directories are not followed, and traversal stops
+/// below three folder levels.
+pub fn markdown_listing(dir: &Path) -> Result<MarkdownListing, Error> {
+    let mut listing = MarkdownListing {
+        files: Vec::new(),
+        directories: Vec::new(),
+    };
+    walk_markdown(dir, 0, &mut listing)?;
+    listing.files.sort();
+    listing.directories.sort();
+    Ok(listing)
+}
+
+/// The recursive specs walker's Markdown files, without its directory stamps.
+pub fn markdown_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
+    Ok(markdown_listing(dir)?.files)
+}
+
+fn walk_markdown(
+    dir: &Path,
+    depth: usize,
+    listing: &mut MarkdownListing,
+) -> Result<(), Error> {
+    listing.directories.push(dir.to_path_buf());
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if ignored_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if file_type.is_dir() {
+            let reserved = depth == 0 && (name == "tracks" || name == "tasks");
+            if depth < 3 && !reserved {
+                walk_markdown(&path, depth + 1, listing)?;
+            }
+        } else if path.is_file()
+            && path.extension().is_some_and(|extension| extension == "md")
+        {
+            listing.files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn ignored_name(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with('.') || name.starts_with('_')
 }
 
 fn read(path: &Path) -> Result<String, Error> {
@@ -267,34 +312,127 @@ impl Report for FmtCheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::Task;
 
     #[test]
     fn explicit_paths_must_be_in_the_default_set() {
         let tmp = tempfile::tempdir().unwrap();
         let specs = tmp.path().join("specs");
-        fs::create_dir_all(specs.join("tasks/done")).unwrap();
+        fs::create_dir_all(specs.join("archive")).unwrap();
         fs::write(specs.join("ctx.md"), "# Current Task Context\n").unwrap();
-        fs::write(specs.join("tasks/done/0001-x.md"), "# done\n").unwrap();
-        fs::write(specs.join("tasks/_index.md"), "generated\n").unwrap();
+        fs::write(specs.join("archive/old.md"), "# old\n").unwrap();
         fs::write(tmp.path().join("README.md"), "# read\n").unwrap();
 
         let allowed = default_files(tmp.path()).unwrap();
-        assert_eq!(allowed, vec![specs.join("ctx.md")]);
+        assert_eq!(
+            allowed,
+            vec![specs.join("archive/old.md"), specs.join("ctx.md")]
+        );
 
-        let ok = resolve_targets(tmp.path(), &["specs/ctx.md".into()], &allowed)
-            .unwrap();
-        assert_eq!(ok, vec![specs.join("ctx.md")]);
+        let ok = resolve_targets(
+            tmp.path(),
+            &["specs/ctx.md".into(), "specs/archive/old.md".into()],
+            &allowed,
+        )
+        .unwrap();
+        assert_eq!(ok, vec![specs.join("archive/old.md"), specs.join("ctx.md")]);
 
-        for bad in [
-            "README.md",
-            "specs/tasks/done/0001-x.md",
-            "specs/tasks/_index.md",
-        ] {
+        for bad in ["README.md", "specs/_generated.md"] {
             let err =
                 resolve_targets(tmp.path(), &[bad.into()], &allowed).unwrap_err();
             assert!(err.to_string().contains(bad), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn markdown_listing_is_recursive_and_sorted_by_relative_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let specs = tmp.path().join("specs");
+        for path in [
+            "zebra.md",
+            "research/latency.md",
+            "alpha/deep/measurement.md",
+            "alpha/notes.md",
+            "beta/notes.md",
+        ] {
+            let path = specs.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "# Notes\n").unwrap();
+        }
+
+        let listing = markdown_listing(&specs).unwrap();
+        assert_eq!(
+            listing.files,
+            vec![
+                specs.join("alpha/deep/measurement.md"),
+                specs.join("alpha/notes.md"),
+                specs.join("beta/notes.md"),
+                specs.join("research/latency.md"),
+                specs.join("zebra.md"),
+            ]
+        );
+        assert_eq!(
+            listing.directories,
+            vec![
+                specs.clone(),
+                specs.join("alpha"),
+                specs.join("alpha/deep"),
+                specs.join("beta"),
+                specs.join("research"),
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_listing_skips_reserved_hidden_generated_deep_and_symlinked_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let specs = tmp.path().join("specs");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("escape.md"), "# Outside\n").unwrap();
+        for path in [
+            "ctx.md",
+            "tracks/open.md",
+            "tasks/legacy.md",
+            ".hidden.md",
+            ".hidden/note.md",
+            "_generated.md",
+            "_drafts/note.md",
+            "one/two/three/allowed.md",
+            "one/two/three/four/too-deep.md",
+        ] {
+            let path = specs.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "# Notes\n").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, specs.join("linked")).unwrap();
+
+        let listing = markdown_listing(&specs).unwrap();
+        assert_eq!(
+            listing.files,
+            vec![specs.join("ctx.md"), specs.join("one/two/three/allowed.md")]
+        );
+        assert_eq!(
+            listing.directories,
+            vec![
+                specs.clone(),
+                specs.join("one"),
+                specs.join("one/two"),
+                specs.join("one/two/three"),
+            ]
+        );
+
+        // Tracks are absent from the walker, then added exactly once by the
+        // default set's dedicated track listing.
+        let defaults = default_files(tmp.path()).unwrap();
+        assert_eq!(
+            defaults,
+            vec![
+                specs.join("ctx.md"),
+                specs.join("one/two/three/allowed.md"),
+                specs.join("tracks/open.md"),
+            ]
+        );
     }
 
     #[test]
@@ -380,34 +518,6 @@ wrapped
 A [link](https://example.com) and *emphasis* stay as written.
 ";
         assert_eq!(fmt(content), content);
-    }
-
-    #[test]
-    fn task_files_still_parse_after_fmt() {
-        let content = "\
----
-id: 0001-x
-status: draft
-scope: [src/a.rs]
-created: 2026-10-04
----
-# Task: x
-## Plan
-* [ ] a step that is
-  wrapped
-
-## Log
-
-- 2026-10-04 created: x
-";
-        let out = fmt(content);
-        let task = Task::parse(Path::new("specs/tasks/0001-x.md"), &out).unwrap();
-        assert_eq!(task.log.len(), 1);
-        assert!(
-            out.contains("# Task: x\n\n## Plan\n\n- [ ] a step that is wrapped\n"),
-            "got {out:?}"
-        );
-        assert!(out.starts_with("---\nid: 0001-x\nstatus: draft\n"));
     }
 
     #[test]

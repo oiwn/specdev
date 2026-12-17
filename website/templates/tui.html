@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}Terminal UI · specdev{% endblock title %}
+{% block description %}Browse specs, review task plans, and tick manual checks with specdev tui.{% endblock description %}
+{% block canonical %}<link rel="canonical" href="{{ page.permalink | safe }}">{% endblock canonical %}
+{% block content %}
+<main id="main" class="tui-page">
+  <section class="hero shell" aria-labelledby="tui-title">
+    <div>
+      <h1 id="tui-title">Review specs <span>in your terminal</span></h1>
+      <p class="hero-lead">Run <code>specdev tui</code> from your project to read specs, discuss a draft, and approve its plan.</p>
+    </div>
+    <figure data-demo="{{ get_url(path='demos/tui-review.json') }}">
+      <figcaption class="demo-title">specdev tui · Review a draft</figcaption>
+      {% include "partials/tui-review.html" %}
+    </figure>
+  </section>
+
+  <section class="section shell" aria-labelledby="layout-title">
+    <div class="section-head">
+      <h2 id="layout-title">Find your place</h2>
+      <p>Move through entries on the left and read their previews on the right. Press <kbd>Tab</kbd> to switch panes.</p>
+    </div>
+    <div class="tui-layout">
+      <figure class="demo-terminal">
+        <figcaption class="demo-title">specdev tui · Files, view, and status</figcaption>
+        {% include "partials/tui-review.html" %}
+      </figure>
+      <ul class="tui-notes">
+        <li><strong>Left · Files pane.</strong> Find tracks, stored tasks, and specs. Each task row opens with one icon for its state; press <kbd>L</kbd> for the legend. Expand <code>done</code> for closed tasks.</li>
+        <li><strong>Right · View.</strong> Read the selected entry by Markdown block. A stored task also shows its progress and whose move it is.</li>
+        <li><strong>Bottom · Status bar.</strong> See keys for the current mode and notices about saves or an offline store.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="section shell" aria-labelledby="remarks-title">
+    <div class="section-head">
+      <h2 id="remarks-title">Keep the conversation beside the text</h2>
+      <p>Press <kbd>c</kbd> on a paragraph or a selected list item to compose a remark. <kbd>Enter</kbd> saves it under the target. When the agent answers with <code>&amp;&amp;&amp;</code>, press <kbd>e</kbd> or <kbd>Enter</kbd> on the target to follow up. The same keys let you reword your newest unanswered remark.</p>
+    </div>
+  </section>
+
+  <section class="section shell" aria-labelledby="checks-title">
+    <div class="section-head">
+      <h2 id="checks-title">Tick a check and read what happened</h2>
+      <p>Step into a stored task's Manual checks list with <kbd>→</kbd>, select a checkbox, and press <kbd>Space</kbd>. The timeline below the task records who ticked a check or edited the plan. To say something about the task, press <kbd>c</kbd> on a line and leave a <code>^^^</code> remark in the task itself. <code>specdev task log &lt;id&gt;</code> prints the same events.</p>
+    </div>
+    <figure data-demo="{{ get_url(path='demos/tui-tick.json') }}">
+      <figcaption class="demo-title">specdev tui · Manual checks and timeline</figcaption>
+      {% include "partials/tui-tick.html" %}
+    </figure>
+  </section>
+
+  <section class="section shell" aria-labelledby="confirm-title">
+    <div class="section-head">
+      <h2 id="confirm-title">Approve a draft or delete a closed task</h2>
+    </div>
+    <ul class="tui-notes">
+      <li><strong>Approve.</strong> Once the draft is ready and its remarks are answered, press <kbd>a</kbd>. The window says what approving does; confirm with <kbd>y</kbd> and the header and the task list mark the draft <code>approved</code>, waiting for the agent.</li>
+      <li><strong>Delete.</strong> Expand <code>done</code>, select a done or dropped task, and press <kbd>d</kbd>. The confirmation names the task and warns that its timeline and links will be removed too. Press <kbd>y</kbd> to delete it.</li>
+      <li>In either confirmation box, press <kbd>n</kbd> or <kbd>Esc</kbd> to cancel.</li>
+    </ul>
+  </section>
+
+  <section class="section shell" aria-labelledby="themes-title">
+    <div class="section-head">
+      <h2 id="themes-title">Open the command palette</h2>
+      <p>Press <kbd>Ctrl+P</kbd> and type to filter commands such as Statistics and Switch theme. In the theme picker, use <kbd>↑</kbd> and <kbd>↓</kbd> to preview Default, Light, High Contrast, and Calm. Press <kbd>Enter</kbd> to save your choice or <kbd>Esc</kbd> to restore your previous theme.</p>
+    </div>
+    <figure data-demo="{{ get_url(path='demos/tui-themes.json') }}" data-light-frame="4">
+      <figcaption class="demo-title">specdev tui · Switch theme</figcaption>
+      {% include "partials/tui-themes.html" %}
+    </figure>
+  </section>
+
+  <section class="section shell" aria-labelledby="keys-title">
+    <div class="section-head"><h2 id="keys-title">Key reference</h2></div>
+    <ul class="tui-notes">
+      <li><strong>Browse.</strong> <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>k</kbd>/<kbd>j</kbd> move. <kbd>t</kbd>, <kbd>r</kbd>, and <kbd>s</kbd> jump to tasks, tracks, and specs.</li>
+      <li><strong>Read.</strong> <kbd>Tab</kbd> switches panes. In the view, <kbd>→</kbd> steps into a list and <kbd>←</kbd> returns to block mode.</li>
+      <li><strong>Review.</strong> <kbd>c</kbd> adds a remark, <kbd>e</kbd> continues a thread, <kbd>a</kbd> comments on a stored task, and <kbd>Space</kbd> toggles a selected stored-task checkbox.</li>
+      <li><strong>Act.</strong> <kbd>a</kbd> approves a draft. <kbd>d</kbd> deletes an unanswered remark or a selected closed task.</li>
+      <li><strong>Commands.</strong> <kbd>Ctrl+P</kbd> opens the palette, <kbd>?</kbd> opens keyboard help, <kbd>L</kbd> shows the legend of task icons, and <kbd>q</kbd> quits.</li>
+    </ul>
+  </section>
+
+  <section class="section shell" aria-labelledby="settings-title">
+    <div class="section-head">
+      <h2 id="settings-title">TUI settings</h2>
+      <p>See the <a href="{{ get_url(path='@/docs/configuration.md') }}#tui-viewer">configuration guide</a> for palette keys and theme options.</p>
+    </div>
+    <ul class="tui-notes">
+      <li>In <code>specdev.toml</code>, <code>[tui]</code> sets <code>confirm_quit</code> and <code>confirm_delete</code>. Both default to <code>true</code>.</li>
+      <li>The theme picker saves <code>theme</code> in <code>~/.specdev/tui.toml</code>, or <code>$SPECDEV_HOME/tui.toml</code> when set.</li>
+      <li>Use <code>[tui.palette]</code> in <code>specdev.toml</code> to override individual colors in the chosen theme. Values can be color names or <code>#rrggbb</code>.</li>
+    </ul>
+  </section>
+</main>
+<script src="{{ get_url(path='js/demo.js') }}" defer></script>
+{% endblock content %}

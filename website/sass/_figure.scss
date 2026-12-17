@@ -1,0 +1,167 @@
+@property --spin {
+  syntax: '<angle>';
+  inherits: true;
+  initial-value: 0deg;
+}
+
+@property --roll {
+  syntax: '<angle>';
+  inherits: true;
+  initial-value: 0deg;
+}
+
+@property --pitch {
+  syntax: '<angle>';
+  inherits: true;
+  initial-value: 0deg;
+}
+
+@property --tilt {
+  syntax: '<angle>';
+  inherits: true;
+  initial-value: 68deg;
+}
+
+.torus {
+  --size: var(--torus-size, min(40rem, 55vw));
+  --major: calc(var(--size) * .32);
+  --minor: calc(var(--size) * .16);
+  position: absolute;
+  z-index: -1;
+  left: var(--torus-x, 84%);
+  top: var(--torus-y, 15rem);
+  width: var(--size);
+  height: var(--size);
+  transform: translate(-50%, -50%);
+  opacity: var(--torus-opacity, .85);
+  perspective: 1200px;
+  pointer-events: none;
+  mask-image: linear-gradient(90deg, transparent, #000 38%);
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 38%);
+}
+
+.torus::before {
+  content: "";
+  position: absolute;
+  inset: 8%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--cyan) 16%, transparent) 0%,
+    color-mix(in srgb, var(--pink) 8%, transparent) 44%,
+    transparent 72%
+  );
+  pointer-events: none;
+}
+
+.torus-body {
+  --tilt: 68deg;
+  --spin: 30deg;
+  --roll: -12deg;
+  --pitch: 6deg;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transform: rotateZ(var(--roll)) rotateX(calc(var(--tilt) + var(--pitch))) rotateY(var(--spin));
+}
+
+.torus-meridian,
+.torus-lat,
+.torus-dot {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  border-radius: 50%;
+}
+
+.torus-meridian {
+  width: calc(var(--minor) * 2);
+  height: calc(var(--minor) * 2);
+  border: 1px solid color-mix(in srgb, var(--cyan) 35%, transparent);
+  box-shadow:
+    0 0 .5rem color-mix(in srgb, var(--cyan) 30%, transparent),
+    inset 0 0 .45rem color-mix(in srgb, var(--cyan) 14%, transparent);
+  transform: rotateY(calc(var(--i) * 360deg / var(--n))) translateX(var(--major));
+}
+
+.torus-lat {
+  border: 1px solid color-mix(in srgb, var(--cyan) 38%, transparent);
+  box-shadow:
+    0 0 .6rem color-mix(in srgb, var(--cyan) 35%, transparent),
+    inset 0 0 .45rem color-mix(in srgb, var(--cyan) 16%, transparent);
+  transform: rotateX(90deg);
+}
+
+.torus-lat-inner {
+  width: calc((var(--major) - var(--minor)) * 2);
+  height: calc((var(--major) - var(--minor)) * 2);
+}
+
+.torus-lat-mid {
+  width: calc(var(--major) * 2);
+  height: calc(var(--major) * 2);
+  border-color: color-mix(in srgb, var(--cyan) 28%, transparent);
+}
+
+.torus-lat-outer {
+  width: calc((var(--major) + var(--minor)) * 2);
+  height: calc((var(--major) + var(--minor)) * 2);
+}
+
+.torus-dot {
+  --a: calc(var(--k) * 360deg / var(--m));
+  width: .34rem;
+  height: .34rem;
+  background: var(--pink);
+  box-shadow:
+    0 0 .35rem var(--pink),
+    0 0 .85rem color-mix(in srgb, var(--pink) 72%, transparent);
+  transform:
+    rotateY(var(--a))
+    translateX(calc(var(--major) + var(--minor)))
+    rotateY(calc((var(--a) + var(--spin)) * -1))
+    rotateX(calc((var(--tilt) + var(--pitch)) * -1));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .torus-body {
+    animation:
+      torus-spin 90s linear infinite,
+      torus-roll 37s ease-in-out infinite alternate,
+      torus-pitch 23s ease-in-out infinite alternate;
+  }
+
+  @keyframes torus-spin {
+    from { --spin: 0deg; }
+    to { --spin: 360deg; }
+  }
+
+  @keyframes torus-roll {
+    from { --roll: -24deg; }
+    to { --roll: 24deg; }
+  }
+
+  @keyframes torus-pitch {
+    from { --pitch: -14deg; }
+    to { --pitch: 14deg; }
+  }
+}
+
+@media (max-width: 48rem) {
+  .torus {
+    --size: 70vw;
+    left: 50%;
+    top: 11rem;
+    opacity: .55;
+    mask-image: linear-gradient(180deg, #000 35%, transparent 100%);
+    -webkit-mask-image: linear-gradient(180deg, #000 35%, transparent 100%);
+  }
+}
+
+@media (max-width: 40rem) {
+  .torus-lat,
+  .torus-dot {
+    display: none;
+  }
+}

@@ -1,0 +1,22 @@
+(
+    session: "specdev",
+    workspace: (label: "specdev", cwd: "."),
+    environment: {
+        "RUST_LOG": "info",
+        "SPECDEV_ENV": "dev",
+        "EDITOR": "hx",
+    },
+    tabs: [
+        (label: "spec", layout: Cmd("specdev tui")),
+        (label: "crew", focus: true, layout: Split(Right, 0.5,
+            Agent(name: "orch", kind: "claude", env: { "SPECDEV_SESSION": "orch" }),
+            Split(Down, 0.5,
+                Agent(name: "worker-1", kind: "opencode", env: { "SPECDEV_SESSION": "worker-1", "SPECDEV_AGENT": "worker-1" }),
+                Agent(name: "worker-2", kind: "opencode", env: { "SPECDEV_SESSION": "worker-2", "SPECDEV_AGENT": "worker-2" }),
+            ),
+        )),
+        (label: "code", layout: Cmd("hx")),
+        (label: "cmd", layout: Cmd("eza --long")),
+        (label: "files", layout: Cmd("yazi")),
+    ],
+)
