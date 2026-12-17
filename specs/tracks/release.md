@@ -17,7 +17,7 @@ Sibling tracks: `ui.md` (TUI and CLI output, spec `specs/tui.md`) and `workflow.
   - hosted Jev through the server (to become off by default, o5is);
   - `ws up`, `ws down` and `ws status`.
 - Versions are bumped; none of the four crates is on crates.io yet. Much of it is uncommitted on `dev` (the operator commits).
-- Draft tasks for the release: tmnq (release binaries), jzxs (packaging), 54e5, qnon.
+- Draft tasks for the release: tmnq (release binaries), jzxs (packaging). Done 2026-12-17: 54e5 (service restart), qnon (ws session stop).
 
 ## Decisions
 

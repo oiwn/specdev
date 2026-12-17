@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ page.title }} — specdev{% endblock title %}
+{% block description %}{{ page.description }}{% endblock description %}
+{% block canonical %}<link rel="canonical" href="{{ page.permalink | safe }}">{% endblock canonical %}
+{% block content %}
+{% set agents = get_section(path="agents/_index.md") %}
+<main id="main" class="shell docs-layout">
+  <aside class="docs-sidebar">
+    <details open><summary>Agent skills</summary><nav aria-label="Agent skills">
+      <a href="{{ agents.permalink | safe }}">Overview</a>
+      {% for subpath in agents.subsections %}
+      {% set sub = get_section(path=subpath) %}
+      <a href="{{ sub.permalink | safe }}"{% if sub.path == page.path %} aria-current="page"{% endif %}>{{ sub.title }}</a>
+      {% for child in sub.pages %}<a class="sidebar-sub" href="{{ child.permalink | safe }}"{% if child.path == page.path %} aria-current="page"{% endif %}>{{ child.title }}</a>{% endfor %}
+      {% endfor %}
+      {% for guide in agents.pages %}<a href="{{ guide.permalink | safe }}"{% if guide.path == page.path %} aria-current="page"{% endif %}>{{ guide.title }}</a>{% endfor %}
+    </nav></details>
+    {% if page.extra.skill_source is defined %}<a class="sidebar-source" href="{{ config.extra.repository }}/blob/main/{{ page.extra.skill_source }}">View source on GitHub</a>{% endif %}
+    {% if page.extra.markdown is defined %}<a class="sidebar-source" href="{{ config.base_url | safe }}{{ page.extra.markdown }}">Plain Markdown</a>{% endif %}
+  </aside>
+  <article class="doc-article">
+    <p class="eyebrow">Agents / {{ page.title }}</p>
+    <div class="prose">{{ page.content | safe }}</div>
+    <div class="doc-bottom">
+      <a href="{{ agents.permalink | safe }}">← All skills</a>
+      {% if page.extra.markdown is defined %}<a href="{{ config.base_url | safe }}{{ page.extra.markdown }}">Markdown copy</a>{% endif %}
+    </div>
+  </article>
+  <aside class="docs-toc" aria-label="On this page"><p class="eyebrow">On this page</p><nav>{% for heading in page.toc %}{% for child in heading.children %}<a href="#{{ child.id }}">{{ child.title }}</a>{% endfor %}{% endfor %}</nav></aside>
+</main>
+{% endblock content %}

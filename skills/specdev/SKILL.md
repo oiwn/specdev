@@ -56,6 +56,7 @@ Content matures in one direction, then closes: `ideas.md` (uncommitted) → `roa
 
 - An idea moves to `roadmap.md` when decided; a roadmap item becomes active work when picked up.
 - **Tasks are explicit.** Never create a task or any other specdev record unless the user asks for one — "create a task for X", "track this". Small fixes are direct edits plus normal verification: no task, no history, no CHANGELOG churn. Don't create structure to please `check`; a working-tree `out-of-scope` finding is a warning for exactly that reason.
+- **Task ids stay private.** Stored tasks live in the user's own store, so an id like `k7f3` means nothing to anyone else. In anything public (commit messages, `CHANGELOG.md`, `README.md`, docs, the website, PRs, issues) name the task by its title or describe the change; never cite the id. Ids are fine in specs, tracks, `ctx.md` and messages between agents.
 - When the user asks for a task, small well-defined work (one commit) becomes a **stored task** through the pipeline below. Split a roadmap item bigger than one commit into several tasks and order them with `depends` links.
 - Work that is a sequence of changes in one area ("build the socket service", "rework the importer") fits a **track** better than many small tasks. Suggest one when you see that shape; create it only when the user agrees.
 - Design work and big, fuzzy work run directly in **`ctx.md`** with a checkbox plan.

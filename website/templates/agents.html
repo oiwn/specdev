@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}{{ section.title }} — specdev{% endblock title %}
+{% block description %}{{ section.description }}{% endblock description %}
+{% block canonical %}<link rel="canonical" href="{{ section.permalink | safe }}">{% endblock canonical %}
+{% block content %}
+<main id="main" class="shell docs-index">
+  <p class="eyebrow">specdev docs</p>
+  <h1>{{ section.title }}</h1>
+  <div class="docs-intro">{{ section.content | safe }}</div>
+  <div class="guide-grid">
+    {% for subpath in section.subsections %}
+    {% set sub = get_section(path=subpath) %}
+    <a class="card" href="{{ sub.permalink | safe }}"><h3>{{ sub.title }}</h3><p>{{ sub.description }}</p><span class="more">Read skill →</span></a>
+    {% endfor %}
+    {% for guide in section.pages %}
+    <a class="card" href="{{ guide.permalink | safe }}"><h3>{{ guide.title }}</h3><p>{{ guide.description }}</p><span class="more">Read skill →</span></a>
+    {% endfor %}
+  </div>
+  <p class="docs-source">Skill files live in <a href="{{ config.extra.repository }}/tree/main/skills">skills/ on GitHub</a>. Every page is also served as plain Markdown; see <a href="{{ config.base_url | safe }}llms.txt">llms.txt</a> for the full list.</p>
+</main>
+{% endblock content %}

@@ -28,3 +28,7 @@ stage getting-started 'Getting started' 'Install the CLI, set up a project, and 
 stage commands 'Commands & workflow' 'Every command and the task pipeline from draft to done.' 2
 stage configuration 'Configuration' 'specdev.toml: task contract, acceptance defaults, scope, and quality limits.' 3
 stage server 'Local server' 'Install and run specdev-server for Rust code stats and advisory hosted-Jev decisions.' 4
+
+# Agent docs: one page per bundled skill, plus the specdev skill's references.
+# The Markdown in skills/ stays the only source; nothing here is committed.
+python3 scripts/stage_agents.py

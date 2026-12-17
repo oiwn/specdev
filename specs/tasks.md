@@ -95,7 +95,7 @@ Both are called "approval", which confuses; they're different steps.
 4. The orchestrator moves it to ready, then starts it for a worker: implement (`∆`). The worker builds it and reports.
 5. The orchestrator ticks Plan → verify (`⊤`), runs the checks and ticks Acceptance → review (`◊`), then writes `## Review` → approval (`!`). A failure loops through fix (`↩`).
 6. The operator runs the Manual checks and accepts; the orchestrator runs `task done` (`✓`), which writes the Summary into `CHANGELOG.md`.
-7. Later the operator can delete the closed task with `d`.
+7. Later the operator can delete the closed task with `d`. Deleting is TUI-only by decision (2026-12-17): the CLI has no `task delete`.
 
 The status icons and the legend (`L` in the TUI) are in `specs/tui.md`.
 

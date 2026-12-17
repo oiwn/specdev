@@ -11,6 +11,38 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-12-17 — Symposium syncs each skill once
+
+- A root `Symposium.toml` stops Symposium from reading this repo's `skills/` (the bundled skill source) as a workspace plugin, and keeps `.agents/skills` as the only source. Before, every skill was installed twice (hash-suffixed copies in `.agents/skills`, `.opencode/skills` and `.claude/skills`), and Symposium's copy replaced `.agents/skills/specdev`, which made `check` report the skill stale. Now each skill has one copy per harness, `references/` included.
+
+## 2026-12-17 — service restart, and status says when the running server is older than its binary
+
+- `specdev service restart` stops and starts the server in one command. `service status` and `service health` say when the running server is older than its binary on disk (reinstalled after it started) and name `specdev service restart`.
+
+## 2026-12-17 — UI: status icons with an l legend, roguelike pitch, research above Features
+
+- The TUI shows status icons, and `l` opens their legend. The website and specs carry the "roguelike" pitch, and "Related research" moved up the front page.
+
+## 2026-12-17 — TUI layout: fixed left pane and a spec view with a line-number gutter
+
+- The TUI's left pane has a fixed, configurable width. The spec view uses the freed space for a left gutter with line numbers, in one column.
+
+## 2026-12-17 — ws down ends the crew gracefully and quits herdr; ws up rebuilds a restored session
+
+- `specdev ws down`, typed in any pane (including one inside the session), stops each agent gracefully, then stops and deletes the project's herdr session, so the next `specdev ws up` builds a fresh crew.
+
+## 2026-12-17 — TUI: show when a task was created, top left of the task view
+
+- The TUI's task view shows when a stored task was created, top left, so its age is visible at a glance.
+
+## 2026-12-17 — TUI: mail screen on Tab, watch every thread read-only
+
+- Tab switches the TUI between the work screen (tasks, specs and tracks) and a mail screen. The mail screen lists every thread of the project on the left and the selected thread's messages on the right. It is watch-only: it marks nothing seen and changes no state.
+
+## 2026-12-17 — TUI mail: send agent tui, show errors and mail stats
+
+- The TUI identifies itself as the agent `tui`, so the server accepts its mail reads and the audit log shows them under that name. The mail screen shows errors and basic mail stats instead of a blank screen.
+
 ## 2026-12-16 — Parallel tasks: several in progress, owners, file graph for conflicts and next
 
 - Let several tasks of one project be in progress at once: the limit is a setting (`[pipeline] max_in_progress`, 0 = unlimited, the default), and starting a task makes the actor its owner. Safety comes from a file graph in the store (task → files it plans to change): starting refuses when the task's files overlap an in-progress task's files unless a reason is given, and `specdev task conflicts` and `specdev task next` let the orchestrator see overlaps and pick tasks that can run side by side.

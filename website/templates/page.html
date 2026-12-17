@@ -15,11 +15,12 @@
   <article class="doc-article">
     <p class="eyebrow">Docs / {{ page.title }}</p>
     <div class="prose">{{ page.content
+      | replace(from=page.permalink ~ 'server.md', to=config.base_url ~ 'docs/server/')
+      | replace(from=page.permalink ~ 'commands.md', to=config.base_url ~ 'docs/commands/')
+      | replace(from=page.permalink ~ 'configuration.md', to=config.base_url ~ 'docs/configuration/')
       | replace(from='href="../skills/specdev/SKILL.md', to='href="https://github.com/oiwn/specdev/blob/main/skills/specdev/SKILL.md')
       | replace(from='href="../skills/specdev/references/config.md', to='href="https://github.com/oiwn/specdev/blob/main/skills/specdev/references/config.md')
-      | replace(from='href="server.md', to='href="../server/')
-      | replace(from='href="commands.md', to='href="../commands/')
-      | replace(from='href="configuration.md', to='href="../configuration/')
+      | replace(from='href="../skills/specdev/references/cli.md', to='href="https://github.com/oiwn/specdev/blob/main/skills/specdev/references/cli.md')
       | safe }}</div>
     <div class="doc-bottom"><a href="{{ guides.permalink | safe }}">← All guides</a><a href="{{ config.extra.repository }}/edit/main/docs/{{ page.extra.source }}">Edit this page on GitHub</a></div>
   </article>
