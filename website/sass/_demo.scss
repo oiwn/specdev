@@ -1,13 +1,15 @@
-// Google Fonts' JetBrains Mono WOFF2 subsets omit box drawing (U+2500-257F),
-// geometric shapes (▶ ▸ ●), and ←/→, and macOS Menlo Bold omits box drawing
-// altogether (falling back to 1em Helvetica Bold / Hiragino). Scale fallbacks
-// to JetBrains Mono's 0.6em advance and keep box drawing at regular weight.
+// Google Fonts' JetBrains Mono WOFF2 subsets omit box drawing (U+2500-25FF),
+// geometric shapes (▶ ▸ ◉ ▪), ←/→, the hooked arrow of the task icons, and
+// the math operators and the check mark they use (U+2200-22FF, U+2713); and
+// macOS Menlo Bold omits box drawing altogether (falling back to 1em
+// Helvetica Bold / Hiragino). Scale fallbacks to JetBrains Mono's 0.6em
+// advance and keep box drawing at regular weight.
 @font-face {
   font-family: "TuiJetBrainsLocal";
   font-weight: 400 700;
   font-style: normal;
   src: local("JetBrains Mono Regular"), local("JetBrainsMono-Regular");
-  unicode-range: U+2190-21FF, U+2500-25FF;
+  unicode-range: U+2190-21FF, U+2200-22FF, U+2500-25FF, U+2713;
 }
 
 @font-face {

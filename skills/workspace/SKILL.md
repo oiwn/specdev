@@ -8,7 +8,7 @@ description: >
 
 # Skill: workspace — writing `.ws.ron`
 
-`.ws.ron` sits at the project root. `specdev ws up` reads it, starts the herdr session if needed, builds every tab, types each command into its pane, and starts the agents last. `specdev ws status` compares the file with what herdr holds, and `specdev ws down` closes the workspace (every pane and process in it). The format is [RON](https://github.com/ron-rs/ron); unknown fields are errors.
+`.ws.ron` sits at the project root. `specdev ws up` reads it, starts the herdr session if needed, builds every tab, types each command into its pane, and starts the agents last. `specdev ws status` compares the file with what herdr holds, and `specdev ws down` stops each running agent gracefully (SIGTERM, wait, then SIGKILL what is left), closes the workspace, and stops and deletes the herdr session when it holds only this project's workspace (so herdr quits and restores nothing; a session with other workspaces keeps running). The format is [RON](https://github.com/ron-rs/ron); unknown fields are errors.
 
 ## Shape
 
@@ -61,10 +61,10 @@ description: >
 
 - **Agents start last,** after every tab and command; `ws up` waits for each to settle and reports `ready`, `blocked` (a dialog is open in its pane: answer it there), or `not ready`.
 - **Claude Code in a new folder** opens a "trust this folder" dialog and shows as `blocked`: answer it once in its pane.
-- **`ws up` builds only from scratch.** If the workspace exists with its agents live, it just attaches; if the agents are gone (after a restart), run `specdev ws down && specdev ws up`.
+- **`ws up` attaches to a live workspace and rebuilds a restored one.** If the workspace exists with its agents live, it just attaches. If herdr restored the layout after a restart (all `.ws.ron` agents gone, every pane an idle shell), `ws up` closes it and builds fresh. A workspace with any live agent or busy pane is never closed by `ws up`; `ws down && ws up` rebuilds it when you mean to.
 - **The herdr window title** (shown in terminal tabs) comes from herdr's own config, `[ui] window_title` in `~/.config/herdr/config.toml` (default `"{hostname}: {workspace}"`), not from `.ws.ron`.
 
 ## Checking a file
 
 1. Edit `.ws.ron`, then run `specdev ws status`: it parses and validates without building anything.
-2. To try a layout without touching the live workspace, copy the file into a scratch directory, give it its own `session`, and run `specdev ws up --no-attach` there; finish with `specdev ws down` in the same directory.
+2. To try a layout without touching the live workspace, copy the file into a scratch directory, give it its own `session`, and run `specdev ws up --no-attach` there; finish with `specdev ws down` in the same directory, which stops the scratch crew and deletes its session when it holds only that workspace.

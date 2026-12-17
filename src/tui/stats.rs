@@ -251,7 +251,7 @@ pub(crate) struct RecentTask {
     /// The slug when the task has one, else its title.
     pub(crate) name: String,
     pub(crate) status: Status,
-    /// A compact relative age, such as `3m`, `5h`, or `2d`.
+    /// A compact relative age, such as `3m ago`, `5h ago`, or `2d ago`.
     pub(crate) age: String,
 }
 
@@ -339,17 +339,17 @@ fn within(now_ms: i64, at: i64, window: i64) -> bool {
     at <= now_ms && now_ms - at <= window
 }
 
-/// A compact age: `now`, minutes, hours, or days.
-fn age(now_ms: i64, at: i64) -> String {
+/// A compact age: `just now`, minutes, hours, or days.
+pub(super) fn age(now_ms: i64, at: i64) -> String {
     let minutes = (now_ms - at).max(0) / 60_000;
     if minutes < 1 {
-        "now".to_string()
+        "just now".to_string()
     } else if minutes < 60 {
-        format!("{minutes}m")
+        format!("{minutes}m ago")
     } else if minutes < 24 * 60 {
-        format!("{}h", minutes / 60)
+        format!("{}h ago", minutes / 60)
     } else {
-        format!("{}d", minutes / (24 * 60))
+        format!("{}d ago", minutes / (24 * 60))
     }
 }
 
@@ -603,7 +603,7 @@ mod tests {
                 .iter()
                 .map(|recent| recent.age.as_str())
                 .collect::<Vec<_>>(),
-            ["2m", "5h", "3d", "20d", "29d"]
+            ["2m ago", "5h ago", "3d ago", "20d ago", "29d ago"]
         );
     }
 

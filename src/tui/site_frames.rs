@@ -12,6 +12,7 @@ use super::{
     Stage, Status, StoreClient, Task, TaskClient, TaskEvent, TaskList,
     browser_with_cached_tasks, fs, json, task_with,
 };
+use crate::tui::theme::ICONS;
 
 const WIDTH: u16 = 100;
 const HEIGHT: u16 = 28;
@@ -65,6 +66,12 @@ impl TaskClient for DemoStore {
         let mut list = TaskClient::tasks(&self.featured, query)?;
         list.tasks.extend(self.neighbors.iter().cloned());
         Ok(list)
+    }
+}
+
+impl crate::tui::app::MailClient for DemoStore {
+    fn mail_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        StoreClient::get(self, path)
     }
 }
 
@@ -284,7 +291,7 @@ const REVIEW: &[Step] = &[
         &[Answer],
         2200,
         "The agent answers below the remark.",
-        ANSWER,
+        "Use exact tags. Free-text search still matches",
     ),
     Step(
         &[Key(Char('a'))],
@@ -323,7 +330,7 @@ const TICK: &[Step] = &[
         &[Key(Char(' '))],
         2600,
         "Space ticks the check and records it in the timeline.",
-        "ticked Manual checks 1 \"Reconnect mid-upload.\"",
+        "operator ticked Manual checks 1 \"Reconnect",
     ),
 ];
 
@@ -536,8 +543,15 @@ fn is_box_char(ch: char) -> bool {
     ('\u{2500}'..='\u{257F}').contains(&ch)
 }
 
+/// A symbol that may come from a fallback font on the site: the arrows, the
+/// pointer, and the task icons (never the two that are plain ASCII, which
+/// every font has). Each gets a cell of its own, one column wide, so a
+/// wider or narrower glyph cannot move the grid.
 fn is_cell_symbol(ch: char) -> bool {
-    matches!(ch, '←' | '→' | '▶' | '▸' | '●')
+    matches!(ch, '←' | '→' | '▶' | '▸')
+        || ICONS
+            .iter()
+            .any(|icon| !icon.glyph.is_ascii() && icon.glyph.chars().eq([ch]))
 }
 
 fn split_run(text: &str, bold: bool) -> Vec<(String, &'static str)> {
@@ -680,7 +694,7 @@ fn splits_bold_box_drawing_and_pins_fallback_symbols() {
     let frame = Frame {
         rows: vec![
             vec![("── tracks".into(), "fg-#ffd75f b".into())],
-            vec![("▶ ●".into(), "fg-#000000 bg-#ffd75f b".into())],
+            vec![("▶ ◉".into(), "fg-#000000 bg-#ffd75f b".into())],
             vec![("┏━┓".into(), "fg-#ffd75f b".into())],
         ],
         hold_ms: 1000,
@@ -696,12 +710,27 @@ fn splits_bold_box_drawing_and_pins_fallback_symbols() {
             "<span class=\"tui-row\">",
             "<span class=\"b tui-cell\" style=\"--tui-fg:#000000;--tui-bg:#ffd75f;\">▶</span>",
             "<span class=\"b\" style=\"--tui-fg:#000000;--tui-bg:#ffd75f;\"> </span>",
-            "<span class=\"b tui-cell\" style=\"--tui-fg:#000000;--tui-bg:#ffd75f;\">●</span></span>\n",
+            "<span class=\"b tui-cell\" style=\"--tui-fg:#000000;--tui-bg:#ffd75f;\">◉</span></span>\n",
             "<span class=\"tui-row\">",
             "<span class=\"tui-box\" style=\"--tui-fg:#ffd75f;\">┏━┓</span></span>",
             "</span></pre>\n"
         )
     );
+}
+
+#[test]
+fn task_rows_pin_their_icons_into_single_cells() {
+    // Every icon that isn't ASCII gets a cell of its own; the ASCII ones
+    // ride along in the run, like any other text.
+    for icon in ICONS {
+        let ch = icon.glyph.chars().next().unwrap();
+        assert_eq!(
+            is_cell_symbol(ch),
+            !icon.glyph.is_ascii(),
+            "{}",
+            icon.legend
+        );
+    }
 }
 
 #[test]

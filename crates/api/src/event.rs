@@ -120,6 +120,12 @@ pub enum Kind {
     /// A reader's cursor moved forward ([`MailMarkSeen`]).
     #[serde(rename = "mail.mark_seen")]
     MailMarkSeen,
+    /// A caller listed a project's threads ([`MailListThreads`]).
+    #[serde(rename = "mail.list_threads")]
+    MailListThreads,
+    /// A caller read one thread without marking it seen ([`MailReadThread`]).
+    #[serde(rename = "mail.read_thread")]
+    MailReadThread,
     /// A thread closed ([`MailClose`]).
     #[serde(rename = "mail.close")]
     MailClose,
@@ -157,6 +163,8 @@ impl Kind {
             Self::MailCreateThread => "mail.create_thread",
             Self::MailPost => "mail.post",
             Self::MailMarkSeen => "mail.mark_seen",
+            Self::MailListThreads => "mail.list_threads",
+            Self::MailReadThread => "mail.read_thread",
             Self::MailClose => "mail.close",
             Self::TaskCreate => "task.create",
             Self::TaskSet => "task.set",
@@ -260,6 +268,8 @@ pub enum Data {
     MailCreateThread(MailCreateThread),
     MailPost(MailPost),
     MailMarkSeen(MailMarkSeen),
+    MailListThreads(MailListThreads),
+    MailReadThread(MailReadThread),
     MailClose(MailClose),
     TaskCreate(TaskCreate),
     TaskSet(TaskSet),
@@ -280,6 +290,8 @@ impl Data {
             Self::MailCreateThread(_) => Kind::MailCreateThread,
             Self::MailPost(_) => Kind::MailPost,
             Self::MailMarkSeen(_) => Kind::MailMarkSeen,
+            Self::MailListThreads(_) => Kind::MailListThreads,
+            Self::MailReadThread(_) => Kind::MailReadThread,
             Self::MailClose(_) => Kind::MailClose,
             Self::TaskCreate(_) => Kind::TaskCreate,
             Self::TaskSet(_) => Kind::TaskSet,
@@ -371,6 +383,22 @@ pub struct MailMarkSeen {
     pub thread: String,
     /// The cursor afterwards: the `created` of the newest message seen.
     pub through: i64,
+}
+
+/// `data` of a `mail.list_threads` event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MailListThreads {
+    /// Threads in the list; zero when the list failed.
+    pub threads: usize,
+}
+
+/// `data` of a `mail.read_thread` event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MailReadThread {
+    /// The thread read; empty when the request named no mail id.
+    pub thread: String,
+    /// Messages in the thread; zero when the read failed.
+    pub messages: usize,
 }
 
 /// `data` of a `mail.close` event. Last of the mail kinds on purpose: a
@@ -586,6 +614,8 @@ mod tests {
         Kind::MailCreateThread,
         Kind::MailPost,
         Kind::MailMarkSeen,
+        Kind::MailListThreads,
+        Kind::MailReadThread,
         Kind::MailClose,
         Kind::TaskCreate,
         Kind::TaskSet,
@@ -634,6 +664,13 @@ mod tests {
             Kind::MailMarkSeen => Data::MailMarkSeen(MailMarkSeen {
                 thread: "tabcde".into(),
                 through: 1_700_000_000_000,
+            }),
+            Kind::MailListThreads => {
+                Data::MailListThreads(MailListThreads { threads: 3 })
+            }
+            Kind::MailReadThread => Data::MailReadThread(MailReadThread {
+                thread: "tabcde".into(),
+                messages: 2,
             }),
             Kind::MailClose => Data::MailClose(MailClose {
                 thread: "tabcde".into(),

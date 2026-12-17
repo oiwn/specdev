@@ -1,9 +1,12 @@
 //! The effective palette (a built-in theme layered under `specdev.toml`'s
-//! `[tui.palette]`) resolved into ratatui styles. Color strings are
+//! `[tui.palette]`) resolved into ratatui styles, and the task icons: one
+//! glyph per task state, with the color it wears. Color strings are
 //! validated here, not in `config`, so a typo fails at `specdev tui`
 //! startup with the offending key named.
 
 use ratatui::style::{Color, Style};
+use specdev_api::routes::MessageKind;
+use specdev_api::task::{Stage, Status};
 
 use crate::Error;
 use crate::config::Palette;
@@ -77,7 +80,180 @@ impl Theme {
                 .fg(color("task_dropped", &palette.task_dropped)?),
         })
     }
+
+    /// A mail message kind's color on the mail screen: reports and questions
+    /// stand out, answers take the answer color, prompts and notes are muted.
+    pub fn message_kind_style(&self, kind: MessageKind) -> Style {
+        match kind {
+            MessageKind::Report => self.checkbox_done.bold(),
+            MessageKind::Question => self.task_approval.bold(),
+            MessageKind::Answer => self.answer,
+            MessageKind::Prompt | MessageKind::Note => self.muted,
+        }
+    }
+
+    /// The color of a task state's icon: the status color. An approved
+    /// draft wears the color of the `approved` word its icon replaces, and
+    /// the closed tasks are dim, as their dots were.
+    pub fn task_style(&self, state: TaskState) -> Style {
+        match state {
+            TaskState::ApprovedDraft => self.checkbox_done,
+            _ => match state.status() {
+                Status::Draft => self.task_draft,
+                Status::Ready => self.task_ready,
+                Status::InProgress => self.task_in_progress,
+                Status::Approval => self.task_approval,
+                Status::Blocked => self.task_blocked,
+                Status::Done => self.task_done.dim(),
+                Status::Dropped => self.task_dropped.dim(),
+            },
+        }
+    }
 }
+
+/// A task state that has an icon: a status, the stage of an in-progress
+/// task, or a draft the operator approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    Draft,
+    /// A draft the operator approved: still `draft`, but the agent's move.
+    ApprovedDraft,
+    Ready,
+    /// An in-progress task, at its stage.
+    Stage(Stage),
+    Approval,
+    Blocked,
+    Done,
+    Dropped,
+}
+
+impl TaskState {
+    /// The state of a task: its status, its stage while in progress, and
+    /// the approval that only a draft wears (every task past draft was
+    /// approved to get there).
+    pub fn of(status: Status, stage: Option<Stage>, approved: bool) -> Self {
+        match status {
+            Status::Draft if approved => Self::ApprovedDraft,
+            Status::Draft => Self::Draft,
+            // A stage this build doesn't know reads as the first one.
+            Status::InProgress => Self::Stage(stage.unwrap_or(Stage::Implement)),
+            Status::Ready => Self::Ready,
+            Status::Approval => Self::Approval,
+            Status::Blocked => Self::Blocked,
+            Status::Done => Self::Done,
+            Status::Dropped => Self::Dropped,
+        }
+    }
+
+    /// The state a list row names, as `ready` or `in-progress/verify`;
+    /// `None` for a status this build doesn't know.
+    pub fn parse(status: &str, approved: bool) -> Option<Self> {
+        let (name, stage) = status
+            .split_once('/')
+            .map_or((status, None), |(name, stage)| (name, Some(stage)));
+        let status = name.parse().ok()?;
+        let stage = stage.and_then(|stage| stage.parse().ok());
+        Some(Self::of(status, stage, approved))
+    }
+
+    /// The row of the icon table: the glyph and the legend's line.
+    pub fn icon(self) -> &'static Icon {
+        ICONS
+            .iter()
+            .find(|icon| icon.state == self)
+            .expect("every task state has an icon")
+    }
+
+    /// The status whose color the state wears.
+    pub fn status(self) -> Status {
+        match self {
+            Self::Draft | Self::ApprovedDraft => Status::Draft,
+            Self::Ready => Status::Ready,
+            Self::Stage(_) => Status::InProgress,
+            Self::Approval => Status::Approval,
+            Self::Blocked => Status::Blocked,
+            Self::Done => Status::Done,
+            Self::Dropped => Status::Dropped,
+        }
+    }
+}
+
+/// One task state, the glyph that stands for it, and what the legend says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Icon {
+    pub state: TaskState,
+    /// One character, one cell wide in a monospace font: no emoji, and
+    /// nothing East Asian wide or ambiguous. `icons_are_one_cell_wide`
+    /// keeps it so.
+    pub glyph: &'static str,
+    /// The legend's line: the status, then what it means for the operator.
+    pub legend: &'static str,
+}
+
+/// Icons in the table: draft, approved draft and ready; the four stages of
+/// an in-progress task; approval, blocked, done and dropped.
+pub const ICONS_LEN: usize = 3 + 4 + 4;
+
+/// Every task state and its icon, in pipeline order. This is the one place
+/// the glyphs are written; the list rows, the task header, and the legend
+/// all read it.
+pub const ICONS: [Icon; ICONS_LEN] = [
+    Icon {
+        state: TaskState::Draft,
+        glyph: "?",
+        legend: "draft · waits for your approval",
+    },
+    Icon {
+        state: TaskState::ApprovedDraft,
+        glyph: "◉",
+        legend: "approved draft · waits for the agent",
+    },
+    Icon {
+        state: TaskState::Ready,
+        glyph: "▪",
+        legend: "ready · waits to start",
+    },
+    Icon {
+        state: TaskState::Stage(Stage::Implement),
+        glyph: "∆",
+        legend: "in progress · implement: the agent builds it",
+    },
+    Icon {
+        state: TaskState::Stage(Stage::Verify),
+        glyph: "⊤",
+        legend: "in progress · verify: the agent runs the checks",
+    },
+    Icon {
+        state: TaskState::Stage(Stage::Review),
+        glyph: "◊",
+        legend: "in progress · review: findings are checked",
+    },
+    Icon {
+        state: TaskState::Stage(Stage::Fix),
+        glyph: "↩",
+        legend: "in progress · fix: the agent reworks it",
+    },
+    Icon {
+        state: TaskState::Approval,
+        glyph: "!",
+        legend: "approval · waits for your acceptance",
+    },
+    Icon {
+        state: TaskState::Blocked,
+        glyph: "⊘",
+        legend: "blocked · stuck until the blocker is gone",
+    },
+    Icon {
+        state: TaskState::Done,
+        glyph: "✓",
+        legend: "done · closed, its summary in the changelog",
+    },
+    Icon {
+        state: TaskState::Dropped,
+        glyph: "⊗",
+        legend: "dropped · not wanted",
+    },
+];
 
 /// A named ratatui color (lowercase, spaces or underscores) or `#rrggbb`.
 pub fn parse_color(value: &str) -> Option<Color> {
@@ -118,6 +294,8 @@ fn hex_color(value: &str) -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Modifier;
+    use ratatui::text::Span;
 
     fn theme(values: &[(&'static str, &str)]) -> Result<Theme, Error> {
         let toml = format!(
@@ -199,5 +377,171 @@ mod tests {
         assert_eq!(custom.task_blocked.fg, Some(Color::Rgb(13, 14, 15)));
         assert_eq!(custom.task_done.fg, Some(Color::Rgb(16, 17, 18)));
         assert_eq!(custom.task_dropped.fg, Some(Color::Rgb(19, 20, 21)));
+    }
+
+    /// The code points of the glyphs, with the East Asian Width (UAX #11)
+    /// each was checked against: all Neutral. Wide (W, F) is two cells
+    /// everywhere, and Ambiguous (A) is two in the fonts of a CJK locale
+    /// (`unicodedata.east_asian_width` tells which). A new glyph goes in
+    /// here with its value; `unicode-width` alone doesn't tell A from N.
+    const NEUTRAL: [char; ICONS_LEN] =
+        ['?', '◉', '▪', '∆', '⊤', '◊', '↩', '!', '⊘', '✓', '⊗'];
+
+    #[test]
+    fn icons_are_one_cell_wide() {
+        for icon in ICONS {
+            let mut chars = icon.glyph.chars();
+            let glyph = chars.next().expect("a glyph");
+            assert!(
+                chars.next().is_none(),
+                "{:?} is more than one character",
+                icon.glyph
+            );
+            // `Span::width` is `unicode_width::UnicodeWidthStr::width`.
+            assert_eq!(Span::raw(icon.glyph).width(), 1, "U+{:04X}", glyph as u32);
+            assert!(
+                NEUTRAL.contains(&glyph),
+                "U+{:04X} is not known to be East Asian Neutral; look it up \
+                 before it becomes an icon",
+                glyph as u32
+            );
+            assert!(!icon.legend.is_empty(), "{glyph} has no legend");
+        }
+    }
+
+    #[test]
+    fn every_task_state_has_its_own_icon() {
+        // One glyph each, none shared, and each state finds its own row.
+        let mut glyphs: Vec<&str> = ICONS.iter().map(|icon| icon.glyph).collect();
+        glyphs.sort_unstable();
+        glyphs.dedup();
+        assert_eq!(glyphs.len(), ICONS.len());
+        for icon in &ICONS {
+            assert_eq!(icon.state.icon(), icon, "{}", icon.legend);
+        }
+        // Whatever a task is, its state is in the table.
+        for status in [
+            Status::Draft,
+            Status::Ready,
+            Status::InProgress,
+            Status::Approval,
+            Status::Blocked,
+            Status::Done,
+            Status::Dropped,
+        ] {
+            for stage in [
+                None,
+                Some(Stage::Implement),
+                Some(Stage::Verify),
+                Some(Stage::Review),
+                Some(Stage::Fix),
+            ] {
+                for approved in [false, true] {
+                    let state = TaskState::of(status, stage, approved);
+                    assert_eq!(state.icon().state, state);
+                    assert_eq!(state.status(), status);
+                }
+            }
+        }
+        // The eleven states of the pipeline, no more.
+        let states: Vec<TaskState> = ICONS.iter().map(|icon| icon.state).collect();
+        for state in [
+            TaskState::Draft,
+            TaskState::ApprovedDraft,
+            TaskState::Ready,
+            TaskState::Stage(Stage::Implement),
+            TaskState::Stage(Stage::Verify),
+            TaskState::Stage(Stage::Review),
+            TaskState::Stage(Stage::Fix),
+            TaskState::Approval,
+            TaskState::Blocked,
+            TaskState::Done,
+            TaskState::Dropped,
+        ] {
+            assert_eq!(
+                states.iter().filter(|&&s| s == state).count(),
+                1,
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_name_their_state() {
+        // Only a draft wears the approval; the stage only counts in progress.
+        assert_eq!(
+            TaskState::parse("draft", true),
+            Some(TaskState::ApprovedDraft)
+        );
+        assert_eq!(TaskState::parse("draft", false), Some(TaskState::Draft));
+        assert_eq!(TaskState::parse("ready", true), Some(TaskState::Ready));
+        assert_eq!(
+            TaskState::parse("in-progress/verify", false),
+            Some(TaskState::Stage(Stage::Verify))
+        );
+        assert_eq!(
+            TaskState::parse("in-progress", false),
+            Some(TaskState::Stage(Stage::Implement)),
+            "no stage reads as the first"
+        );
+        assert_eq!(
+            TaskState::parse("approval/review", false),
+            Some(TaskState::Approval)
+        );
+        assert_eq!(TaskState::parse("done", false), Some(TaskState::Done));
+        assert_eq!(TaskState::parse("dropped", false), Some(TaskState::Dropped));
+        assert_eq!(TaskState::parse("queued", false), None, "an unknown status");
+    }
+
+    #[test]
+    fn icons_wear_the_status_colors() {
+        let theme = theme(&[]).unwrap();
+        // An approved draft keeps the color of the `approved` word it
+        // replaces, not the gray of a draft that still waits.
+        let color = |state| theme.task_style(state).fg;
+        assert_eq!(color(TaskState::ApprovedDraft), theme.checkbox_done.fg);
+        assert_eq!(color(TaskState::Draft), theme.task_draft.fg);
+        assert_eq!(color(TaskState::Ready), theme.task_ready.fg);
+        for stage in [Stage::Implement, Stage::Verify, Stage::Review, Stage::Fix] {
+            assert_eq!(color(TaskState::Stage(stage)), theme.task_in_progress.fg);
+        }
+        assert_eq!(color(TaskState::Approval), theme.task_approval.fg);
+        assert_eq!(color(TaskState::Blocked), theme.task_blocked.fg);
+        assert_eq!(color(TaskState::Done), theme.task_done.fg);
+        assert_eq!(color(TaskState::Dropped), theme.task_dropped.fg);
+        // Closed tasks are dim, as their dots were; open ones are not.
+        for icon in ICONS {
+            let dim = theme
+                .task_style(icon.state)
+                .add_modifier
+                .contains(Modifier::DIM);
+            assert_eq!(
+                dim,
+                matches!(icon.state, TaskState::Done | TaskState::Dropped),
+                "{}",
+                icon.legend
+            );
+        }
+    }
+
+    #[test]
+    fn message_kinds_have_colors_with_report_and_question_standing_out() {
+        let theme = theme(&[]).unwrap();
+        let report = theme.message_kind_style(MessageKind::Report);
+        let question = theme.message_kind_style(MessageKind::Question);
+        let prompt = theme.message_kind_style(MessageKind::Prompt);
+        let note = theme.message_kind_style(MessageKind::Note);
+        assert_eq!(report.fg, theme.checkbox_done.fg);
+        assert_eq!(question.fg, theme.task_approval.fg);
+        assert_eq!(
+            theme.message_kind_style(MessageKind::Answer).fg,
+            theme.answer.fg
+        );
+        assert_eq!(prompt.fg, theme.muted.fg);
+        assert_eq!(note.fg, theme.muted.fg);
+        assert!(report.add_modifier.contains(Modifier::BOLD));
+        assert!(question.add_modifier.contains(Modifier::BOLD));
+        assert_ne!(report.fg, prompt.fg);
+        assert_ne!(question.fg, prompt.fg);
     }
 }

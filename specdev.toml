@@ -34,3 +34,6 @@ max_lines = 200
 
 [quality.changelog]
 max_lines = 400
+
+[tui]
+files_width = 34

@@ -11,6 +11,11 @@ task. This coexists with any conventional release notes already here.
 - files touched / decisions locked
 -->
 
+## 2026-12-16 — Parallel tasks: several in progress, owners, file graph for conflicts and next
+
+- Let several tasks of one project be in progress at once: the limit is a setting (`[pipeline] max_in_progress`, 0 = unlimited, the default), and starting a task makes the actor its owner. Safety comes from a file graph in the store (task → files it plans to change): starting refuses when the task's files overlap an in-progress task's files unless a reason is given, and `specdev task conflicts` and `specdev task next` let the orchestrator see overlaps and pick tasks that can run side by side.
+- Task `kql5`; source: specs/specdev-problems.md
+
 ## 2026-12-16 — Export one project by name
 
 - `specdev service export --project <slug>` exports any one stored project by name, not only the caller's, so a whole project can be backed up from anywhere and restored with the existing `specdev service import`.

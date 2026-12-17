@@ -1,8 +1,9 @@
-//! The help popup (port of render::draw_help and the help key of the old `App`). Owner: tester (task 0048).
+//! The help popup and the legend of task icons (port of render::draw_help
+//! and the help key of the old `App`). Owner: tester (task 0048).
 //!
-//! The model mounts it over the panes and umounts it when it closes; it
-//! shows nothing of the model's. Any key closes it, and only closes it: the
-//! panes under it stay put.
+//! The model mounts either over the panes and unmounts it when it closes;
+//! it shows nothing of the model's. Any key closes it, and only closes it:
+//! the panes under it stay put.
 
 use tuirealm::command::{Cmd, CmdResult};
 use tuirealm::component::{AppComponent, Component};
@@ -11,12 +12,13 @@ use tuirealm::props::{AttrValue, Attribute, Props, QueryResult};
 use tuirealm::ratatui::Frame;
 use tuirealm::ratatui::layout::Rect;
 use tuirealm::ratatui::style::Style;
-use tuirealm::ratatui::text::Line;
+use tuirealm::ratatui::text::{Line, Span};
 use tuirealm::ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use tuirealm::state::State;
 
 use super::app::Msg;
 use super::confirm::centered;
+use super::theme::{ICONS, Theme};
 
 #[derive(Default)]
 pub struct HelpPopup {
@@ -30,7 +32,10 @@ impl HelpPopup {
             Line::raw(""),
             Line::styled("specdev tui", Style::new().bold()),
             Line::raw(""),
-            Line::raw("  Tab        switch files / view pane"),
+            Line::raw("  Tab        switch work / mail screen (Shift-Tab too)"),
+            Line::raw(
+                "  b          hide / show the files pane (view gets the width)",
+            ),
             Line::raw("  ↑↓ or j/k  move (files: entry, view: block or item)"),
             Line::raw("  PgUp/PgDn  page the files or the view"),
             Line::raw("  → or l     files → view → list items (> also steps in)"),
@@ -57,6 +62,7 @@ impl HelpPopup {
             ),
             Line::raw("  space      stored task: tick / untick a checkbox"),
             Line::raw("  a          stored draft: approve it (confirms)"),
+            Line::raw("  L          legend: what each task icon means"),
             Line::raw("  r / s      jump to tracks / specs · t tasks"),
             Line::raw("  Ctrl+P     command palette"),
             Line::raw(
@@ -67,7 +73,6 @@ impl HelpPopup {
             Line::raw(
                 "  comment drafts survive Esc and reopen on the same target.",
             ),
-            Line::raw(""),
             Line::styled("any key closes this help", Style::new().dim()),
         ]
     }
@@ -75,7 +80,8 @@ impl HelpPopup {
 
 impl Component for HelpPopup {
     fn view(&mut self, f: &mut Frame, area: Rect) {
-        let popup = centered(area, area.width * 60 / 100, 28);
+        // Room for the 27 lines and their frame.
+        let popup = centered(area, area.width * 60 / 100, 29);
         let block = Block::bordered()
             .border_type(BorderType::Thick)
             .title(" help ");
@@ -107,6 +113,87 @@ impl AppComponent<Msg, NoUserEvent> for HelpPopup {
     }
 }
 
+/// The legend of the task icons (`L`): one line per state, the icon in the
+/// color the list gives it, then what the state means. It works like the
+/// help: any key closes it, and only closes it.
+pub struct LegendPopup {
+    props: Props,
+    theme: Theme,
+}
+
+impl LegendPopup {
+    pub fn new(theme: Theme) -> Self {
+        Self {
+            props: Props::default(),
+            theme,
+        }
+    }
+
+    /// The lines of the box: a heading, each icon with its legend, and how
+    /// to leave.
+    fn lines(&self) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::raw(""),
+            Line::styled("  task icons", Style::new().bold()),
+            Line::raw(""),
+        ];
+        for icon in &ICONS {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(icon.glyph, self.theme.task_style(icon.state)),
+                Span::raw("  "),
+                Span::raw(icon.legend),
+            ]));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            "  any key closes this legend",
+            Style::new().dim(),
+        ));
+        lines
+    }
+}
+
+impl Component for LegendPopup {
+    fn view(&mut self, f: &mut Frame, area: Rect) {
+        let lines = self.lines();
+        // As wide as the longest line, with a column of air on each side
+        // (the lines carry the left one), and as tall as the text.
+        let longest = lines.iter().map(Line::width).max().unwrap_or(0);
+        let width = u16::try_from(longest + 4).unwrap_or(u16::MAX);
+        let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+        let popup = centered(area, width, height);
+        let block = Block::bordered()
+            .border_type(BorderType::Thick)
+            .title(" legend ");
+        f.render_widget(Clear, popup);
+        f.render_widget(Paragraph::new(lines).block(block), popup);
+    }
+
+    fn query<'a>(&'a self, attr: Attribute) -> Option<QueryResult<'a>> {
+        self.props.get_for_query(attr)
+    }
+
+    fn attr(&mut self, attr: Attribute, value: AttrValue) {
+        self.props.set(attr, value);
+    }
+
+    fn state(&self) -> State {
+        State::None
+    }
+
+    fn perform(&mut self, cmd: Cmd) -> CmdResult {
+        CmdResult::Invalid(cmd)
+    }
+}
+
+impl AppComponent<Msg, NoUserEvent> for LegendPopup {
+    fn on(&mut self, ev: &Event<NoUserEvent>) -> Option<Msg> {
+        // Any key closes the legend, and does only that.
+        matches!(ev, Event::Keyboard(_)).then_some(Msg::CloseLegend)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,8 +208,8 @@ mod tests {
     }
 
     /// Draw `popup` on a `width` × `height` screen: the cells and the text by row.
-    fn drawn(
-        popup: &mut HelpPopup,
+    fn drawn<C: Component>(
+        popup: &mut C,
         width: u16,
         height: u16,
     ) -> (Vec<Cell>, Vec<String>) {
@@ -145,6 +232,18 @@ mod tests {
         let y = rows.iter().position(|r| r.contains(needle)).unwrap();
         let x = rows[y][..rows[y].find(needle).unwrap()].chars().count();
         cells[y * width + x].clone()
+    }
+
+    /// The theme the popups are tested with.
+    fn theme() -> Theme {
+        Theme::resolve(&crate::config::Palette::default()).unwrap()
+    }
+
+    /// What a style paints on a cell: its foreground and its modifiers.
+    fn painted(style: Style) -> (tuirealm::ratatui::style::Color, Modifier) {
+        let mut cell = Cell::default();
+        cell.set_style(style);
+        (cell.fg, cell.modifier)
     }
 
     #[test]
@@ -185,7 +284,8 @@ mod tests {
         assert!(all.contains(" help "), "title missing: {all}");
         for line in [
             "specdev tui",
-            "Tab        switch files / view pane",
+            "Tab        switch work / mail screen (Shift-Tab too)",
+            "b          hide / show the files pane (view gets the width)",
             "↑↓ or j/k  move (files: entry, view: block or item)",
             "PgUp/PgDn  page the files or the view",
             "→ or l     files → view → list items (> also steps in)",
@@ -200,6 +300,7 @@ mod tests {
             "d          files: delete a done or dropped task (confirms)",
             "space      stored task: tick / untick a checkbox",
             "a          stored draft: approve it (confirms)",
+            "L          legend: what each task icon means",
             "r / s      jump to tracks / specs · t tasks",
             "Ctrl+P     command palette",
             "Esc        keep draft · leave list · back to files · quit",
@@ -242,6 +343,83 @@ mod tests {
         let (_, rows) = drawn(&mut popup, 30, 6);
         assert!(rows[0].contains("┏ help "), "{rows:#?}");
         assert!(rows[2].contains("specdev tui"), "{rows:#?}");
+        assert_eq!(rows.len(), 6);
+    }
+
+    #[test]
+    fn any_key_closes_the_legend() {
+        let mut popup = LegendPopup::new(theme());
+        for code in [
+            Key::Char('j'),
+            Key::Char('q'),
+            Key::Char('?'),
+            Key::Char('L'),
+            Key::Char('l'),
+            Key::Esc,
+            Key::Tab,
+            Key::Enter,
+            Key::Up,
+            Key::Backspace,
+        ] {
+            assert_eq!(popup.on(&press(code)), Some(Msg::CloseLegend), "{code:?}");
+        }
+        // Nothing but a key reaches it, and it holds no state.
+        assert_eq!(popup.on(&Event::Tick), None);
+        assert_eq!(popup.on(&Event::WindowResize(80, 24)), None);
+        assert_eq!(popup.on(&Event::None), None);
+        assert_eq!(popup.state(), State::None);
+    }
+
+    #[test]
+    fn the_legend_shows_each_icon_in_its_color() {
+        let mut popup = LegendPopup::new(theme());
+        let (cells, rows) = drawn(&mut popup, 80, 24);
+        let all = rows.join("\n");
+        assert!(all.contains("┏ legend "), "{all}");
+        assert!(all.contains("task icons"), "{all}");
+        assert!(all.contains("any key closes this legend"), "{all}");
+        // One line per icon, in the table's order: the glyph, then the words.
+        let first = rows
+            .iter()
+            .position(|row| row.contains("?  draft"))
+            .unwrap();
+        for (at, icon) in ICONS.iter().enumerate() {
+            // The frame is thick, so the side border is `┃`.
+            let row = &rows[first + at];
+            assert!(
+                row.contains(&format!("┃  {}  {}", icon.glyph, icon.legend)),
+                "{}: {all}",
+                icon.legend
+            );
+            let glyph = cell_of(&cells, 80, &rows, &format!("{}  ", icon.glyph));
+            assert_eq!(
+                (glyph.fg, glyph.modifier),
+                painted(popup.theme.task_style(icon.state)),
+                "{}",
+                icon.legend
+            );
+        }
+        // The heading is bold, the last line dim.
+        assert!(
+            cell_of(&cells, 80, &rows, "task icons")
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(
+            cell_of(&cells, 80, &rows, "any key closes this legend")
+                .modifier
+                .contains(Modifier::DIM)
+        );
+    }
+
+    #[test]
+    fn a_tiny_screen_clips_the_legend() {
+        let mut popup = LegendPopup::new(theme());
+        // Narrower than a line and flatter than the text: the box is cut at
+        // the screen's edge, the first rows still show, nothing panics.
+        let (_, rows) = drawn(&mut popup, 20, 6);
+        assert!(rows[0].contains("┏ legend "), "{rows:#?}");
+        assert!(rows[2].contains("task icons"), "{rows:#?}");
         assert_eq!(rows.len(), 6);
     }
 }

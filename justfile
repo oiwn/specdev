@@ -26,12 +26,14 @@ site-frames:
 install-embedded:
     cargo install --locked --path .
     cargo install --locked --path crates/server
+    specdev service restart
 
 # Install the CLI and the small remote-only server, for a remote SurrealDB
 # set with SURREALDB_* (advanced setup, docs/server.md).
 install-remote:
     cargo install --locked --path .
     cargo install --locked --path crates/server --no-default-features
+    specdev service restart
 
 
 # Score how much an open (or done) task should be prioritized: just jev-priority 0012

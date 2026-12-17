@@ -8,22 +8,24 @@ Sibling tracks: `ui.md` (TUI and CLI output, spec `specs/tui.md`) and `workflow.
 
 ## State
 
-- Built and in daily use (2026-11-22 to 2026-11-30, details in `CHANGELOG.md`):
-  - hosted Jev through the server instead of local TinyJev (no candle; key in `.env`);
-  - tasks in SurrealDB, on the operator's Raspberry Pi (LAN endpoint, about 9 ms per call; moved from SurrealDB Cloud by `specdev service export|import`);
-  - projects by slug, task slugs, cross-project mail, no API versioning (`specdev_api::routes`);
-  - the TUI on stored tasks: remark threads, instant writes with a queue, scroll margin, `● <id> <slug>` rows with status colors, done tasks apart;
-  - `service health` names the store and the decider; skill install and update reports; `ws up|down|status`.
-- Versions are bumped; none of the four crates is on crates.io yet. Most of it is uncommitted on `dev` (the operator commits).
-- Backups: `~/.specdev/backups/cloud-2026-11-29.json`, `~/.specdev/backups/pi-2026-11-30.json`.
-- Tracks merged 2026-11-30: `release-0-5-2`, `release-checklist`, `release-bugs` and `specdev-service` went into this file; the open Markdown tasks 0011, 0012 and 0047 became units here, 0045 went to `ui.md`, 0015 and 0016 to `specs/ideas.md` ("Jev ranks the open tasks").
+- Built and in daily use (refreshed 2026-12-17; details in `CHANGELOG.md`):
+  - tasks in SurrealDB: embedded SurrealKV by default since 2026-12-15, or a remote server with `--no-default-features`;
+  - parallel tasks: `max_in_progress`, owners, the file graph, `task conflicts` and `task next`;
+  - the mailbox, with cross-project mail; the TUI's mail screen;
+  - the TUI on stored tasks: approval with `a`, remark threads, timeline, themes;
+  - export and import by project or all; the install recipes restart the server;
+  - hosted Jev through the server (to become off by default, o5is);
+  - `ws up`, `ws down` and `ws status`.
+- Versions are bumped; none of the four crates is on crates.io yet. Much of it is uncommitted on `dev` (the operator commits).
+- Draft tasks for the release: tmnq (release binaries), jzxs (packaging), 54e5, qnon.
 
 ## Decisions
 
 - **Polish before release** (operator, 2026-11-30): a few days of real use first; the release is frozen when the operator says so.
 - **No API versioning:** routes have no `/v1`; the CLI and server are released together.
 - **No local inference;** `specdev decide` goes to hosted Jev through the server, which alone holds the key. Docs describe it as experimental and advisory (operator 2026-11-24: "we don't have a hosted Jev model" to advertise).
-- **Credentials** live in `~/.specdev/.env`; a `.env` in the folder the server starts from wins, so start it from `~` (or keep no `SURREALDB_*` in project `.env` files).
+- **Credentials** (the decider key, and `SURREALDB_*` for a remote store) live in `~/.specdev/.env`. A `.env` in the folder the server starts from wins, so start it from `~`.
+- **The embedded store is the default** (2026-12-15), so a new user needs no database. Its build is slow, which is why prebuilt binaries matter (tmnq, jzxs).
 - **Data moves by export and import,** never by hand.
 - **Install channels:** cargo first; a Nix flake for an easy setup is part of this release (operator, 2026-11-30); Homebrew comes later.
 - **Out of scope:** roster fields in `.ws.ron`, `ws reset`, `specdev report`, LOCAL.md overlays; `ws apply` is on the roadmap.

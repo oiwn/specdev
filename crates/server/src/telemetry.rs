@@ -18,7 +18,7 @@ use std::time::Instant;
 use axum::http::HeaderMap;
 use specdev_api::calllog;
 use specdev_api::event::{self, Data, Envelope, Outcome, Source};
-use specdev_api::routes::{self, Message};
+use specdev_api::routes::{self, Message, ThreadDetail, ThreadList};
 use specdev_api::task::{
     ApproveRequest, CommentRequest, LinkRequest, MoveRequest, NewTask,
     ScopeRequest, SetRequest, Status, Task, TaskEvent, valid_task_id,
@@ -298,6 +298,21 @@ pub(crate) fn seen(thread: &str, through: i64) -> Data {
     })
 }
 
+/// The `data` of a `mail.list_threads` event.
+pub(crate) fn listed(result: &Result<ThreadList, MailError>) -> Data {
+    Data::MailListThreads(event::MailListThreads {
+        threads: result.as_ref().map_or(0, |list| list.threads.len()),
+    })
+}
+
+/// The `data` of a `mail.read_thread` event.
+pub(crate) fn read(thread: &str, result: &Result<ThreadDetail, MailError>) -> Data {
+    Data::MailReadThread(event::MailReadThread {
+        thread: mail_id('t', thread).unwrap_or_default(),
+        messages: result.as_ref().map_or(0, |detail| detail.messages.len()),
+    })
+}
+
 /// The `data` of a `mail.close` event.
 pub(crate) fn closed(thread: &str) -> Data {
     Data::MailClose(event::MailClose {
@@ -537,6 +552,20 @@ fn head(actor: &str, data: &Data) -> String {
                 format!("{actor} marks {} seen up to {}", d.thread, d.through)
             };
         }
+        Data::MailListThreads(d) => {
+            return format!(
+                "{actor} lists {} thread{}",
+                d.threads,
+                if d.threads == 1 { "" } else { "s" }
+            );
+        }
+        Data::MailReadThread(d) => {
+            return if d.thread.is_empty() {
+                format!("{actor} reads a thread ({} messages)", d.messages)
+            } else {
+                format!("{actor} reads {} ({} messages)", d.thread, d.messages)
+            };
+        }
         Data::MailClose(d) => {
             return if d.thread.is_empty() {
                 format!("{actor} closes a thread")
@@ -758,6 +787,20 @@ mod tests {
             kind: MessageKind::Report,
             body: body.into(),
             reply_to: None,
+        }
+    }
+
+    fn test_thread(id: &str) -> specdev_api::routes::Thread {
+        specdev_api::routes::Thread {
+            id: id.into(),
+            project: "project".into(),
+            subject: "Unit 2".into(),
+            task: None,
+            participants: vec!["orch@project".into(), "coder@project".into()],
+            status: specdev_api::routes::ThreadStatus::Open,
+            created_by: "orch@project".into(),
+            created: 1,
+            updated: 2,
         }
     }
 
@@ -1342,6 +1385,23 @@ mod tests {
             json!({"thread": "tabcde", "through": 7})
         );
         assert_eq!(shape(&seen("nope", 7)), json!({"thread": "", "through": 7}));
+        let list = ThreadList {
+            threads: Vec::new(),
+        };
+        assert_eq!(shape(&listed(&Ok(list.clone()))), json!({"threads": 0}));
+        assert_eq!(shape(&listed(&Err(refused()))), json!({"threads": 0}));
+        let detail = ThreadDetail {
+            thread: test_thread("tabcde"),
+            messages: vec![message("mabc45", "tabcde", None)],
+        };
+        assert_eq!(
+            shape(&read("tabcde", &Ok(detail))),
+            json!({"thread": "tabcde", "messages": 1})
+        );
+        assert_eq!(
+            shape(&read("nope", &Err(refused()))),
+            json!({"thread": "", "messages": 0})
+        );
         assert_eq!(shape(&closed("tabcde")), json!({"thread": "tabcde"}));
         assert_eq!(shape(&closed("nope")), json!({"thread": ""}));
     }
@@ -1465,6 +1525,22 @@ mod tests {
             "coder marks a thread seen up to 1"
         );
         assert_eq!(head("coder", &closed("nope")), "coder closes a thread");
+        assert_eq!(
+            head(
+                "tui",
+                &listed(&Ok(ThreadList {
+                    threads: Vec::new(),
+                }))
+            ),
+            "tui lists 0 threads"
+        );
+        assert_eq!(
+            head(
+                "tui",
+                &read("nope", &Err::<ThreadDetail, _>(MailError::Unconfigured))
+            ),
+            "tui reads a thread (0 messages)"
+        );
         // A kind that is no mail event is named.
         let other = Data::ServerRequest(event::ServerRequest {
             method: "GET".into(),

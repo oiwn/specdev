@@ -6,12 +6,13 @@ The task store and the way agents work with it: tasks in SurrealDB through specd
 
 ## State
 
-- **Store:** specdev-server talks to SurrealDB 4 on the operator's Raspberry Pi (LAN endpoint), `SURREALDB_*` in `~/.specdev/.env`. Writes are serialized and retried over the whole error chain; reads retry too. Schema in `database/schema/*.surql`, applied by the operator with `surrealkit sync`. `specdev service export|import` move all data (original keys, one transaction per project).
+- **Store:** described in `specs/protocols/store.md`. Embedded SurrealKV by default (2026-12-15), or a remote SurrealDB. Export and import are in `specs/protocols/export.md`.
 - **Projects** are records keyed by slug; the trust file maps a checkout to a slug; every task route creates the record on first use.
-- **Tasks** live only in the store: one Markdown body plus fields (status, stage, kind, priority, risk, grade, labels, assignee, scope, approval, approved scope, baseline, attempts, blocked reason, slug, version). `specdev task new --slug | show | list | edit | tick | set | scope | approve | advance [--to] | block | drop | done | comment | link | log | brief`; every command takes an id or a slug. Gates run in the CLI over the body (`src/gate.rs`); the server enforces legal moves (`crates/api/src/pipeline.rs`), one in-progress task per project, approval before ready, the attempts cap, and versions.
+- **Tasks** live only in the store: one Markdown body plus fields (status, stage, kind, priority, risk, grade, labels, assignee, scope, approval, approved scope, baseline, attempts, blocked reason, slug, version). `specdev task new --slug | show | list | edit | tick | set | scope | approve | advance [--to] | block | drop | done | comment | link | log | brief`; every command takes an id or a slug. Gates run in the CLI over the body (`src/gate.rs`); the server enforces legal moves (`crates/api/src/pipeline.rs`), the `max_in_progress` limit with owner claim and file overlap on a start, approval before ready, the attempts cap, and versions.
 - **check and scan** read the store: out-of-scope against the in-progress task's scope minus its baseline, `ctx-task-inactive`, open remarks in open task bodies; one `store-unreachable` warning when down. Old `specdev.toml` task keys warn (`config-legacy`) instead of failing.
-- **Mail:** `name@slug` addresses, threads in the recipient's project, the project's `orch` reads all of them; workers report done and stuck through it.
-- **Telemetry:** one event envelope in `~/.specdev/logs/calls-YYYY-MM.jsonl`, copied into the schemaless `event` table.
+- **Mail:** `specs/protocols/client-server.md`, Mail. Workers report done and stuck through it.
+- **Telemetry:** `specs/protocols/events.md`.
+- **The workflow itself:** `specs/tasks.md` (lifecycle) and `specs/crew.md` (orchestrator and workers).
 - **Skills** (`skills/specdev`, `crew`, `orchestrator`) teach the store pipeline.
 - Merged 2026-11-30 from `task-store` (units 1–15 landed 2026-11-25 to 2026-11-30), `insights` (the call-log analysis), the agent-friction log of `release-bugs`, and the schema unit of `release-0-5-2`.
 
@@ -20,12 +21,13 @@ The task store and the way agents work with it: tasks in SurrealDB through specd
 - **For the operator first:** hardcoded layout and enums, one operator; generalize from use.
 - **Specs are files, tasks are not** (operator 2026-11-26); one Markdown body per task; a write names the version it read.
 - **specdev-server owns the store;** one repository per area (`TaskRepo`, `MailRepo`, `ProjectRepo`); nothing else builds SurrealQL, and values are always bound, never formatted into SQL (a hyphenated slug broke a formatted record id, 2026-11-29).
-- **Remote only, no embedded engine;** tests on `mem://` with `kv-mem` in dev-dependencies, no hand-written store fakes.
+- **Tests on `mem://`** with `kv-mem`, no hand-written store fakes. (The earlier "remote only" decision was reversed on 2026-12-15: embedded is the default.)
 - **Task slug** chosen by the agent that creates the task; the 4-character id stays the fixed handle (operator 2026-11-29, 30).
 - **Links, not loose strings; the store enforces its own rules** (operator 2026-11-29): see the schema unit.
 - **Agent identity is a name** (`--as`, `SPECDEV_AGENT`), coordination, not security; no ACL beyond the project scoping by trusted root (2026-11-29: a cross-project leak was the TUI's shared cache, not the server).
 - **The mailbox stays:** the crew reports through it every day. `grade` stays a free label (no size limits).
 - **Small graded packages, parallel by crate;** code is written by the workers, the orchestrator plans, reviews and runs the full checks.
+- **Parallel tasks** (operator 2026-12-14, kql5): several tasks in progress up to `[pipeline] max_in_progress` (0 = unlimited, the default); a start claims the owner (`assignee`) when it has none; a start whose files overlap an in-progress task is refused unless `--overlap "<reason>"`, logged on both; `task next` and `task conflicts` plan from the task → files graph, `check` guards the real changes; no git worktrees. Details in `specs/tasks.md`, Parallel tasks.
 - **Insights go to the operator first,** then into units here; project names of other repos stay out (the repo is public).
 
 ## Units

@@ -31,7 +31,7 @@ specdev-server [serve|--version]
 
 serve (default): serve the API over the user-only Unix socket
 
-Clients: the specdev CLI (`specdev service start|stop|status`, `specdev stats`,
+Clients: the specdev CLI (`specdev service start|stop|restart|status`, `specdev stats`,
 `specdev decide`, `specdev msg`, `specdev events`).
 
 Environment:
@@ -199,6 +199,7 @@ async fn serve() -> Result<()> {
         )),
         events,
         started,
+        exe: crate::http::Binary::current(),
         shutdown: shutdown.clone(),
     };
     let Bound {

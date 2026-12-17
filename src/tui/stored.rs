@@ -3,6 +3,7 @@
 //! the model uses its cursor and source-line API to queue remote edits.
 
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use specdev_api::task::{Status, Task, TaskEvent};
 use tuirealm::command::{Cmd, CmdResult};
@@ -21,7 +22,8 @@ use crate::task::{EventWording, event_clock, event_words, local_zone};
 use super::app::{Msg, pane_block};
 use super::browser::task_name;
 use super::doc::Doc;
-use super::theme::Theme;
+use super::stats::age;
+use super::theme::{TaskState, Theme};
 use super::view::DocView;
 
 /// How much history the collapsed timeline keeps when nobody chooses a limit.
@@ -52,6 +54,9 @@ pub struct StoredTaskView {
     doc: Option<Doc>,
     body: DocView,
     header: Vec<Line<'static>>,
+    /// The clock the creation age is measured against, refreshed with the
+    /// task; tests pin it through `set_now_ms`.
+    now_ms: i64,
     checkboxes: Vec<CheckboxTarget>,
     events: Vec<TaskEvent>,
     timeline: Vec<Line<'static>>,
@@ -68,6 +73,7 @@ impl StoredTaskView {
             task: None,
             doc: None,
             header: Vec::new(),
+            now_ms: current_ms(),
             checkboxes: Vec::new(),
             events: Vec::new(),
             timeline: Vec::new(),
@@ -83,9 +89,15 @@ impl StoredTaskView {
         self.theme = theme;
         if let Some(task) = self.task.clone() {
             let outline = md::outline(&task.body);
-            self.header = header_lines(&task, &outline, &self.theme);
+            self.header = header_lines(&task, &outline, &self.theme, self.now_ms);
         }
         self.rebuild_timeline();
+    }
+
+    /// Show or hide the body's source-line gutter (`[tui] gutter`). The
+    /// header, wait line and timeline never carry one.
+    pub fn set_gutter(&mut self, gutter: bool) {
+        self.body.set_gutter(gutter);
     }
 
     /// Show a task and its history, with the body cursor at the top.
@@ -105,6 +117,16 @@ impl StoredTaskView {
     pub fn set_timeline_limit(&mut self, limit: usize) {
         self.timeline_limit = limit;
         self.rebuild_timeline();
+    }
+
+    /// Pin the clock the header's creation age is measured against.
+    #[cfg(test)]
+    pub fn set_now_ms(&mut self, now_ms: i64) {
+        self.now_ms = now_ms;
+        if let Some(task) = self.task.clone() {
+            let outline = md::outline(&task.body);
+            self.header = header_lines(&task, &outline, &self.theme, self.now_ms);
+        }
     }
 
     /// The version a later mutation must name.
@@ -173,7 +195,8 @@ impl StoredTaskView {
         let outline = md::outline(&task.body);
         let doc = body_doc(&task.id, &task.body);
         self.checkboxes = checkbox_targets(&doc, &outline);
-        self.header = header_lines(&task, &outline, &self.theme);
+        self.now_ms = current_ms();
+        self.header = header_lines(&task, &outline, &self.theme, self.now_ms);
         self.task = Some(task);
         self.doc = Some(doc.clone());
         doc
@@ -340,7 +363,8 @@ impl Component for StoredTaskView {
         self.body.attr(Attribute::Focus, AttrValue::Flag(active));
         self.body
             .attr(Attribute::AlwaysActive, AttrValue::Flag(active));
-        let header = Paragraph::new(self.header.clone()).wrap(Wrap { trim: false });
+        let header = header_for_width(&self.header, usize::from(inner.width));
+        let header = Paragraph::new(header).wrap(Wrap { trim: false });
         let buffer = f.buffer_mut();
         header.render(inner, buffer);
         // Ratatui's line-count API is unstable. Measuring the rendered rows
@@ -421,6 +445,7 @@ fn header_lines(
     task: &Task,
     outline: &md::Outline,
     theme: &Theme,
+    now_ms: i64,
 ) -> Vec<Line<'static>> {
     let mut status = task.stage.map_or_else(
         || task.status.to_string(),
@@ -428,7 +453,8 @@ fn header_lines(
     );
     // Approval is the gate from draft to ready, so only a draft wears it:
     // every task past draft was approved to get there.
-    if task.approved && task.status == Status::Draft {
+    let state = TaskState::of(task.status, task.stage, task.approved);
+    if state == TaskState::ApprovedDraft {
         status.push_str(" · approved");
     }
     let labels = if task.labels.is_empty() {
@@ -444,15 +470,27 @@ fn header_lines(
     } else {
         format!("{} · {name}", task.id)
     };
+    // The icon of the list row leads; the words stay, as `task show` writes
+    // them. The creation time and its age lead the very first line.
     let mut lines = vec![
-        Line::styled(task.title.clone(), theme.heading),
-        Line::styled(
-            format!(
-                "{identity} · {status} · {} · {} · v{}",
-                task.kind, task.priority, task.version
+        Line::from(vec![
+            Span::styled(created_clock(task.created), theme.muted),
+            Span::styled(" · ", theme.muted),
+            Span::styled(age(now_ms, task.created), theme.muted.dim()),
+            Span::raw("  "),
+            Span::styled(task.title.clone(), theme.heading),
+        ]),
+        Line::from(vec![
+            Span::styled(state.icon().glyph, theme.task_style(state)),
+            Span::raw(" "),
+            Span::styled(
+                format!(
+                    "{identity} · {status} · {} · {} · v{}",
+                    task.kind, task.priority, task.version
+                ),
+                theme.selection,
             ),
-            theme.selection,
-        ),
+        ]),
     ];
     if let Some(wait) = wait_line(task) {
         lines.push(Line::styled(wait, theme.muted.dim()));
@@ -475,6 +513,79 @@ fn header_lines(
         theme.dialog,
     ));
     lines
+}
+
+fn current_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// The creation time in local time, `2026-12-16 14:05`.
+fn created_clock(at: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at)
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "?".into())
+}
+
+/// The header fitted to the pane: the title on the first line shortens with
+/// `…` rather than push the creation time off or wrap under it.
+fn header_for_width(header: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
+    let mut lines = header.to_vec();
+    let Some(first) = lines.first_mut() else {
+        return lines;
+    };
+    if first.width() <= width || first.spans.is_empty() {
+        return lines;
+    }
+    // `header_lines` ends the first line with the gap and the title.
+    let title = first.spans.pop().expect("the first line has a title");
+    if first.spans.last().is_some_and(|span| span.content == "  ") {
+        first.spans.pop();
+    }
+    let prefix_width: usize = first.spans.iter().map(Span::width).sum();
+    let available = width.saturating_sub(prefix_width);
+    if available == 0 {
+        return lines;
+    }
+    let text = if available >= 3 {
+        format!(
+            "  {}",
+            ellipsize_width(title.content.as_ref(), available - 2)
+        )
+    } else {
+        "…".to_string()
+    };
+    first.spans.push(Span::styled(text, title.style));
+    lines
+}
+
+/// `text` cut to `width` columns, ending in `…` when anything was dropped.
+fn ellipsize_width(text: &str, width: usize) -> String {
+    if Span::raw(text.to_string()).width() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let cell = Span::raw(ch.to_string()).width();
+        if used + cell + 1 > width {
+            break;
+        }
+        out.push(ch);
+        used += cell;
+    }
+    out.push('…');
+    out
 }
 
 fn wait_line(task: &Task) -> Option<String> {
@@ -821,11 +932,11 @@ A paragraph.
         view.attr(Attribute::Focus, AttrValue::Flag(true));
         view.open(task(), events());
         view.set_timeline_limit(2);
-        let (_, rows) = drawn(&mut view, 120, 40);
+        let (buffer, rows) = drawn(&mut view, 120, 40);
         let screen = rows.join("\n");
         for text in [
             "Stored task view",
-            "k7f3 · in-progress/verify · feature · p1 · v12",
+            "⊤ k7f3 · in-progress/verify · feature · p1 · v12",
             "in progress (verify)",
             "owner: worker-1",
             "labels: api, tui",
@@ -842,6 +953,17 @@ A paragraph.
         ] {
             assert!(screen.contains(text), "`{text}` missing:\n{screen}");
         }
+        // The icon that leads the list row leads the header too, in its color.
+        let row = rows
+            .iter()
+            .position(|row| row.contains("in-progress/verify"))
+            .unwrap();
+        assert_eq!(buffer[(1, row as u16)].symbol(), "⊤");
+        assert_eq!(
+            buffer[(1, row as u16)].fg,
+            view.theme.task_in_progress.fg.unwrap()
+        );
+        assert_eq!(buffer[(3, row as u16)].fg, view.theme.selection.fg.unwrap());
         assert!(
             !screen.contains("assignee:"),
             "the header names the owner as the CLI does:\n{screen}"
@@ -860,6 +982,50 @@ A paragraph.
             !screen.contains("second line"),
             "only the first body line is shown"
         );
+    }
+
+    #[test]
+    fn the_body_gets_source_line_numbers_and_the_header_and_timeline_none() {
+        let mut view = StoredTaskView::new(theme());
+        view.attr(Attribute::Focus, AttrValue::Flag(true));
+        view.open(task(), events());
+        let (_, rows) = drawn(&mut view, 120, 40);
+        let row_for = |rows: &[String], needle: &str| -> String {
+            rows.iter()
+                .find(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing:\n{}", rows.join("\n")))
+                .clone()
+        };
+        // The body's own source lines (task body, not the full task).
+        for (needle, number) in [
+            ("Plan", " 1 "),
+            ("[x] one", " 3 "),
+            ("Acceptance", " 9 "),
+            ("[x] renders", "11 "),
+            ("Notes", "14 "),
+            ("A paragraph.", "16 "),
+            ("^^^ operator remark", "18 "),
+        ] {
+            let row = row_for(&rows, needle);
+            let gutter: String = row.chars().skip(2).take(3).collect();
+            assert_eq!(gutter, number, "{needle}: {row:?}");
+        }
+        // Header, wait line and timeline carry no gutter: their text starts
+        // at the pane's inner edge.
+        for (needle, first) in [
+            ("owner:", 'o'),
+            ("in progress (verify)", 'i'),
+            ("Timeline ·", 'T'),
+        ] {
+            let row = row_for(&rows, needle);
+            assert_eq!(row.chars().nth(1), Some(first), "{needle}: {row:?}");
+        }
+        // `[tui] gutter = false` hides it from the body too.
+        view.set_gutter(false);
+        let (_, rows) = drawn(&mut view, 120, 40);
+        let row = row_for(&rows, "[x] one");
+        let gutter: String = row.chars().skip(2).take(3).collect();
+        assert_ne!(gutter, " 3 ", "{row:?}");
     }
 
     #[test]
@@ -912,7 +1078,7 @@ A paragraph.
         let (_, rows) = drawn(&mut view, 100, 24);
         let screen = rows.join("\n");
         assert!(
-            screen.contains("k7f3 · blocked · feature · p1 · v12"),
+            screen.contains("⊘ k7f3 · blocked · feature · p1 · v12"),
             "{screen}"
         );
         assert!(screen.contains("blocked: waiting for api"), "{screen}");
@@ -930,6 +1096,74 @@ A paragraph.
     }
 
     #[test]
+    fn header_puts_the_creation_time_and_age_first() {
+        let created = chrono::Local
+            .with_ymd_and_hms(2026, 12, 16, 14, 5, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let theme = theme();
+        let mut task = task();
+        task.created = created;
+        let outline = md::outline(&task.body);
+        for (elapsed_ms, age) in [
+            (30_000, "just now"),
+            (5 * 60_000, "5m ago"),
+            (5 * 60 * 60_000, "5h ago"),
+            (3 * 24 * 60 * 60_000, "3d ago"),
+        ] {
+            let header =
+                header_lines(&task, &outline, &theme, created + elapsed_ms);
+            let first = &header[0];
+            assert_eq!(
+                first.to_string(),
+                format!("2026-12-16 14:05 · {age}  Stored task view")
+            );
+            assert_eq!(first.spans[0].style, theme.muted);
+            assert_eq!(first.spans[2].style, theme.muted.dim());
+            assert_eq!(first.spans[4].style, theme.heading);
+        }
+        // The first content row of the view begins with the creation time.
+        let mut view = StoredTaskView::new(theme);
+        view.open(task, Vec::new());
+        view.set_now_ms(created + 3 * 24 * 60 * 60_000);
+        let (_, rows) = drawn(&mut view, 120, 24);
+        assert!(
+            rows[1].contains("2026-12-16 14:05 · 3d ago  Stored task view"),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_header_keeps_the_date_and_truncates_the_title() {
+        let created = chrono::Local
+            .with_ymd_and_hms(2026, 12, 16, 14, 5, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let mut task = task();
+        task.title = "A very long stored task title for a narrow pane".into();
+        task.created = created;
+        let mut view = StoredTaskView::new(theme());
+        view.open(task, Vec::new());
+        view.set_now_ms(created + 3 * 24 * 60 * 60_000);
+        let (_, rows) = drawn(&mut view, 40, 24);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("2026-12-16 14:05 · 3d ago"),
+            "the date and age stay:\n{screen}"
+        );
+        assert!(
+            rows[1].contains("A very lon…"),
+            "the title truncates:\n{rows:#?}"
+        );
+        assert!(
+            !screen.contains("A very long stored task title for a narrow pane"),
+            "the full title is not shown:\n{screen}"
+        );
+    }
+
+    #[test]
     fn an_approved_draft_wears_the_mark_in_its_header() {
         let mut draft = task();
         draft.status = Status::Draft;
@@ -939,21 +1173,30 @@ A paragraph.
         let (_, rows) = drawn(&mut view, 120, 24);
         let screen = rows.join("\n");
         assert!(
-            screen.contains("k7f3 · draft · feature · p1 · v12"),
+            screen.contains("? k7f3 · draft · feature · p1 · v12"),
             "{screen}"
         );
         assert!(screen.contains("waits for your approval (a)"), "{screen}");
         assert!(!screen.contains("approved"), "{screen}");
 
+        // Approved: the icon of the list row changes; the words say it too.
         draft.approved = true;
         view.open(draft, Vec::new());
-        let (_, rows) = drawn(&mut view, 120, 24);
+        let (buffer, rows) = drawn(&mut view, 120, 24);
         let screen = rows.join("\n");
         assert!(
-            screen.contains("k7f3 · draft · approved · feature · p1 · v12"),
+            screen.contains("◉ k7f3 · draft · approved · feature · p1 · v12"),
             "{screen}"
         );
         assert!(screen.contains("approved: waits for the agent"), "{screen}");
+        let row = rows
+            .iter()
+            .position(|row| row.contains("draft · approved"))
+            .unwrap();
+        assert_eq!(
+            buffer[(1, row as u16)].fg,
+            view.theme.checkbox_done.fg.unwrap()
+        );
 
         // Past draft the status says it: only a draft wears the mark.
         let mut started = task();
@@ -962,7 +1205,7 @@ A paragraph.
         let (_, rows) = drawn(&mut view, 120, 24);
         let screen = rows.join("\n");
         assert!(
-            screen.contains("k7f3 · in-progress/verify · feature · p1 · v12"),
+            screen.contains("⊤ k7f3 · in-progress/verify · feature · p1 · v12"),
             "{screen}"
         );
         assert!(!screen.contains("approved"), "{screen}");

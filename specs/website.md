@@ -16,7 +16,9 @@ Design for the Zola site in `website/` (draft 2026-12-14; work in the stored tas
 ### Home `/`
 
 - **Hero:** eyebrow `specdev · CLI · TUI · agent skills`; headline along the lines of "Specs your agents follow. Tasks you approve."; lead: Markdown specs in your repo, a task store with a pipeline, a terminal view for review, and a crew of agents in herdr. Buttons: Get started, See the TUI. Right side: a short TUI demo loop; the polygon figure floats in the backdrop.
+- **Related research:** the SDAD paper note, its own section right under the hero and above Features (moved up by the operator, 2026-12-16).
 - **The loop:** five steps, each linking to Workflow: write specs; the agent drafts a task; you review and approve it in the TUI; agents implement, verify and review; you accept, and the summary lands in `CHANGELOG.md`.
+- **The roguelike pitch (operator, 2026-12-16):** a section titled "Drive your agents forward like playing a roguelike RPG", three sentences: every task is a quest with a written plan and acceptance checks; the agents are the party, each on a quest and reporting back; the gates are the checkpoints where you approve the plan and accept the result. It sits after the loop and links to Workflow.
 - **The parts:** cards for the CLI, the TUI, the agent skills (specdev, orchestrator, crew, workspace, decide, code-health), specdev-server (task store, mail, code stats; `decide` marked experimental), and the herdr workspace (optional).
 - **TUI teaser:** one wide frame, linking to `/tui/`.
 - **Crew teaser:** a `.ws.ron` snippet beside a small picture of the layout it builds, linking to `/crew/`.
@@ -35,7 +37,7 @@ Design for the Zola site in `website/` (draft 2026-12-14; work in the stored tas
 ### TUI `/tui/`
 
 - A large demo playing the review-a-draft story.
-- Sections, taken from `specs/stories.md`: the layout (files pane, view, status bar) as an annotated frame; remarks and threads; ticking manual checks; the timeline; approve and delete with their confirm boxes; the command palette and themes (a demo cycling themes); a key reference and the `[tui]` settings.
+- Sections, taken from `specs/stories.md`: the layout (files pane, view, status bar) as an annotated frame, with a note that each task row opens with one icon for its state; remarks and threads; ticking manual checks; the timeline; approve and delete with their confirm boxes; the command palette and themes (a demo cycling themes); a key reference, `L` for the legend of task icons among the keys, and the `[tui]` settings.
 
 ### Crew `/crew/`
 
@@ -75,11 +77,4 @@ Design for the Zola site in `website/` (draft 2026-12-14; work in the stored tas
 
 ## Open
 
-- The final headline and lead wording (operator). Candidates besides the current "Specs your agents follow. Tasks you approve." (2026-12-16):
-  ^^^ all headlines not sound let's keep current one
-  1. "Your agents write the code. You keep the plan."
-  2. "Spec first. Agents build. You sign off."
-  3. "Agentic coding with a paper trail."
-  4. "Plans in your repo. Agents on the hook."
-  5. "Let agents run. Keep the specs, the gates and the last word."
 - Whether the home hero shows the TUI demo or a still frame on phone width.

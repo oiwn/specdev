@@ -1,6 +1,9 @@
 # Assistant: an MCP server for an always-on agent
 
-Draft 2026-12-04, for review. The assistant is a ZeroClaw agent on the host that also runs SurrealDB. It should know every project and how it's doing, mail any project's orchestrator, and get mail back. ZeroClaw grants tools only as an MCP bundle, so specdev ships an MCP server for it. MCP stays dropped for the CLI and coding agents (0040); this is one extra client with a narrow view.
+Draft 2026-12-04, for review. The assistant is a ZeroClaw agent on the host that also runs SurrealDB. It should know every project and how it's doing, mail any project's orchestrator, and get mail back. ZeroClaw grants tools only as an MCP bundle, so specdev ships an MCP server for it: one extra client with a narrow view. The CLI and coding agents keep talking to specdev-server over its socket.
+
+^^^ On the host which run remote SurrealDB our server use
+&&& The sentence seems cut off. Do you mean specdev-server itself should run on the store host and serve the assistant, instead of a separate `specdev-mcp` with its own store connection? Note: the shared `crates/store` below is the same idea as point 2 of `specs/tracks/refactoring.md` (repository traits plus a SurrealDB implementation), so the two should be designed together.
 
 ## What the assistant can do
 

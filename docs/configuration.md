@@ -110,6 +110,10 @@ Every `specdev` call is recorded in `~/.specdev/logs/calls-YYYY-MM.jsonl` (see [
 confirm_delete = true
 # ask y/n before `q` or Esc quits
 confirm_quit = true
+# files pane width in columns (clamped to 20–60 and at most half the screen)
+files_width = 32
+# source line numbers beside blocks in the view (hidden under 60 columns)
+gutter = true
 
 [tui.palette]
 # headings and group headers
@@ -142,6 +146,8 @@ task_dropped = "#6c6c6c"
 ```
 
 - `confirm_delete` and `confirm_quit` default to `true`. With them off, `d` deletes a remark and `q` or Esc quits without asking; `Ctrl-C` always quits at once.
+- `files_width` (default `32`) fixes the files pane width in columns, clamped to 20–60 and to at most half the terminal. Rows too long for the pane end in `…`; the id and task icon stay visible. `b` hides or shows the pane, giving the view the full width.
+- `gutter` (default `true`) shows each block's first source line number in a dim left gutter in the spec and stored-task views; the cursor block's number is highlighted. It hides when the view is narrower than 60 columns or with `gutter = false`. The stored task's header and timeline have no gutter.
 - Every palette key takes a color name (`yellow`, `light red`, `dark gray`, ...) or `#rrggbb`. The file above lists all eighteen with their `default` theme values; copy only the keys you change, and unknown keys or colors fail at startup with the key named.
 - On the cursor bar, the whole row is drawn in black on the `selection` color, so status dots and muted parts stay readable whatever the palette.
 - The `default` theme uses saturated truecolor values, not the terminal theme's `light *` ANSI names, because those often render washed out.

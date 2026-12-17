@@ -1,6 +1,8 @@
 //! `specdev ws up`: build the workspace from `.ws.ron` on a fresh session,
-//! then attach. No repair and no restore: an existing workspace is attached
-//! to when its agents are live, else the user is told to rebuild it.
+//! then attach. An existing workspace is attached to when its agents are
+//! live; a herdr-restored layout (no live agents, every pane an idle shell)
+//! is closed and built fresh; anything else is reported for the user to
+//! rebuild.
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -121,8 +123,9 @@ pub enum Existing {
     Absent,
     /// The workspace exists and every agent in `.ws.ron` is live in it.
     Live,
-    /// The workspace exists but these agents aren't running (e.g. herdr
-    /// restored the layout after a restart, every pane a bare shell).
+    /// The workspace exists but these agents aren't running. When the
+    /// workspace has no live agents and every pane is an idle shell, `up`
+    /// closes it and builds fresh; otherwise it tells the user to rebuild.
     Stale(Vec<String>),
 }
 
@@ -232,19 +235,62 @@ fn setup<W: Write>(
         Err(err) => return Err(err.into()),
     }
 
-    match existing(file, &client.session_snapshot()?) {
+    let snapshot = client.session_snapshot()?;
+    match existing(file, &snapshot) {
         Existing::Live => {
             progress.push(format!("workspace {label} is up; nothing to build"))
         }
         Existing::Stale(missing) => {
-            return Err(Error::Usage(format!(
-                "workspace {label} exists but {} not running; rebuild it with `specdev ws down && specdev ws up`",
-                missing.join(", ")
-            )));
+            if let Some(workspace_id) = restored_workspace(file, &snapshot, client)?
+            {
+                progress.push(format!(
+                    "workspace {label} is a restored layout ({} not running, panes at shells); closing it and building fresh",
+                    missing.join(", ")
+                ));
+                client.workspace_close(&workspace_id)?;
+                build(file, root, client, progress)?;
+            } else {
+                return Err(Error::Usage(format!(
+                    "workspace {label} exists but {} not running; rebuild it with `specdev ws down && specdev ws up`",
+                    missing.join(", ")
+                )));
+            }
         }
         Existing::Absent => build(file, root, client, progress)?,
     }
     Ok(())
+}
+
+/// If the existing workspace is a herdr-restored layout — no live agent in
+/// it and every pane an idle shell — return its id so `up` can close it and
+/// build fresh. A workspace with any live agent or busy pane is never closed.
+fn restored_workspace(
+    file: &WsFile,
+    snapshot: &Snapshot,
+    client: &Client,
+) -> Result<Option<String>, Error> {
+    let label = file.workspace_label();
+    let Some(ws) = snapshot.workspaces.iter().find(|w| w.label == label) else {
+        return Ok(None);
+    };
+    if snapshot
+        .agents
+        .iter()
+        .any(|a| a.workspace_id == ws.workspace_id)
+    {
+        return Ok(None);
+    }
+    for pane in snapshot
+        .panes
+        .iter()
+        .filter(|p| p.workspace_id == ws.workspace_id)
+    {
+        let info = client.pane_process_info(&pane.pane_id)?;
+        if !info.at_shell() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(ws.workspace_id.clone()))
 }
 
 fn build<W: Write>(
@@ -644,5 +690,217 @@ mod tests {
         );
         assert!(matches!(result, Err(PaneBusy::Herdr(_))));
         assert_eq!(calls, 2);
+    }
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+
+    use crate::ws::test_herdr::{FakeHerdr, pong, process_info};
+
+    const RESTORED_FILE: &str = r#"(
+    session: "wstest",
+    tabs: [
+        (label: "crew", focus: true, layout: Split(Right, 0.5,
+            Agent(name: "orch", kind: "claude"),
+            Shell,
+        )),
+    ],
+)"#;
+
+    struct World {
+        snapshot: Value,
+        /// pane id -> (shell pid, foreground pid; `None` is the shell)
+        processes: HashMap<String, (u32, Option<u32>)>,
+        next_pane: u32,
+    }
+
+    fn restored_world() -> World {
+        World {
+            snapshot: json!({
+                "version": "0.9.5",
+                "protocol": specdev_herdr::PROTOCOL,
+                "workspaces": [{ "workspace_id": "w1", "label": "wstest" }],
+                "tabs": [{
+                    "tab_id": "w1:t1", "workspace_id": "w1", "label": "crew",
+                }],
+                "panes": [
+                    {
+                        "pane_id": "w1:p1", "workspace_id": "w1",
+                        "tab_id": "w1:t1", "label": "orch",
+                    },
+                    {
+                        "pane_id": "w1:p2", "workspace_id": "w1",
+                        "tab_id": "w1:t1", "label": "crew.2",
+                    },
+                ],
+                "agents": [],
+                "layouts": [],
+            }),
+            processes: HashMap::from([
+                ("w1:p1".to_string(), (100, None)),
+                ("w1:p2".to_string(), (101, None)),
+            ]),
+            next_pane: 1,
+        }
+    }
+
+    fn assign_pane_ids(node: &mut Value, next: &mut u32) {
+        match node.get("type").and_then(Value::as_str) {
+            Some("pane") => {
+                node["pane_id"] = json!(format!("w2:p{}", *next));
+                *next += 1;
+            }
+            Some("split") => {
+                if let Some(first) = node.get_mut("first") {
+                    assign_pane_ids(first, next);
+                }
+                if let Some(second) = node.get_mut("second") {
+                    assign_pane_ids(second, next);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start_fake(world: World) -> (FakeHerdr, Client) {
+        let world = Arc::new(Mutex::new(world));
+        let fake = FakeHerdr::start(move |method, params| {
+            let mut world = world.lock().unwrap();
+            match method {
+                "ping" => pong(),
+                "session.snapshot" => {
+                    json!({ "type": "session_snapshot", "snapshot": world.snapshot })
+                }
+                "pane.process_info" => {
+                    let pane = params["pane_id"].as_str().unwrap();
+                    let (shell, fg) =
+                        world.processes.get(pane).copied().unwrap_or((100, None));
+                    process_info(pane, shell, fg)
+                }
+                "workspace.close" => json!({ "type": "ok" }),
+                "workspace.create" => json!({
+                    "type": "workspace_created",
+                    "workspace": { "workspace_id": "w2", "label": "wstest" },
+                    "tab": {
+                        "tab_id": "w2:t1", "workspace_id": "w2", "label": "1",
+                    },
+                    "root_pane": {
+                        "pane_id": "w2:p1", "workspace_id": "w2",
+                        "tab_id": "w2:t1",
+                    },
+                }),
+                "layout.apply" => {
+                    let mut root = params["root"].clone();
+                    assign_pane_ids(&mut root, &mut world.next_pane);
+                    json!({
+                        "type": "layout_apply",
+                        "layout": {
+                            "workspace_id": "w2",
+                            "tab_id": "w2:t2",
+                            "root": root,
+                        },
+                    })
+                }
+                "pane.send_input" | "tab.focus" | "workspace.focus" => {
+                    json!({ "type": "ok" })
+                }
+                "agent.start" => json!({
+                    "agent": {
+                        "name": params["name"],
+                        "pane_id": params["pane_id"],
+                        "workspace_id": "w2",
+                        "tab_id": "w2:t2",
+                        "agent_status": "unknown",
+                    },
+                }),
+                "agent.wait" => json!({ "type": "ok" }),
+                "agent.get" => json!({
+                    "type": "agent_get",
+                    "agent": {
+                        "name": "orch",
+                        "pane_id": "w2:p1",
+                        "workspace_id": "w2",
+                        "tab_id": "w2:t2",
+                        "agent_status": "idle",
+                    },
+                }),
+                other => panic!("unexpected herdr method {other}"),
+            }
+        });
+        let client = fake.client();
+        (fake, client)
+    }
+
+    #[test]
+    fn closes_and_rebuilds_a_restored_session_whose_agents_are_all_gone() {
+        let file = WsFile::parse(RESTORED_FILE).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (fake, client) = start_fake(restored_world());
+        let mut progress = Progress::new(false, Vec::new());
+        setup(&file, root.path(), &client, &mut progress).unwrap();
+
+        let methods = fake.methods();
+        let close = methods
+            .iter()
+            .position(|m| m == "workspace.close")
+            .expect("restored workspace closed");
+        let create = methods
+            .iter()
+            .position(|m| m == "workspace.create")
+            .expect("fresh workspace created");
+        assert!(close < create, "{methods:?}");
+        assert!(methods.iter().any(|m| m == "agent.start"), "{methods:?}");
+        let (steps, _) = progress.into_inner();
+        let steps = steps.join("\n");
+        assert!(steps.contains("restored layout"), "{steps}");
+        assert!(steps.contains("created workspace wstest (w2)"), "{steps}");
+    }
+
+    #[test]
+    fn never_closes_a_workspace_with_a_live_agent() {
+        let file = WsFile::parse(RESTORED_FILE).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut world = restored_world();
+        // The .ws.ron agent is missing, but another live agent runs here.
+        world.snapshot["agents"] = json!([{
+            "name": "intruder", "workspace_id": "w1", "pane_id": "w1:p2",
+            "tab_id": "w1:t1", "agent_status": "working",
+        }]);
+        let (fake, client) = start_fake(world);
+        let mut progress = Progress::new(false, Vec::new());
+        let err = setup(&file, root.path(), &client, &mut progress).unwrap_err();
+        assert!(err.to_string().contains("not running"), "{err}");
+        let methods = fake.methods();
+        assert!(
+            !methods.iter().any(|m| m == "workspace.close"),
+            "{methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|m| m == "workspace.create"),
+            "{methods:?}"
+        );
+    }
+
+    #[test]
+    fn never_closes_a_restored_looking_workspace_whose_pane_is_busy() {
+        let file = WsFile::parse(RESTORED_FILE).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut world = restored_world();
+        world.processes.insert("w1:p2".into(), (101, Some(999)));
+        let (fake, client) = start_fake(world);
+        let mut progress = Progress::new(false, Vec::new());
+        let err = setup(&file, root.path(), &client, &mut progress).unwrap_err();
+        assert!(err.to_string().contains("not running"), "{err}");
+        let methods = fake.methods();
+        assert!(
+            !methods.iter().any(|m| m == "workspace.close"),
+            "{methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|m| m == "workspace.create"),
+            "{methods:?}"
+        );
     }
 }

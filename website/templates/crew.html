@@ -33,9 +33,9 @@
     ],
 )</code></pre>
       <ul class="crew-notes">
-        <li><strong><code>specdev ws up</code></strong> builds the tabs, splits, and agent panes, then attaches. If the session is already up, it attaches to it.</li>
+        <li><strong><code>specdev ws up</code></strong> builds the tabs, splits, and agent panes, then attaches. If the workspace is already up with its agents live, it attaches to it; if herdr restored the layout as idle shells with the agents gone, it rebuilds it fresh.</li>
         <li><strong><code>specdev ws status</code></strong> compares the configuration with the running workspace.</li>
-        <li><strong><code>specdev ws down</code></strong> closes the session, its panes, and their processes.</li>
+        <li><strong><code>specdev ws down</code></strong> stops each running agent gracefully, closes the workspace, and stops and deletes the herdr session when it holds only this project's workspace, so herdr quits and restores nothing; a session with other workspaces keeps running.</li>
         <li>The <code>workspace</code> skill helps you write the configuration.</li>
       </ul>
     </div>

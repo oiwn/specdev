@@ -5,14 +5,30 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+use serde::de::DeserializeOwned;
+use specdev_api::routes::{self, ThreadDetail, ThreadSummary};
 use specdev_api::task::{RemarkAction, SetIntent, Task, TaskEvents};
 
 use crate::config::Config;
 use crate::md::{self, DocKind};
+use crate::service::Client;
 use crate::task::cache::{
     Cache, StoreClient, approve_stored, delete_stored, fetch_stored, remark_stored,
     tick_stored,
 };
+
+/// Read-only mail requests carry the TUI's caller name in `specdev-agent`;
+/// the worker's other requests use the plain client.
+pub(crate) trait MailClient {
+    fn mail_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String>;
+}
+
+impl MailClient for Client {
+    fn mail_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let client = self.clone().with_agent(super::MAIL_AGENT.to_string());
+        Client::get(&client, path).map_err(|error| error.to_string())
+    }
+}
 
 /// The open task's last fetched history. A refresh with a matching version
 /// reuses these events instead of fetching them again.
@@ -76,12 +92,22 @@ pub(super) enum Request {
         id: String,
         version: u64,
     },
+    /// Poll the read-only mail routes: every thread of the project.
+    MailList,
+    /// Load one thread's messages. `watch` marks a fetch triggered by a
+    /// thread whose message count grew; `from_count` is the count before the
+    /// growth, so only messages after it are new for the notice.
+    MailThread {
+        id: String,
+        watch: bool,
+        from_count: usize,
+    },
 }
 
 impl Request {
     pub(super) fn task_id(&self) -> Option<&str> {
         match self {
-            Self::Refresh { .. } => None,
+            Self::Refresh { .. } | Self::MailList | Self::MailThread { .. } => None,
             Self::Tick { id, .. }
             | Self::Remark { id, .. }
             | Self::ReplaceRemark { id, .. }
@@ -93,7 +119,7 @@ impl Request {
 
     pub(super) fn version(&self) -> u64 {
         match self {
-            Self::Refresh { .. } => 0,
+            Self::Refresh { .. } | Self::MailList | Self::MailThread { .. } => 0,
             Self::Tick { version, .. }
             | Self::Remark { version, .. }
             | Self::ReplaceRemark { version, .. }
@@ -105,7 +131,10 @@ impl Request {
 
     fn set_version(&mut self, version: u64) {
         match self {
-            Self::Refresh { .. } | Self::DeleteTask { .. } => {}
+            Self::Refresh { .. }
+            | Self::DeleteTask { .. }
+            | Self::MailList
+            | Self::MailThread { .. } => {}
             Self::Tick { version: at, .. }
             | Self::Remark { version: at, .. }
             | Self::ReplaceRemark { version: at, .. }
@@ -114,12 +143,18 @@ impl Request {
         }
     }
 
+    fn is_write(&self) -> bool {
+        self.task_id().is_some()
+    }
+
     /// The same body transformation the worker will send, applied to the
     /// task currently shown so the UI can predict a write before it answers.
     pub(super) fn predict(&self, task: &Task) -> Result<Task, String> {
         let mut task = task.clone();
         match self {
-            Self::Refresh { .. } => unreachable!("refresh is not a write"),
+            Self::Refresh { .. } | Self::MailList | Self::MailThread { .. } => {
+                unreachable!("refresh is not a write")
+            }
             Self::Tick {
                 section,
                 index,
@@ -300,6 +335,15 @@ pub(super) enum Response {
         /// The authoritative task fetched after a stale-version refusal.
         reloaded: Option<StoredView>,
     },
+    MailList {
+        result: Result<Vec<ThreadSummary>, String>,
+    },
+    MailThread {
+        id: String,
+        watch: bool,
+        from_count: usize,
+        result: Result<ThreadDetail, String>,
+    },
 }
 
 #[derive(Debug)]
@@ -336,6 +380,8 @@ pub(super) struct StoreWorker {
     results: Receiver<Response>,
     pending: usize,
     refreshing: bool,
+    mail_listing: bool,
+    mail_threads: usize,
     next_id: u64,
     failure: Option<String>,
 }
@@ -347,7 +393,7 @@ impl StoreWorker {
         client: Result<C, String>,
     ) -> Self
     where
-        C: StoreClient + Send + 'static,
+        C: StoreClient + MailClient + Send + 'static,
     {
         let (requests, incoming) = mpsc::channel();
         let (results, replies) = mpsc::channel();
@@ -387,6 +433,19 @@ impl StoreWorker {
                                 snapshot: cache.clone(),
                                 open: None,
                                 error: Some(message.clone()),
+                            },
+                            Request::MailList => Response::MailList {
+                                result: Err(message.clone()),
+                            },
+                            Request::MailThread {
+                                id: thread_id,
+                                watch,
+                                from_count,
+                            } => Response::MailThread {
+                                id: thread_id,
+                                watch,
+                                from_count,
+                                result: Err(message.clone()),
                             },
                             _ => {
                                 cache.mark_stale();
@@ -463,6 +522,8 @@ impl StoreWorker {
             results: replies,
             pending: 0,
             refreshing: false,
+            mail_listing: false,
+            mail_threads: 0,
             next_id: 0,
             failure: None,
         }
@@ -477,15 +538,28 @@ impl StoreWorker {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending() || self.refreshing
+        self.pending()
+            || self.refreshing
+            || self.mail_listing
+            || self.mail_threads > 0
+    }
+
+    pub(super) fn mail_listing(&self) -> bool {
+        self.mail_listing
     }
 
     /// Queue a write without waiting for earlier writes. The returned id lets
     /// the UI match its prediction to this exact response.
     pub(super) fn send(&mut self, request: Request) -> Result<u64, String> {
-        let write = !matches!(request, Request::Refresh { .. });
-        if !write && self.refreshing {
+        let write = request.is_write();
+        let is_refresh = matches!(request, Request::Refresh { .. });
+        let is_mail_list = matches!(request, Request::MailList);
+        let is_mail_thread = matches!(request, Request::MailThread { .. });
+        if is_refresh && self.refreshing {
             return Err("a stored-task refresh is already in flight".into());
+        }
+        if is_mail_list && self.mail_listing {
+            return Err("a mail refresh is already in flight".into());
         }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -495,8 +569,12 @@ impl StoreWorker {
         })?;
         if write {
             self.pending += 1;
-        } else {
+        } else if is_refresh {
             self.refreshing = true;
+        } else if is_mail_list {
+            self.mail_listing = true;
+        } else if is_mail_thread {
+            self.mail_threads += 1;
         }
         Ok(id)
     }
@@ -507,6 +585,10 @@ impl StoreWorker {
             Ok(response) => {
                 match &response {
                     Response::Refreshed { .. } => self.refreshing = false,
+                    Response::MailList { .. } => self.mail_listing = false,
+                    Response::MailThread { .. } => {
+                        self.mail_threads = self.mail_threads.saturating_sub(1);
+                    }
                     Response::Written { .. }
                     | Response::Deleted { .. }
                     | Response::Failed { .. } => {
@@ -519,6 +601,8 @@ impl StoreWorker {
             Err(TryRecvError::Disconnected) => {
                 self.pending = 0;
                 self.refreshing = false;
+                self.mail_listing = false;
+                self.mail_threads = 0;
                 self.failure
                     .get_or_insert_with(|| "stored-task worker stopped".into());
                 None
@@ -531,7 +615,7 @@ impl StoreWorker {
     }
 }
 
-fn handle<C: StoreClient + ?Sized>(
+fn handle<C: StoreClient + MailClient + ?Sized>(
     client: &C,
     config: &Config,
     cache: &mut Cache,
@@ -541,6 +625,30 @@ fn handle<C: StoreClient + ?Sized>(
     let task_id = request.task_id().map(str::to_string);
     let result = match request {
         Request::Refresh { open } => return refresh(client, cache, open),
+        Request::MailList => {
+            return Response::MailList {
+                result: client
+                    .mail_get::<specdev_api::routes::ThreadList>(
+                        routes::MAIL_THREADS,
+                    )
+                    .map(|list| list.threads),
+            };
+        }
+        Request::MailThread {
+            id: thread_id,
+            watch,
+            from_count,
+        } => {
+            let result = client.mail_get::<ThreadDetail>(
+                &routes::mail_thread_detail(&thread_id),
+            );
+            return Response::MailThread {
+                id: thread_id,
+                watch,
+                from_count,
+                result,
+            };
+        }
         Request::DeleteTask { id: task_id, version } => {
             delete_stored(client, &task_id, version).map(|reply| {
                 let error = cache.refresh_after_delete(client, &reply.id).err();
@@ -751,7 +859,10 @@ fn write<C: StoreClient + ?Sized>(
             ))
         }),
         Request::Approve { id, version } => approve_stored(client, &id, version),
-        Request::Refresh { .. } | Request::DeleteTask { .. } => {
+        Request::Refresh { .. }
+        | Request::DeleteTask { .. }
+        | Request::MailList
+        | Request::MailThread { .. } => {
             unreachable!(
                 "requests that do not return an updated task are handled separately"
             )
@@ -829,6 +940,12 @@ mod tests {
         fn release(&self) {
             *self.block.release.lock().unwrap() = true;
             self.block.changed.notify_all();
+        }
+    }
+
+    impl MailClient for FakeStore {
+        fn mail_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+            StoreClient::get(self, path)
         }
     }
 

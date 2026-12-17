@@ -7,12 +7,14 @@
 mod client;
 mod error;
 mod server;
+mod session;
 mod socket;
 mod types;
 
 pub use client::{Client, PROTOCOL};
 pub use error::{Error, Result, code};
 pub use server::{herdr_binary, start_server};
+pub use session::{delete_session, stop_session};
 pub use socket::Target;
 pub use types::{
     Agent, AgentStart, AgentStatus, Layout, LayoutApply, LayoutNode, Pane, Pong,

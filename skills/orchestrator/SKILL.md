@@ -92,7 +92,7 @@ Experiment on a scratch workspace, never on the live crew:
 1. Copy `.ws.ron` into a scratch directory and give it its own `session`.
 2. Run `specdev ws up --no-attach` there.
 3. Pass `--session <name>` to every `herdr` call.
-4. Finish with `specdev ws down`.
+4. Finish with `specdev ws down` (stops the scratch crew and deletes its session when it holds only that workspace).
 
 ## Involve the operator for
 

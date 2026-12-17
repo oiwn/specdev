@@ -81,7 +81,8 @@
 }
 .card:hover .card-ribbon { border-color: var(--cyan); }
 .card:hover .card-ribbon-pink { border-color: var(--pink); }
-.research { margin-top: 28px; padding: 18px 22px; border: 1px solid var(--border); border-left: 2px solid var(--pink); border-radius: var(--radius); background: var(--panel); }
+/* The front page's research note: alone in its section, right under the hero. */
+.research { padding: 18px 22px; border: 1px solid var(--border); border-left: 2px solid var(--pink); border-radius: var(--radius); background: var(--panel); }
 .research .research-kicker { margin-bottom: 6px; font: 600 12px/1.4 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--pink); }
 .research p { color: var(--muted); font-size: 16px; }
 .research a { color: var(--cyan); }

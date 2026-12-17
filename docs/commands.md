@@ -29,7 +29,7 @@ To install the CLI from a checkout, run `cargo install --path .`. Default worksp
 
 ## Server commands
 
-These talk to `specdev-server` over its user-only Unix socket (see [server setup](server.md)). `service start` runs it in the background; the other commands need it running and otherwise exit 1 with the command that starts it. Each call sends the current directory, so the server knows the project.
+These talk to `specdev-server` over its user-only Unix socket (see [server setup](server.md)). `service start` and `service restart` run it in the background; the other commands need it running and otherwise exit 1 with the command that starts it. Each call sends the current directory, so the server knows the project.
 
 ```sh
 # run specdev-server in the background
@@ -48,11 +48,15 @@ specdev msg inbox --as orch --wait 60
 # rebuild the store's event table from the call log
 specdev events reindex
 
+# after installing a new specdev-server: the running one keeps the old build
+specdev service restart
 # shut the server down
 specdev service stop
 ```
 
 `service health` prints one line for the server and one for the store. The store line says `connected` with the SurrealDB version and round-trip time, `unconfigured` when there is no store (`SPECDEV_DB_PATH=off`, or a `--no-default-features` server without `SURREALDB_*` settings), or `error` with the failure. It exits non-zero unless both are connected; with no server it prints one line naming `specdev service start`. `--format json` returns the same component states, including when the server is absent.
+
+Installing a new `specdev-server` replaces the binary on disk, but a server that is already running keeps the code it started with, and the version number doesn't show it. When that has happened, `service status` and `service health` end with one line, `specdev-server was reinstalled after it started; run specdev service restart`; it is a warning and does not change the exit status of `service health`. `--format json` carries it as a `stale` field (`true`) on the status document and on the health report's `server` object, and leaves it out otherwise. `service restart` stops the running server and starts the new binary, waiting until it answers; with no server running it just starts one and says so. Like `stop`, it interrupts every project and agent that shares the server.
 
 `stats` takes files or directories inside the project, relative to the current directory (default: the current directory). The server parses and caches the metrics per file; the CLI flags hotspots against `[stats.rust]` in `specdev.toml` and prints them as `name:line`. Hotspots are inspection candidates, not automatic refactoring decisions; they and parse errors never fail the command. The project must be trusted (`specdev init`).
 
@@ -129,15 +133,16 @@ specdev track checkpoint socket-service "socket bound"
 specdev tui
 ```
 
-The interactive viewer browses the specs, tasks, and tracks in the project and adds one-line `^^^` remarks on the selected block. It needs a terminal and writes only remarks; task state still goes through commands.
+The interactive viewer browses the specs, tasks, and tracks in the project and adds one-line `^^^` remarks on the selected block. It needs a terminal and writes only remarks, plus watches the project's mail read-only; task state still goes through commands.
 
-- `Tab` switches the files and view panes; `↑`/`↓` or `j`/`k` move, and `PgUp`/`PgDn` page.
-- `→`/`l` step from files into the view and then into a list of items; `←`/`h` step back out. `[` and `]` change the group of files; `r`, `s`, and `t` jump to tracks, specs, and tasks.
+- `Tab` (or Shift-Tab) switches the whole TUI between the work screen and the mail screen; popups and the composer keep Tab. Each screen keeps its own cursor and scroll, and the status bar shows `work · Tab: mail` or `mail · Tab: work`. On the work screen `↑`/`↓` or `j`/`k` move, `PgUp`/`PgDn` page, and `→`/`←` move between the files pane and the view. `b` hides or shows the files pane; hiding it moves the focus to the view, which takes the full width.
+- The mail screen lists every thread newest first as `<subject> · <participants> · <n>` with closed threads under a folded `closed` row, and shows the selected thread's messages on the right (`from → to · kind · time`, then the Markdown body). It polls every few seconds and shows a status-bar notice for a new report or question; reading marks nothing seen and there is no reply or close. `↑`/`↓` move, `→`/`←` move between the thread list and the thread, and `stale` shows when the store is down.
+- `→`/`l` step from files into the view and then into a list of items; `←`/`h` step back out. `[` and `]` change the group of files; `r`, `s`, and `t` jump to tracks, specs, and tasks. The files pane has a fixed width; long rows end in `…`.
 - `Ctrl+P` opens the command palette: type to search, `↑`/`↓` to choose, `Enter` to run, and `Esc` to close. It holds "Switch theme" and "Statistics"; the statistics box scrolls with `↑`/`↓`, `j`/`k`, and `PgUp`/`PgDn`, and closes with `Esc` or `q`.
 - `Enter` or `g` focuses the view from the files pane and opens the comment box from the view. `c` comments (reopening an open remark), `e` edits a remark, and `d` folds done items in the files pane or deletes a remark in the view.
 - `Esc` keeps a draft or steps back; `q` quits after `y`/`n`, and `Ctrl-C` quits at once.
 
-`[tui]` in `specdev.toml` sets `confirm_delete` and `confirm_quit` and the `[tui.palette]` colors, which override the chosen theme; the theme itself is saved per user in `~/.specdev/tui.toml`. See [configuration](configuration.md#tui-viewer).
+`[tui]` in `specdev.toml` sets `confirm_delete` and `confirm_quit`, the fixed files pane width `files_width` (default 32), the view's source-line `gutter` (default on, hidden when the view is narrower than 60 columns), and the `[tui.palette]` colors, which override the chosen theme; the theme itself is saved per user in `~/.specdev/tui.toml`. See [configuration](configuration.md#tui-viewer).
 
 ## Crews and workspaces
 
@@ -148,11 +153,13 @@ The interactive viewer browses the specs, tasks, and tracks in the project and a
 specdev ws up
 # compare .ws.ron with what the herdr session holds
 specdev ws status
-# close every pane and process in the workspace
+# stop the crew, close the workspace, and quit herdr when it holds nothing else
 specdev ws down
 ```
 
-`ws up` starts the herdr session if it is stopped and attaches; when it is already up it only attaches. `ws down` closes every pane and its processes, agents included. `ws status` shows the workspace in `.ws.ron` next to what herdr holds.
+`ws up` starts the herdr session if it is stopped and attaches; when the workspace already exists with its agents live, it only attaches. A herdr-restored layout (every `.ws.ron` agent gone, every pane an idle shell) is closed and built fresh; a workspace with any live agent or busy pane is never closed by `ws up`.
+
+`ws down` stops each running crew agent gracefully: SIGTERM to its foreground process, up to five seconds for its name to leave `agent list`, then SIGKILL what is left, one line per agent. It closes the workspace, and when the session holds only this project's workspace it stops and deletes the session, so herdr quits and restores nothing. A session holding other workspaces keeps running, and `ws down` says so. The summary is printed before the close or stop request, so it is visible even when `ws down` runs inside the session; in that case the stop ends `ws down` before the delete, the session is left stopped, and the next `ws up` rebuilds the restored layout. `ws status` shows the workspace in `.ws.ron` next to what herdr holds.
 
 - The **workspace** skill covers `.ws.ron`: the session, tabs, layouts, commands, and crew.
 - The **orchestrator** skill covers driving workers: splitting work into graded packages, handing each over as a full brief in a herdr prompt, keeping parallel packages in different crates, collecting done and stuck reports from the mailbox (`specdev msg`), and reviewing and accepting the result.

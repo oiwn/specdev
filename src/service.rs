@@ -1,6 +1,6 @@
-//! Commands served by `specdev-server`, plus `service start|stop`, which run
-//! and stop it. Nothing else starts the server: when it isn't running, the
-//! other commands fail with the command that starts it.
+//! Commands served by `specdev-server`, plus `service start|stop|restart`,
+//! which run, stop, and restart it. Nothing else starts the server: when it
+//! isn't running, the other commands fail with the command that starts it.
 
 mod client;
 mod transfer;
@@ -43,17 +43,35 @@ const PRESENCE_TIMEOUT: Duration = Duration::from_millis(300);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The line `service status` and `service health` print when the running
+/// server is older than its binary on disk.
+const STALE_LINE: &str =
+    "specdev-server was reinstalled after it started; run specdev service restart";
+
+/// The states of a `service restart` report.
+const RESTARTED: &str = "restarted";
+const STARTED: &str = "started";
+
 /// `specdev service start`: run `specdev-server serve` in the background,
 /// detached from this terminal, and wait until it answers.
 pub fn start(format: Format) -> Result<(), Error> {
     let client = Client::from_env()?;
     let log = specdev_api::paths::home().join(SERVER_LOG);
+    let state = if spawn_server(&client, &log)? {
+        STARTED
+    } else {
+        "already running"
+    };
+    let status: Status = client.get(routes::STATUS)?;
+    output::emit(&lifecycle(state, &client, status, &log), format)
+}
+
+/// Run `specdev-server serve` in the background, detached from this
+/// terminal, and wait until it answers. A server that is already running is
+/// left alone and nothing is started: then this returns `false`.
+fn spawn_server(client: &Client, log: &Path) -> Result<bool, Error> {
     if client.is_running() {
-        let status: Status = client.get(routes::STATUS)?;
-        return output::emit(
-            &lifecycle("already running", &client, status, &log),
-            format,
-        );
+        return Ok(false);
     }
 
     if let Some(dir) = log.parent() {
@@ -66,7 +84,7 @@ pub fn start(format: Format) -> Result<(), Error> {
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(&log)?;
+        .open(log)?;
     let bin = server_binary();
     let mut child = Command::new(&bin)
         .arg("serve")
@@ -90,7 +108,7 @@ pub fn start(format: Format) -> Result<(), Error> {
             return Err(Error::Service(format!(
                 "{SERVER_BIN} exited at startup ({exit}); see {}{}",
                 log.display(),
-                log_tail(&log)
+                log_tail(log)
             )));
         }
         if Instant::now() >= deadline {
@@ -102,8 +120,7 @@ pub fn start(format: Format) -> Result<(), Error> {
         }
         std::thread::sleep(POLL);
     }
-    let status: Status = client.get(routes::STATUS)?;
-    output::emit(&lifecycle("started", &client, status, &log), format)
+    Ok(true)
 }
 
 /// `SPECDEV_SERVER_BIN` when set, else the binary next to this one, else
@@ -137,14 +154,19 @@ fn log_tail(log: &Path) -> String {
 pub fn stop(format: Format) -> Result<(), Error> {
     let client = Client::from_env()?;
     let socket = client.socket().display().to_string();
+    let state = if stop_server(&client)? {
+        "stopped"
+    } else {
+        "not running"
+    };
+    output::emit(&StopReport { state, socket }, format)
+}
+
+/// Ask the server to shut down and wait until its socket is gone. With no
+/// server running nothing is asked and this returns `false`.
+fn stop_server(client: &Client) -> Result<bool, Error> {
     if !client.is_running() {
-        return output::emit(
-            &StopReport {
-                state: "not running",
-                socket,
-            },
-            format,
-        );
+        return Ok(false);
     }
     let _: routes::Shutdown = client.post(routes::SHUTDOWN, &Value::Null)?;
     let deadline = Instant::now() + LIFECYCLE_TIMEOUT;
@@ -157,13 +179,43 @@ pub fn stop(format: Format) -> Result<(), Error> {
         }
         std::thread::sleep(POLL);
     }
+    Ok(true)
+}
+
+/// `specdev service restart`: stop the running server as `stop` does, then
+/// start one as `start` does. A reinstalled binary takes the place of the
+/// old build a running server keeps only this way. With no server running it
+/// just starts one and says so.
+pub fn restart(format: Format) -> Result<(), Error> {
+    let client = Client::from_env()?;
+    let log = specdev_api::paths::home().join(SERVER_LOG);
+    let was_running = stop_server(&client)?;
+    spawn_server(&client, &log)?;
+    let status: Status = client.get(routes::STATUS)?;
+    let state = if was_running { RESTARTED } else { STARTED };
     output::emit(
-        &StopReport {
-            state: "stopped",
-            socket,
-        },
+        &RestartReport(lifecycle(state, &client, status, &log)),
         format,
     )
+}
+
+/// What `service restart` reports: a start's fields, with a state that says
+/// whether a running server was stopped first.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct RestartReport(StartReport);
+
+impl Report for RestartReport {
+    fn text(&self) -> String {
+        let happened = match self.0.state {
+            RESTARTED => format!("{} restarted", self.0.version),
+            _ => format!("was not running; {} started", self.0.version),
+        };
+        format!(
+            "{SERVER_BIN} {happened} on {} (decider {} on {})\nlog: {}",
+            self.0.socket, self.0.model, self.0.device, self.0.log
+        )
+    }
 }
 
 fn lifecycle(
@@ -321,6 +373,10 @@ struct ServerHealth {
     version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     uptime_s: Option<u64>,
+    /// The running server is older than its binary on disk. Left out when
+    /// false, as on the wire.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -332,6 +388,7 @@ impl HealthReport {
                 state: "up",
                 version: Some(health.version),
                 uptime_s: Some(health.uptime_s),
+                stale: health.stale,
                 error: None,
             },
             store: Some(health.store),
@@ -345,6 +402,7 @@ impl HealthReport {
                 state: "down",
                 version: None,
                 uptime_s: None,
+                stale: false,
                 error: Some(one_line(&error)),
             },
             store: None,
@@ -407,6 +465,9 @@ impl HealthReport {
         if let Some(decider) = &self.decider {
             lines.push(row(palette, "decider", &decider_text(palette, decider)));
         }
+        if self.server.stale {
+            lines.push(palette.yellow(STALE_LINE));
+        }
         lines.join("\n")
     }
 }
@@ -436,6 +497,7 @@ impl StatusReport {
             cache,
             store,
             store_health,
+            stale,
         } = &self.status;
         let mut lines = vec![format!(
             "{} · {}",
@@ -480,6 +542,9 @@ impl StatusReport {
                 ]
                 .join(" · "),
             ));
+        }
+        if *stale {
+            lines.push(palette.yellow(STALE_LINE));
         }
         lines.join("\n")
     }
@@ -786,6 +851,27 @@ mod tests {
         health_report_with_decider(store, true)
     }
 
+    fn connected_store() -> StoreHealth {
+        StoreHealth::Connected {
+            endpoint: "ws://db.example.net:8000".into(),
+            namespace: "specdev".into(),
+            database: "tasks".into(),
+            auth_level: specdev_api::routes::StoreAuthLevel::Root,
+            version: "4.0.1".into(),
+            round_trip_ms: 42.25,
+        }
+    }
+
+    fn health(stale: bool) -> Health {
+        Health {
+            version: "0.3.0".into(),
+            uptime_s: 12,
+            store: connected_store(),
+            decider: decider(true),
+            stale,
+        }
+    }
+
     fn health_report_with_decider(
         store: StoreHealth,
         configured: bool,
@@ -795,7 +881,81 @@ mod tests {
             uptime_s: 12,
             store,
             decider: decider(configured),
+            stale: false,
         })
+    }
+
+    /// A stale server adds the restart line to health and to status, last,
+    /// and the JSON carries the field only then.
+    #[test]
+    fn a_stale_server_adds_the_restart_line_and_the_field() {
+        let palette = Palette { color: false };
+        let fresh = HealthReport::up(health(false));
+        let stale = HealthReport::up(health(true));
+        assert_eq!(
+            stale.render_text(&palette),
+            format!("{}\n{STALE_LINE}", fresh.render_text(&palette))
+        );
+        assert!(stale.healthy(), "stale is a warning, not a failure");
+        let fresh_json = serde_json::to_value(&fresh).unwrap();
+        let stale_json = serde_json::to_value(&stale).unwrap();
+        assert!(fresh_json["server"].get("stale").is_none(), "{fresh_json}");
+        assert_eq!(stale_json["server"]["stale"], true);
+
+        let mut report = status_report();
+        let fresh = report.render_text(&palette);
+        assert!(!fresh.contains("reinstalled"), "{fresh}");
+        assert!(
+            serde_json::to_value(&report)
+                .unwrap()
+                .get("stale")
+                .is_none()
+        );
+        report.status.stale = true;
+        assert_eq!(
+            report.render_text(&palette),
+            format!("{fresh}\n{STALE_LINE}")
+        );
+        assert_eq!(serde_json::to_value(&report).unwrap()["stale"], true);
+        // A warning, in the warning color.
+        let color = Palette { color: true };
+        assert!(
+            report
+                .render_text(&color)
+                .contains(&color.yellow(STALE_LINE))
+        );
+    }
+
+    #[test]
+    fn restart_report_says_whether_a_server_was_stopped_first() {
+        let report = |state: &'static str| {
+            RestartReport(StartReport {
+                state,
+                version: "0.3.0".into(),
+                device: "openrouter".into(),
+                model: "absent".into(),
+                socket: "/tmp/specdev-server.sock".into(),
+                log: "/tmp/specdev-home/logs/server.log".into(),
+            })
+        };
+        assert_eq!(
+            report(RESTARTED).text(),
+            "specdev-server 0.3.0 restarted on /tmp/specdev-server.sock (decider absent on openrouter)\nlog: /tmp/specdev-home/logs/server.log"
+        );
+        assert_eq!(
+            report(STARTED).text(),
+            "specdev-server was not running; 0.3.0 started on /tmp/specdev-server.sock (decider absent on openrouter)\nlog: /tmp/specdev-home/logs/server.log"
+        );
+        for state in [RESTARTED, STARTED] {
+            let json: Value = serde_json::from_str(
+                &output::render(&report(state), Format::Json).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                (json["state"].as_str(), json["version"].as_str()),
+                (Some(state), Some("0.3.0"))
+            );
+        }
     }
 
     #[test]
@@ -912,6 +1072,7 @@ mod tests {
                     version: "4.0.1".into(),
                     round_trip_ms: 12.4,
                 }),
+                stale: false,
             },
         }
     }

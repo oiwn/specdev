@@ -26,7 +26,9 @@
 //!   their history, and links; every one needs the root header. A task `{id}`
 //!   path segment accepts a short id or a project-scoped slug.
 //! - the mail routes ([`MAIL_SEND`] and the constants after it): the agents'
-//!   mailbox; every one needs the root header and the agent header
+//!   mailbox; every one needs the root header and the agent header. The two
+//!   read-only watch routes ([`MAIL_THREADS`] and [`MAIL_THREAD_DETAIL`])
+//!   show every thread of the caller's project without changing anything.
 //!
 //! Every error is an HTTP status plus an [`ErrorBody`].
 
@@ -73,6 +75,12 @@ pub const MAIL_THREAD: &str = "/mail/thread/{id}";
 /// open threads with messages the reader hasn't seen.
 pub const MAIL_INBOX: &str = "/mail/inbox";
 pub const MAIL_CLOSE: &str = "/mail/close";
+/// `GET`: every thread of the caller's project, open and closed, newest
+/// activity first; read-only, marks nothing seen.
+pub const MAIL_THREADS: &str = "/mail/threads";
+/// `GET`: one thread of the caller's project with all its messages, oldest
+/// first; read-only, marks nothing seen.
+pub const MAIL_THREAD_DETAIL: &str = "/mail/threads/{id}";
 
 /// `POST`: create a task ([`NewTask`](crate::task::NewTask)) and return the
 /// stored [`Task`](crate::task::Task). `GET`: list tasks matching an optional
@@ -125,8 +133,14 @@ pub fn mail_thread(id: &str) -> String {
     format!("{MAIL_THREAD_HEAD}{id}")
 }
 
+/// `MAIL_THREAD_DETAIL` for one thread.
+pub fn mail_thread_detail(id: &str) -> String {
+    format!("{MAIL_THREAD_DETAIL_HEAD}{id}")
+}
+
 const MAIL_MESSAGE_HEAD: &str = "/mail/message/";
 const MAIL_THREAD_HEAD: &str = "/mail/thread/";
+const MAIL_THREAD_DETAIL_HEAD: &str = "/mail/threads/";
 
 /// The orchestrator's name: it reads and writes every thread of the project
 /// and is the only one who closes them.
@@ -164,6 +178,12 @@ pub struct Status {
     /// keep reading [`store`](Self::store) for compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_health: Option<StoreHealth>,
+    /// The server's binary was replaced or removed since this process
+    /// started, as after a reinstall: the running server is still the old
+    /// build. Left out when false; servers before it omit it, and clients
+    /// read that as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 /// Server and store health. The route answers 200 even when the store is
@@ -177,6 +197,12 @@ pub struct Health {
     /// Configuration and usage of the hosted decider. Reading this never
     /// places a decision call.
     pub decider: Decider,
+    /// The server's binary was replaced or removed since this process
+    /// started, as after a reinstall: the running server is still the old
+    /// build. Left out when false; servers before it omit it, and clients
+    /// read that as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 /// Where the configured task store lives. Credentials, URL paths, and query
@@ -501,6 +527,38 @@ pub struct Inbox {
     pub threads: Vec<InboxThread>,
 }
 
+/// `GET /mail/threads`: every thread of the caller's project, newest
+/// activity first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadList {
+    pub threads: Vec<ThreadSummary>,
+}
+
+/// One thread in the read-only list: the fields the watch view shows, with
+/// its message count and last activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    /// Six characters: `t` plus five base32.
+    pub id: String,
+    pub subject: String,
+    /// Qualified agent addresses.
+    pub participants: Vec<String>,
+    /// Messages in the thread.
+    pub count: usize,
+    /// Last activity, in milliseconds since the Unix epoch.
+    pub updated: i64,
+    pub status: ThreadStatus,
+}
+
+/// `GET /mail/threads/{id}`: the thread and all its messages, oldest first.
+/// Reading it marks nothing seen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadDetail {
+    pub thread: Thread,
+    /// Oldest first.
+    pub messages: Vec<Message>,
+}
+
 /// Longest `wait` of the inbox's long poll, in seconds.
 pub const MAX_WAIT: u64 = 3_600;
 
@@ -634,6 +692,39 @@ mod tests {
         assert!(status.decider.is_none(), "pre-0.3 server");
         assert!(status.store.is_none(), "pre-store-identity server");
         assert!(status.store_health.is_none(), "pre-store-health server");
+        assert!(!status.stale, "pre-stale-flag server");
+    }
+
+    /// Older clients ignore an unknown field and older servers omit this
+    /// one; either way `stale` reads as false until the server sets it.
+    #[test]
+    fn stale_is_left_out_when_false_and_reads_as_false_when_absent() {
+        let mut health: Health = serde_json::from_str(
+            r#"{"version":"0.3.0","uptime_s":3,"store":{"state":"unconfigured"},"decider":{"model":"jev","configured":false,"active":false,"calls":0,"last_ms":0.0,"last_cost_usd":0.0,"total_cost_usd":0.0,"error":null}}"#,
+        )
+        .unwrap();
+        assert!(!health.stale, "a server from before the flag");
+
+        let mut status: Status = serde_json::from_str(
+            r#"{"version":"0.3.0","model":{"state":"absent","device":"openrouter","active":false,"loads":0,"load_ms":0.0,"queue_wait_ms":0.0,"inference_ms":0.0,"error":null},"queue":{"waiting":0,"capacity":8,"timeout_s":30},"project":null,"project_error":null,"stale":false}"#,
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_value(&health)
+                .unwrap()
+                .get("stale")
+                .is_none()
+                && serde_json::to_value(&status)
+                    .unwrap()
+                    .get("stale")
+                    .is_none(),
+            "false is not sent"
+        );
+
+        health.stale = true;
+        status.stale = true;
+        assert_eq!(serde_json::to_value(&health).unwrap()["stale"], true);
+        assert_eq!(serde_json::to_value(&status).unwrap()["stale"], true);
     }
 
     #[test]

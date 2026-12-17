@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use specdev_api::routes::{
     self, InboxThread, MAX_BODY, MAX_SUBJECT, Message, MessageKind, ORCHESTRATOR,
-    Thread, ThreadStatus,
+    Thread, ThreadDetail, ThreadStatus, ThreadSummary,
 };
 use specdev_api::task::valid_task_id;
 
@@ -124,6 +124,23 @@ pub trait MailRepo: Send + Sync {
         &'a self,
         caller: Caller<'a>,
     ) -> BoxFuture<'a, Result<Vec<InboxThread>, MailError>>;
+
+    /// Every thread of the caller's project, open and closed, with its
+    /// message count and last activity, newest activity first. Read-only:
+    /// no cursor moves, and any caller of the project may see every thread.
+    fn list_threads<'a>(
+        &'a self,
+        caller: Caller<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ThreadSummary>, MailError>>;
+
+    /// One thread of the caller's project and all its messages, oldest
+    /// first. Read-only: no cursor moves, and any caller of the project may
+    /// see every thread.
+    fn thread_detail<'a>(
+        &'a self,
+        caller: Caller<'a>,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<ThreadDetail, MailError>>;
 
     /// Move the caller's cursor in the thread forward to `through` (a
     /// `created` value); it never moves back.
@@ -496,6 +513,11 @@ pub(crate) fn sort_inbox(threads: &mut [InboxThread]) {
             .cmp(&a.thread.updated)
             .then_with(|| a.thread.id.cmp(&b.thread.id))
     });
+}
+
+/// Newest activity first; ids break ties so the order is stable.
+pub(crate) fn sort_thread_summaries(threads: &mut [ThreadSummary]) {
+    threads.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
 }
 
 #[cfg(test)]
@@ -893,6 +915,162 @@ mod tests {
                     format!("{} 1 {}", check.thread, check.id),
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn thread_list_includes_open_and_closed_newest_first_with_message_counts() {
+        scenario(async {
+            let (mail, db) = mailbox().await;
+            add_project(&db, "other").await;
+            let first = mail
+                .create_thread(caller("orch"), start("coder", "Unit 2", "go"))
+                .await
+                .unwrap();
+            let closed = mail
+                .create_thread(caller("orch"), start("coder", "Closed", "x"))
+                .await
+                .unwrap();
+            let closed_thread =
+                mail.close(caller("orch"), &closed.thread).await.unwrap();
+            let reply = mail
+                .post(caller("coder"), post(&first.thread, "orch", "done"))
+                .await
+                .unwrap()
+                .message;
+            let other_orch = Caller {
+                project: "other",
+                name: "orch",
+            };
+            let other = mail
+                .create_thread(
+                    other_orch,
+                    NewThread {
+                        to: "coder".into(),
+                        subject: "Elsewhere".into(),
+                        task: None,
+                        kind: MessageKind::Prompt,
+                        body: "x".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(other.project, "other");
+
+            // Any caller of the project sees every thread, open and closed,
+            // newest activity first, with message counts.
+            let listed = mail.list_threads(caller("operator")).await.unwrap();
+            assert_eq!(
+                listed,
+                [
+                    ThreadSummary {
+                        id: first.thread.clone(),
+                        subject: "Unit 2".into(),
+                        participants: vec![
+                            "orch@project".into(),
+                            "coder@project".into()
+                        ],
+                        count: 2,
+                        updated: reply.created,
+                        status: ThreadStatus::Open,
+                    },
+                    ThreadSummary {
+                        id: closed.thread.clone(),
+                        subject: "Closed".into(),
+                        participants: vec![
+                            "orch@project".into(),
+                            "coder@project".into()
+                        ],
+                        count: 1,
+                        updated: closed_thread.updated,
+                        status: ThreadStatus::Closed,
+                    },
+                ]
+            );
+            let other_listed = mail.list_threads(other_orch).await.unwrap();
+            assert_eq!(
+                other_listed
+                    .iter()
+                    .map(|summary| summary.id.as_str())
+                    .collect::<Vec<_>>(),
+                [other.thread.as_str()]
+            );
+            assert!(
+                mail.list_threads(Caller {
+                    project: "missing",
+                    name: "operator",
+                })
+                .await
+                .unwrap()
+                .is_empty(),
+                "another project's threads never appear"
+            );
+            assert_eq!(count(&db, "cursor").await, 0, "listing moves no cursors");
+        });
+    }
+
+    #[test]
+    fn thread_detail_lists_messages_and_marks_nothing_seen_for_any_project_caller()
+    {
+        scenario(async {
+            let (mail, db) = mailbox().await;
+            add_project(&db, "other").await;
+            let first = mail
+                .create_thread(caller("orch"), start("coder", "Unit 2", "go"))
+                .await
+                .unwrap();
+            let reply = mail
+                .post(caller("coder"), post(&first.thread, "orch", "done"))
+                .await
+                .unwrap()
+                .message;
+            let before = inbox_lines(&mail.inbox(caller("orch")).await.unwrap());
+            assert_eq!(before, [format!("{} 1 {}", first.thread, reply.id)]);
+
+            // A caller of the project who is not a participant may read it.
+            for reader in [caller("operator"), caller("orch")] {
+                let detail =
+                    mail.thread_detail(reader, &first.thread).await.unwrap();
+                assert_eq!(detail.thread.subject, "Unit 2");
+                assert_eq!(detail.thread.updated, reply.created);
+                assert_eq!(detail.messages, [first.clone(), reply.clone()]);
+            }
+
+            // Another project's thread and an unknown id are hidden.
+            let other_orch = Caller {
+                project: "other",
+                name: "orch",
+            };
+            let other = mail
+                .create_thread(
+                    other_orch,
+                    NewThread {
+                        to: "coder".into(),
+                        subject: "Elsewhere".into(),
+                        task: None,
+                        kind: MessageKind::Prompt,
+                        body: "x".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            for (reader, id) in [
+                (caller("orch"), other.thread.as_str()),
+                (caller("operator"), other.thread.as_str()),
+                (caller("operator"), "nope"),
+            ] {
+                assert!(matches!(
+                    mail.thread_detail(reader, id).await,
+                    Err(MailError::NotFound(_))
+                ));
+            }
+
+            // Reading through the detail view moves no cursor.
+            assert_eq!(
+                inbox_lines(&mail.inbox(caller("orch")).await.unwrap()),
+                before
+            );
+            assert_eq!(count(&db, "cursor").await, 0);
         });
     }
 

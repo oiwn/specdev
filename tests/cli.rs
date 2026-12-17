@@ -2605,6 +2605,248 @@ fn service_errors_are_clear() {
     assert!(err.contains("stdin is not a JSON request"), "{err}");
 }
 
+/// The line a stale server gets in `service status` and `service health`.
+const STALE_LINE: &str =
+    "specdev-server was reinstalled after it started; run specdev service restart";
+
+/// Both service reports name a stale server from the flag the server sends,
+/// in text as the last line and in JSON as a field, and say nothing without
+/// it, as from a server that predates the flag.
+#[test]
+fn service_status_and_health_name_a_stale_server() {
+    let tmp = TempDir::new().unwrap();
+    let status: serde_json::Value = serde_json::from_str(STATUS_BODY).unwrap();
+    let health = serde_json::json!({
+        "version": "0.3.0",
+        "uptime_s": 7,
+        "store": {
+            "state": "connected",
+            "endpoint": "ws://db.example.net:8000",
+            "namespace": "specdev",
+            "database": "tasks",
+            "auth_level": "root",
+            "version": "4.0.1",
+            "round_trip_ms": 12.5
+        },
+        "decider": {
+            "model": "typesafe/jev-1.14",
+            "configured": true,
+            "active": false,
+            "calls": 0,
+            "last_ms": 0.0,
+            "last_cost_usd": 0.0,
+            "total_cost_usd": 0.0,
+            "error": null
+        }
+    });
+    let mut stale_status = status.clone();
+    let mut stale_health = health.clone();
+    stale_status["stale"] = serde_json::json!(true);
+    stale_health["stale"] = serde_json::json!(true);
+    let (socket, server) = fake_server(
+        tmp.path(),
+        // One reply per run: each command runs in text and in JSON.
+        vec![
+            ("200 OK", stale_status.to_string()),
+            ("200 OK", stale_status.to_string()),
+            ("200 OK", stale_health.to_string()),
+            ("200 OK", stale_health.to_string()),
+            ("200 OK", status.to_string()),
+            ("200 OK", status.to_string()),
+            ("200 OK", health.to_string()),
+            ("200 OK", health.to_string()),
+        ],
+    );
+    // The part of a report's JSON that describes the server.
+    fn server_part(health: bool, json: &serde_json::Value) -> &serde_json::Value {
+        if health { &json["server"] } else { json }
+    }
+    let run = |command: &str, format: &str| -> String {
+        let (out, err, code) = run_with_socket(
+            tmp.path(),
+            &socket,
+            &["service", command, "--format", format],
+            "",
+        );
+        assert_eq!(code, 0, "{command} {format}: {out}{err}");
+        out
+    };
+
+    for (command, health) in [("status", false), ("health", true)] {
+        let out = run(command, "text");
+        assert_eq!(out.lines().last(), Some(STALE_LINE), "{command}: {out}");
+        assert_eq!(out.matches("reinstalled").count(), 1, "{command}: {out}");
+        let json: serde_json::Value =
+            serde_json::from_str(&run(command, "json")).unwrap();
+        assert_eq!(
+            server_part(health, &json)["stale"],
+            true,
+            "{command}: {json}"
+        );
+    }
+    for (command, health) in [("status", false), ("health", true)] {
+        let out = run(command, "text");
+        assert!(!out.contains("reinstalled"), "{command}: {out}");
+        let json: serde_json::Value =
+            serde_json::from_str(&run(command, "json")).unwrap();
+        assert!(
+            server_part(health, &json).get("stale").is_none(),
+            "{command}: {json}"
+        );
+    }
+
+    assert_eq!(server.join().unwrap().len(), 8);
+}
+
+/// A service command against a server of this test's own: its binary, home,
+/// and socket are under `tmp`, so it never reaches the operator's.
+fn own_server(tmp: &Path, args: &[&str]) -> (String, String, i32) {
+    let home = tmp.join("home");
+    let output = isolated(BIN, tmp)
+        .args(args)
+        .env("SPECDEV_HOME", &home)
+        .env("SPECDEV_SERVER_SOCKET", home.join("specdev-server.sock"))
+        .env("SPECDEV_SERVER_BIN", tmp.join("bin").join("specdev-server"))
+        // No store to open: a quicker start, and no data directory to hold.
+        .env("SPECDEV_DB_PATH", "off")
+        .env_remove("OPENROUTER_API_KEY")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code().unwrap_or(-1),
+    )
+}
+
+/// Stops the test's own server when dropped, so a failed assertion leaves
+/// none running.
+struct OwnServer(std::path::PathBuf);
+
+impl Drop for OwnServer {
+    fn drop(&mut self) {
+        let _ = own_server(&self.0, &["service", "stop"]);
+    }
+}
+
+/// `service restart` against the real server binary, run from a copy. After
+/// a reinstall replaced the file the server runs from, `status` and
+/// `health` name the stale server and `restart` brings up the new build;
+/// with no server running it just starts one and says so. It runs the server
+/// binary built next to the CLI, as it is (`cargo build -p specdev-server`
+/// after a change to the server); when none is built there is nothing to
+/// run and the test is skipped.
+#[test]
+fn service_restart_replaces_a_stale_server_and_starts_one_from_none() {
+    let built = std::path::Path::new(BIN).with_file_name("specdev-server");
+    if !built.is_file() {
+        eprintln!("skipped: {} is not built", built.display());
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir(tmp.path().join("bin")).unwrap();
+    let installed = tmp.path().join("bin").join("specdev-server");
+    // An install: the new build is moved over the old file's name.
+    let install = || {
+        let incoming = tmp.path().join("bin").join(".incoming");
+        std::fs::copy(&built, &incoming).unwrap();
+        std::fs::rename(&incoming, &installed).unwrap();
+    };
+    let service = |args: &[&str]| own_server(tmp.path(), args);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let (out, err, code) = service(args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let socket = tmp.path().join("home").join("specdev-server.sock");
+    let _stop_on_drop = OwnServer(tmp.path().to_path_buf());
+
+    install();
+    let (out, err, code) = service(&["service", "start"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(" started on "), "{out}");
+
+    // A reinstall while the server runs: the old build keeps serving, and
+    // both reports say so.
+    install();
+    let (out, err, code) = service(&["service", "status"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().last(), Some(STALE_LINE), "{out}");
+    assert_eq!(
+        json(&["service", "status", "--format", "json"])["stale"],
+        true
+    );
+    let (out, _, _) = service(&["service", "health"]);
+    assert_eq!(out.lines().last(), Some(STALE_LINE), "{out}");
+    let (health, _, _) = service(&["service", "health", "--format", "json"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&health).unwrap()["server"]["stale"],
+        true
+    );
+
+    // The restart brings up the new build, and the line is gone.
+    let (out, err, code) = service(&["service", "restart"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(" restarted on "), "{out}");
+    let (out, err, code) = service(&["service", "status"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("reinstalled"), "{out}");
+    let status = json(&["service", "status", "--format", "json"]);
+    assert!(status.get("stale").is_none(), "{status}");
+    let (out, _, _) = service(&["service", "health"]);
+    assert!(!out.contains("reinstalled"), "{out}");
+
+    // The old server shut down cleanly and a new one answered.
+    let log = fs::read_to_string(tmp.path().join("home/logs/server.log")).unwrap();
+    assert_eq!(log.matches("shutting down").count(), 1, "{log}");
+    assert_eq!(log.matches("listening").count(), 2, "{log}");
+    let (out, _, code) = service(&["service", "stop"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("specdev-server stopped"), "{out}");
+    assert!(!socket.exists(), "{out}");
+
+    // With no server running, restart only starts one and says so; with one
+    // running again, its report says it restarted.
+    let (out, err, code) = service(&["service", "restart"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("specdev-server was not running; ")
+            && out.contains(" started on "),
+        "{out}"
+    );
+    let report = json(&["service", "restart", "--format", "json"]);
+    assert_eq!(report["state"], "restarted");
+    assert_eq!(report["socket"], socket.display().to_string());
+    assert!(report["version"].is_string());
+    let (out, _, code) = service(&["service", "stop"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("specdev-server stopped"), "{out}");
+    // Four starts, each ended by a clean shutdown.
+    let log = fs::read_to_string(tmp.path().join("home/logs/server.log")).unwrap();
+    assert_eq!(log.matches("shutting down").count(), 4, "{log}");
+    assert_eq!(log.matches("listening").count(), 4, "{log}");
+}
+
+/// `restart` names a missing binary the way `start` does.
+#[test]
+fn service_restart_explains_a_missing_binary() {
+    let tmp = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let missing = tmp.path().join("no-such-server");
+    let (_, err, code) = run_env(
+        tmp.path(),
+        &["service", "restart"],
+        &[
+            ("SPECDEV_HOME", home.path()),
+            ("SPECDEV_SERVER_BIN", &missing),
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("cargo install specdev-server"), "{err}");
+}
+
 /// Run with the call log on, writing under `home`.
 fn run_logged(
     cwd: &Path,

@@ -17,10 +17,20 @@ printf 'OPENROUTER_API_KEY=...\n' > .env
 specdev service start
 specdev service status
 specdev service health
+# after installing a new specdev-server over a running one
+specdev service restart
 specdev service stop
 ```
 
 `specdev service start` runs `specdev-server serve` in the background, detached from your terminal, and waits until it answers. The server's output goes to `~/.specdev/logs/server.log`. It looks for the binary in `SPECDEV_SERVER_BIN`, then next to `specdev`, then on `PATH`. `specdev service stop` asks the server to shut down and waits until the socket is gone. The server does not start at login; there is no launchd or systemd unit yet.
+
+**Restart after installing.** `just install-embedded` and `just install-remote` end with `specdev service restart`; after a plain `cargo install`, restart by hand. Installing a new `specdev-server` replaces the binary on disk, but a server that is already running keeps the code it started with until it restarts. Nothing in the version number shows that: development rebuilds all report the same version. The server therefore remembers its binary's modification time when it starts. Once that file has been replaced, touched, or removed, `GET /status` and `GET /health` carry `stale: true`, and `specdev service status` and `specdev service health` end with one line:
+
+```text
+specdev-server was reinstalled after it started; run specdev service restart
+```
+
+`specdev service restart` stops the running server the way `service stop` does, waits until its socket is gone, then starts a new one the way `service start` does and waits until it answers. With no server running it only starts one and says so. After it, the line is gone. The field is left out while the server is current, so older clients, which don't know it, keep parsing both routes.
 
 To run it in the foreground instead, use `specdev-server serve` and stop it with Ctrl-C; SIGTERM also shuts it down gracefully.
 
@@ -42,7 +52,7 @@ Decision support is **experimental**. Results are probabilities and confidence, 
 
 By default the store is embedded: SurrealDB v4 running inside the server on SurrealKV, in `~/.specdev/db` (`$SPECDEV_HOME/db`), created with mode 0700. There is nothing to set up: the server opens it at startup and applies the schema from `database/schema/*.surql`, which is built into the binary. `SPECDEV_DB_PATH` moves it to another absolute directory; `SPECDEV_DB_PATH=off` runs the server without a store. Only one server can open the directory: a second one exits at startup and says the store is already open in another process.
 
-The embedded engine has a cost: a clean release build of the server takes several minutes instead of about one, and the binary is about 53 MB instead of 7 MB. Numbers: `specs/research/embedded-store.md`.
+The embedded engine has a cost: a clean release build of the server takes several minutes instead of about one, and the binary is about 53 MB instead of 7 MB. Numbers: `specs/binaries.md` (Measurements).
 
 ### Remote store (advanced)
 
@@ -140,10 +150,10 @@ specdev project rename <old-slug>
 Threads are the mailboxes: an orchestrator starts a thread with a worker (or posts into one), a worker reads the message and its thread and replies, and the orchestrator's inbox lists threads with news. Messages live in the store, so nothing depends on a file an agent is editing or on a report on disk. The CLI side is `specdev msg` (see [CLI reference](../skills/specdev/references/cli.md#mailbox)).
 
 - **Addresses:** participants, creators, senders, recipients, and cursor readers are stored as qualified `name@project-slug` addresses (`database/schema/mail.surql`). A bare CLI name means the caller's project. A new thread belongs to its recipient's project, and later messages stay in that project. The recipient project must already exist; an unknown slug is refused before anything is written.
-- **Who is calling:** the `specdev-agent` header carries the agent's name (`[a-z0-9-]{1,32}`); the CLI sends it from `--as` or `SPECDEV_AGENT`. A missing or invalid name is a 400. This is coordination, not security: anyone who can reach the socket may use any name.
-- **Rights:** the `orch` of a thread's owning project reads and writes every thread of that project and is the only one who closes them. Any participant may read and write its threads from any project; for anything else it gets `404 not_found`, as if the thread didn't exist. A foreign `orch` has only its participant rights.
+- **Who is calling:** the `specdev-agent` header carries the agent's name (`[a-z0-9-]{1,32}`); the CLI sends it from `--as` or `SPECDEV_AGENT`, and the TUI's mail screen sends `tui` on the two read-only watch routes. A missing or invalid name is a 400. This is coordination, not security: anyone who can reach the socket may use any name.
+- **Rights:** the `orch` of a thread's owning project reads and writes every thread of that project and is the only one who closes them. Any participant may read and write its threads from any project; for anything else it gets `404 not_found`, as if the thread didn't exist. A foreign `orch` has only its participant rights. The two read-only watch routes (`GET /mail/threads` and `GET /mail/threads/{id}`) are scoped by the caller's project instead: any caller of a project, `tui` included, sees every thread of that project, open or closed, and reading them never moves a seen cursor or writes anything, so `tui` gets no inbox state.
 - **Records:** a `thread` (id `t…`, project, subject, optional task record, qualified participants, open or closed) holds `message`s (id `m…`, project, qualified sender and recipient, kind `prompt | report | question | answer | note`, a body of at most 2,000 characters, an optional `reply_to`). An empty message recipient means all participants. A thread's task id resolves within the thread's project. A `cursor` per qualified reader and thread remembers what was read, so a new instance with the same name carries on from it.
-- **Telemetry, not audit:** each write (a thread created, a message posted, a cursor moved, a thread closed) is logged as a `mail.*` event in the call log: ids, kind, body length, recipient and participants added, never the body. Nothing is written to the store inside the mail transaction, so the `event` table (below) can be dropped at any time.
+- **Telemetry, not audit:** each write (a thread created, a message posted, a cursor moved, a thread closed) and each read-only watch call (a thread list, a thread read, by `tui` or any other caller) is logged as a `mail.*` event in the call log under the caller: ids, kind, body length, recipient and participants added, never the body. Nothing is written to the store inside the mail transaction, so the `event` table (below) can be dropped at any time.
 
 ## Events
 
@@ -201,8 +211,8 @@ Every error is an HTTP status plus `{"error": {"code": "...", "message": "..."}}
 
 Routes:
 
-- `GET /status`: version, the decider (pinned model, whether it is configured, calls, last duration, last and total cost in USD, the last error), the pre-0.3 local-model shape for older CLIs, the decide queue, the configured store identity (sanitized endpoint, namespace, database, and auth level), and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive while a call runs.
-- `GET /health`: server version and uptime, the decider model and configuration, plus the store state: `connected` with the sanitized endpoint, namespace, database, auth level, SurrealDB version, and round-trip milliseconds; `unconfigured`; or `error` with a message. It reads decider state without making a model call. Always answers 200; the CLI derives its exit status from the server and store states.
+- `GET /status`: version, the decider (pinned model, whether it is configured, calls, last duration, last and total cost in USD, the last error), the pre-0.3 local-model shape for older CLIs, the decide queue, the configured store identity (sanitized endpoint, namespace, database, and auth level), and, when the root header is sent, the resolved project or why there is none. It never fails on identity and stays responsive while a call runs. It carries `stale: true` when the server's binary was replaced or removed since the server started; the field is left out otherwise.
+- `GET /health`: server version and uptime, the decider model and configuration, plus the store state: `connected` with the sanitized endpoint, namespace, database, auth level, SurrealDB version, and round-trip milliseconds; `unconfigured`; or `error` with a message. It reads decider state without making a model call. `stale: true` appears as on `/status`. Always answers 200; the CLI derives its exit status from the server and store states.
 - `GET /project`: the resolved trusted-root identity (`id` is the slug, plus `name` and `root`); needs the root header. This is not the stored project metadata record.
 - `POST /project/reset`: drops the project's code-stat cache, which rebuilds on the next request; needs the root header and returns the resolved identity.
 - `GET /projects`: every stored project, ordered by slug; needs the root header and ensures the caller's project record.
@@ -216,6 +226,8 @@ Routes:
 - `GET /mail/message/{id}`: the message, its thread, and the thread's message count; marks the message seen for the reader.
 - `GET /mail/thread/{id}`: the thread, its messages oldest first, and the ids the reader had not seen; marks the thread seen.
 - `GET /mail/inbox?wait=<secs>`: `{"threads": [{"thread", "unseen", "latest"}]}`, newest activity first; a long poll with `wait`.
+- `GET /mail/threads`: needs the root and agent headers. `{"threads": [{"id", "subject", "participants", "count", "updated", "status"}]}` for every thread of the caller's project, open and closed, newest activity first; any caller of the project, `tui` included, may use it, and it changes nothing (no cursor moves). Logs a `mail.list_threads` event under the caller.
+- `GET /mail/threads/{id}`: needs the root and agent headers. `{"thread", "messages"}`, the thread and all its messages oldest first; any caller of that thread's project, `tui` included, may use it, another project's thread is `404 not_found`, and it changes nothing (no cursor moves). Logs a `mail.read_thread` event under the caller.
 - `POST /mail/close` `{"thread"}`: closes the thread (its project's `orch` only) and returns it.
 - `POST /tasks` (a new draft: `title`, `kind`, optional `priority`, `risk`, `labels`, `parent`, `source`, `scope`, `body`) returns the task; `GET /tasks?status=&kind=&priority=&label=&assignee=&updated_since=` returns `{"tasks"}`, newest change first. Every task route needs the root header; the agent header names the actor (`operator` without it).
 - `GET /tasks/{id}[?fields=a,b]`: `{"task", "links"}`, the task limited to the named fields when given.
@@ -272,7 +284,7 @@ An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. That deadline is th
 - `SURREALDB_USER`, `SURREALDB_PASSWORD`: sign-in credentials, held only by the server.
 - `SURREALDB_AUTH_LEVEL`: `root` (default), `namespace`, or `database`.
 - `SPECDEV_SERVER_SOCKET`: socket path, default `$SPECDEV_HOME/specdev-server.sock`.
-- `SPECDEV_SERVER_BIN` (read by the CLI): the server binary `specdev service start` runs.
+- `SPECDEV_SERVER_BIN` (read by the CLI): the server binary `specdev service start` and `specdev service restart` run.
 - `SPECDEV_AGENT` (read by the CLI): the agent's name for `specdev task` and `specdev msg`, when `--as` is not given.
 - `SPECDEV_SERVER_QUEUE_CAPACITY`: waiting decide requests, default `8` (1 to 1024).
 - `SPECDEV_SERVER_TIMEOUT_SECONDS`: decide deadline, default `30` (1 to 3600); also the upstream HTTP timeout.
@@ -281,8 +293,8 @@ An HTTP call is bounded by `SPECDEV_SERVER_TIMEOUT_SECONDS`. That deadline is th
 
 At `info`, the log shows startup settings, whether a decider is configured, and one line per request with method, path, status, and time; decide lines add the question count, queue wait, call duration, `cost_usd`, and token counts. At `debug`, each decision answer's raw JSON is logged (the provider's answer only, never the request state or questions, the API key, or headers), so a shape drift from the documented reply can be diagnosed from `~/.specdev/logs/server.log`. Request content (state, questions), the API key, and the root header are never in this log.
 
-The separate call log, `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (user-only), gets one `server.request` event per request: method, path, status, body size, outcome, error code and duration, with the CLI's `specdev-request` id so both sides of a call share it. Mail writes add `mail.*` events. Request bodies are not logged. The CLI writes its own events to the same files. See [call log](commands.md#call-log).
+The separate call log, `$SPECDEV_HOME/logs/calls-YYYY-MM.jsonl` (user-only), gets one `server.request` event per request: method, path, status, body size, outcome, error code and duration, with the CLI's `specdev-request` id so both sides of a call share it. Mail writes and the two read-only watch routes add `mail.*` events, the watch routes under the caller (`tui` for the TUI). Request bodies are not logged. The CLI writes its own events to the same files. See [call log](commands.md#call-log).
 
 ## From the CLI
 
-The `specdev` CLI is always built with the service client: `specdev service start|stop` run and stop the server; `specdev service status` shows the server, decider, configured store, queue, the current project, and the cache; `specdev service health` checks the server and remote store and reports the store identity and decider configuration; `specdev task` drives stored tasks; `specdev project list|show|set` manages stored project metadata; `specdev stats` reports code stats with hotspots flagged against the project's thresholds; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon; `specdev msg` reads and writes the mailbox; `specdev status` shows in one line whether the server is up. See [commands](commands.md#server-commands).
+The `specdev` CLI is always built with the service client: `specdev service start|stop|restart` run, stop, and restart the server (restart it after installing a new server binary); `specdev service status` shows the server, decider, configured store, queue, the current project, and the cache; `specdev service health` checks the server and remote store and reports the store identity and decider configuration; both end with a line naming the command to run when the running server is older than its binary; `specdev task` drives stored tasks; `specdev project list|show|set` manages stored project metadata; `specdev stats` reports code stats with hotspots flagged against the project's thresholds; `specdev decide` sends a JSON request from stdin and prints the answers as text, json, or toon; `specdev msg` reads and writes the mailbox; `specdev status` shows in one line whether the server is up. See [commands](commands.md#server-commands).

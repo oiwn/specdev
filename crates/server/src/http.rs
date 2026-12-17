@@ -3,8 +3,10 @@
 
 use std::collections::HashSet;
 use std::ops::Deref;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
@@ -23,7 +25,7 @@ use specdev_api::project::{
 };
 use specdev_api::routes::{
     self, CloseRequest, DecideRequest, ErrorBody, ErrorDetail, Inbox, MessageView,
-    Reindex, SendRequest, Sent, ThreadView, code,
+    Reindex, SendRequest, Sent, ThreadDetail, ThreadList, ThreadView, code,
 };
 use specdev_api::task::{
     ApproveRequest, CommentRequest, Conflict, ConflictsReply, DeleteReply,
@@ -83,11 +85,72 @@ pub struct App {
     /// Telemetry: the background reader of the event logs, and the rebuild.
     pub events: Arc<Reader>,
     pub started: Instant,
+    /// The binary this process runs from, as it was at startup; `None` when
+    /// it could not be found, and then the server never reports itself
+    /// stale.
+    pub exe: Option<Binary>,
     /// Notified by `POST /shutdown`; `serve` waits on it.
     pub shutdown: Arc<Notify>,
 }
 
+/// The executable this process runs from, as it was at startup, kept to tell
+/// when the file has changed since. A reinstall replaces the binary on disk
+/// while the running server keeps the old code, and nothing else shows it:
+/// version numbers don't move between dev rebuilds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binary {
+    path: PathBuf,
+    /// What the file was at startup.
+    stamp: Stamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: SystemTime,
+    /// The inode: a replacement that kept the modification time is still a
+    /// different file.
+    inode: u64,
+}
+
+impl Binary {
+    /// The running executable, or `None` when its path or metadata cannot be
+    /// read: a server that cannot say never says it is stale.
+    pub fn current() -> Option<Self> {
+        Self::at(&std::env::current_exe().ok()?)
+    }
+
+    fn at(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            stamp: Stamp {
+                modified: meta.modified().ok()?,
+                inode: meta.ino(),
+            },
+        })
+    }
+
+    /// Whether the file at the recorded path changed since startup: a
+    /// different modification time or inode (touched, replaced, or
+    /// reinstalled), or gone. A stat that fails for any other reason says
+    /// nothing and counts as not stale.
+    pub fn stale(&self) -> bool {
+        match std::fs::metadata(&self.path) {
+            Ok(meta) => {
+                meta.modified().is_ok_and(|at| at != self.stamp.modified)
+                    || meta.ino() != self.stamp.inode
+            }
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+}
+
 impl App {
+    /// Whether the binary on disk changed since this process started.
+    pub fn stale(&self) -> bool {
+        self.exe.as_ref().is_some_and(Binary::stale)
+    }
+
     /// Ensure the caller's project once per process. The lock spans the write
     /// so concurrent first requests cannot both try to create the record.
     async fn ensure_project(&self, slug: &str) -> Result<(), ProjectError> {
@@ -118,6 +181,8 @@ pub fn router(app: App) -> Router {
         .route(routes::MAIL_THREAD, get(mail_thread))
         .route(routes::MAIL_INBOX, get(mail_inbox))
         .route(routes::MAIL_CLOSE, post(mail_close))
+        .route(routes::MAIL_THREADS, get(mail_threads))
+        .route(routes::MAIL_THREAD_DETAIL, get(mail_thread_detail))
         .route(routes::TASKS, post(task_create).get(task_list))
         .route(routes::TASK, get(task_get))
         .route(routes::TASK_SET, post(task_set))
@@ -811,6 +876,7 @@ async fn status(
         cache: Some(app.store.counts()),
         store,
         store_health: Some(store_health),
+        stale: app.stale(),
     })
 }
 
@@ -822,6 +888,7 @@ async fn health(State(app): State<App>) -> Json<routes::Health> {
         uptime_s: app.started.elapsed().as_secs(),
         store: app.database.health().await,
         decider: app.inference.decider(),
+        stale: app.stale(),
     })
 }
 
@@ -1092,6 +1159,29 @@ async fn mail_close(
     ))
 }
 
+/// `GET /mail/threads`: every thread of the caller's project, open and
+/// closed, newest activity first. Read-only.
+async fn mail_threads(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+) -> Result<Json<ThreadList>, ApiError> {
+    let who = mail_caller(&app, &headers)?;
+    Ok(Json(all_threads(&app, &trace, who.caller()).await?))
+}
+
+/// `GET /mail/threads/{id}`: one thread with all its messages, oldest
+/// first. Read-only.
+async fn mail_thread_detail(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(trace): Extension<Trace>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let who = mail_caller(&app, &headers)?;
+    Ok(Json(thread_detail(&app, &trace, who.caller(), &id).await?))
+}
+
 /// What `POST /mail/send` does, once the caller is known. A message into
 /// an existing thread carries no subject or task. Each operation leaves one
 /// event, built from what was asked and what came back.
@@ -1194,6 +1284,48 @@ async fn read_thread(
             .await?;
     }
     Ok(view)
+}
+
+/// What `GET /mail/threads` does: every thread of the caller's project,
+/// without ensuring the project or moving any cursor. Leaves one
+/// `mail.list_threads` event under the caller.
+async fn all_threads(
+    app: &App,
+    trace: &Trace,
+    caller: Caller<'_>,
+) -> Result<ThreadList, ApiError> {
+    Ok(trace
+        .recorded(
+            async {
+                check_name(caller.name, "the caller")?;
+                Ok(ThreadList {
+                    threads: app.mail.list_threads(caller).await?,
+                })
+            },
+            telemetry::listed,
+        )
+        .await?)
+}
+
+/// What `GET /mail/threads/{id}` does: one thread and all its messages,
+/// without ensuring the project or moving any cursor. Leaves one
+/// `mail.read_thread` event under the caller.
+async fn thread_detail(
+    app: &App,
+    trace: &Trace,
+    caller: Caller<'_>,
+    id: &str,
+) -> Result<ThreadDetail, ApiError> {
+    Ok(trace
+        .recorded(
+            async {
+                check_thread_id(id)?;
+                check_name(caller.name, "the caller")?;
+                app.mail.thread_detail(caller, id).await
+            },
+            |result| telemetry::read(id, result),
+        )
+        .await?)
 }
 
 /// What `GET /mail/inbox` does: ask until something new arrives, `wait`
@@ -1960,6 +2092,7 @@ mod tests {
             ensured_projects: Arc::new(Mutex::new(HashSet::new())),
             events: no_events(),
             started: Instant::now(),
+            exe: None,
             shutdown: Arc::new(Notify::new()),
         }
     }
@@ -2017,6 +2150,74 @@ mod tests {
         assert_eq!(report.store_health, Some(routes::StoreHealth::Unconfigured));
         let value = serde_json::to_value(report).unwrap();
         assert_eq!(value["store_health"], json!({"state": "unconfigured"}));
+    }
+
+    /// A binary is stale once its file is touched, replaced, or gone, and a
+    /// server that recorded nothing is never stale.
+    #[test]
+    fn a_binary_is_stale_once_its_file_changes_or_goes_away() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("specdev-server");
+        std::fs::write(&path, b"old build").unwrap();
+        assert!(
+            Binary::at(&dir.path().join("missing")).is_none(),
+            "nothing recorded: never stale"
+        );
+
+        // Touched: the same file with a later modification time.
+        let binary = Binary::at(&path).unwrap();
+        assert!(!binary.stale());
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(10))
+            .unwrap();
+        assert!(binary.stale());
+
+        // Replaced with the modification time kept: still a different file.
+        let binary = Binary::at(&path).unwrap();
+        let fresh = dir.path().join(".incoming");
+        std::fs::write(&fresh, b"new build").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fresh)
+            .unwrap()
+            .set_modified(binary.stamp.modified)
+            .unwrap();
+        std::fs::rename(&fresh, &path).unwrap();
+        assert!(binary.stale());
+
+        // Gone.
+        let binary = Binary::at(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(binary.stale());
+    }
+
+    /// `/health` and `/status` carry `stale` once the recorded binary
+    /// changed, and leave it out before.
+    #[tokio::test]
+    async fn health_and_status_say_when_the_binary_changed_since_startup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("specdev-server");
+        std::fs::write(&path, b"build").unwrap();
+        let mut app =
+            app(Arc::new(SurrealMail::new(Database::unconfigured()))).await;
+        assert!(!app.stale(), "no binary recorded");
+        app.exe = Binary::at(&path);
+
+        let Json(report) = health(State(app.clone())).await;
+        assert!(!report.stale);
+        assert!(
+            serde_json::to_value(&report)
+                .unwrap()
+                .get("stale")
+                .is_none()
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let Json(report) = health(State(app.clone())).await;
+        assert!(report.stale);
+        assert_eq!(serde_json::to_value(&report).unwrap()["stale"], true);
+        let Json(report) = status(State(app), HeaderMap::new()).await;
+        assert!(report.stale);
     }
 
     #[test]
@@ -3486,6 +3687,21 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
 
+            // The read-only watch routes see the thread and leave the inbox
+            // alone, for any caller of the project.
+            let listed =
+                all_threads(&app, &quiet(), who("operator")).await.unwrap();
+            assert_eq!(listed.threads.len(), 1);
+            assert_eq!(listed.threads[0].count, 2);
+            assert_eq!(listed.threads[0].id, sent.thread);
+            let detail =
+                thread_detail(&app, &quiet(), who("operator"), &sent.thread)
+                    .await
+                    .unwrap();
+            assert_eq!(detail.messages.len(), 2);
+            assert_eq!(detail.thread.subject, "Unit 2");
+            assert_eq!(detail.messages[1].id, reply.id, "messages oldest first");
+
             // The inbox counts; `show` marks one message.
             assert_eq!(
                 poll_inbox(&app, who("coder"), 0)
@@ -3662,6 +3878,14 @@ mod tests {
             let read = read_thread(&app, &trace("orch"), who("orch"), &sent.thread)
                 .await
                 .unwrap();
+            let listed =
+                all_threads(&app, &trace("tui"), who("tui")).await.unwrap();
+            assert_eq!(listed.threads.len(), 1);
+            let browsed =
+                thread_detail(&app, &trace("tui"), who("tui"), &sent.thread)
+                    .await
+                    .unwrap();
+            assert_eq!(browsed.messages.len(), 3);
             close_thread(&app, &trace("orch"), who("orch"), &sent.thread)
                 .await
                 .unwrap();
@@ -3737,6 +3961,16 @@ mod tests {
                     serde_json::json!({"thread": thread, "through": last}),
                 ),
                 (
+                    Kind::MailListThreads,
+                    "tui lists 1 thread".into(),
+                    serde_json::json!({"threads": 1}),
+                ),
+                (
+                    Kind::MailReadThread,
+                    format!("tui reads {thread} (3 messages)"),
+                    serde_json::json!({"thread": thread, "messages": 3}),
+                ),
+                (
                     Kind::MailClose,
                     format!("orch closes {thread}"),
                     serde_json::json!({"thread": thread}),
@@ -3791,6 +4025,8 @@ mod tests {
                     (Outcome::Ok, None, "coder".into()),
                     (Outcome::Ok, None, "coder".into()),
                     (Outcome::Ok, None, "orch".into()),
+                    (Outcome::Ok, None, "tui".into()),
+                    (Outcome::Ok, None, "tui".into()),
                     (Outcome::Ok, None, "orch".into()),
                     (Outcome::Refused, Some("forbidden".into()), "coder".into()),
                     (Outcome::Refused, Some("not_found".into()), "orch".into()),
@@ -3852,6 +4088,20 @@ mod tests {
             );
             assert_eq!(
                 close_thread(&app, &quiet(), who("orch"), "tabcde")
+                    .await
+                    .unwrap_err()
+                    .status,
+                unconfigured
+            );
+            assert_eq!(
+                all_threads(&app, &quiet(), who("orch"))
+                    .await
+                    .unwrap_err()
+                    .status,
+                unconfigured
+            );
+            assert_eq!(
+                thread_detail(&app, &quiet(), who("orch"), "tabcde")
                     .await
                     .unwrap_err()
                     .status,

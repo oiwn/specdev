@@ -4,7 +4,8 @@
 //! count of its last draw (what PageUp/PageDown move by). The model pushes
 //! the browser to it with `set_browser` and applies the `Msg`s its keys
 //! return; a cursor that lands on another file asks for a preview, one on
-//! a fold row leaves the view as it is.
+//! a fold row leaves the view as it is. A stored task's row is
+//! `<icon> <id> <slug>`: one glyph for its whole state (`theme::ICONS`).
 
 use std::collections::HashSet;
 
@@ -19,18 +20,14 @@ use tuirealm::ratatui::text::{Line, Span};
 use tuirealm::ratatui::widgets::{List, ListItem, ListState};
 use tuirealm::state::{State, StateValue};
 
-use specdev_api::task::{Stage, Status};
-
 use super::app::{Msg, pane_block, quit_now};
-use super::browser::{Browser, Entry, FlatItem, Group, Heading};
-use super::theme::Theme;
+use super::browser::{Browser, FlatItem, Group, Heading};
+use super::theme::{TaskState, Theme};
+use crate::config::{FILES_WIDTH_DEFAULT, FILES_WIDTH_MAX, FILES_WIDTH_MIN};
 
 const SCROLL_MARGIN: usize = 2;
 /// Columns of indent per folder.
 const INDENT: usize = 2;
-/// What a row says of a draft the operator approved; the dot alone is color.
-/// Nine columns, so it still fits the pane on an 80-column screen.
-const APPROVED: &str = " approved";
 
 pub struct FilesPane {
     props: Props,
@@ -46,6 +43,8 @@ pub struct FilesPane {
     /// Visible rows of the pane, from the last draw; PageUp/PageDown move by
     /// these.
     rows: u16,
+    /// `[tui] files_width`, before the screen clamp.
+    files_width: u16,
 }
 
 impl FilesPane {
@@ -58,7 +57,13 @@ impl FilesPane {
             opened: HashSet::new(),
             sel: 0,
             rows: 0,
+            files_width: FILES_WIDTH_DEFAULT,
         }
+    }
+
+    /// Set the fixed pane width from `[tui] files_width`.
+    pub fn set_files_width(&mut self, width: u16) {
+        self.files_width = width;
     }
 
     /// Swap the palette without remounting: the cursor, folds, and page size
@@ -231,49 +236,13 @@ impl FilesPane {
         self.preview()
     }
 
-    /// Wide enough for the longest row there is, folded or not, so that a
-    /// fold opening never moves the document; never more than a quarter of
-    /// the screen: the document is what's being read.
+    /// Fixed width from `[tui] files_width`, clamped to 20–60 columns and to
+    /// at most half the terminal so the view keeps the rest. Long rows end
+    /// in `…` instead of widening the pane.
     pub fn width(&self, total: u16) -> u16 {
-        let longest = self
-            .all
-            .iter()
-            .filter_map(|row| {
-                let indent = INDENT * row.depth;
-                if let Some(entry) = &row.entry {
-                    let stage =
-                        stage_letter(entry.status.as_deref()).map_or(0, |_| 2);
-                    // Stored rows add a dot and space, the id, an optional
-                    // stage, and the approval mark of a draft.
-                    let dot = entry.status.as_ref().map_or(0, |_| 2);
-                    let id = entry.task_id.as_deref().map_or(0, |id| {
-                        id.chars().count() + usize::from(!entry.label.is_empty())
-                    });
-                    let approved = approved_width(entry);
-                    return Some(
-                        indent
-                            + entry.label.chars().count()
-                            + id
-                            + dot
-                            + stage
-                            + approved,
-                    );
-                }
-                // A fold row at its widest: the arrow and a space, the name,
-                // two spaces, the count.
-                let fold = row.fold()?;
-                Some(
-                    indent
-                        + format!("▸ {}  {}", fold.name, fold.count)
-                            .chars()
-                            .count(),
-                )
-            })
-            .max()
-            .unwrap_or(0);
-        // pointer (2) + borders (2) + a column of air.
-        let want = u16::try_from(longest + 5).unwrap_or(u16::MAX);
-        want.clamp(18, (total / 4).max(18))
+        self.files_width
+            .clamp(FILES_WIDTH_MIN, FILES_WIDTH_MAX)
+            .min(total / 2)
     }
 
     fn group_header(&self, group: Group) -> String {
@@ -410,7 +379,7 @@ impl Component for FilesPane {
                         rows.push(ListItem::new(""));
                     }
                     rows.push(ListItem::new(Line::styled(
-                        self.group_header(item.group),
+                        ellipsize(&self.group_header(item.group), row_width),
                         theme.heading,
                     )));
                     last_group = Some(item.group);
@@ -429,13 +398,25 @@ impl Component for FilesPane {
                     }
                     let folded = !self.opened.contains(&fold.key);
                     let arrow = if folded { "▸" } else { "▾" };
+                    let count = if folded {
+                        format!("  {}", fold.count)
+                    } else {
+                        String::new()
+                    };
+                    // The pointer, indentation, arrow and count stay; the
+                    // folder's name gives way with an ellipsis.
+                    let fixed = look.pointer.chars().count()
+                        + INDENT * item.depth
+                        + 2
+                        + count.chars().count();
+                    let name =
+                        ellipsize(&fold.name, row_width.saturating_sub(fixed));
                     let mut line = vec![
                         Span::styled(look.pointer, look.pointer_style),
                         Span::styled(indent, look.style),
-                        Span::styled(format!("{arrow} {}", fold.name), look.style),
+                        Span::styled(format!("{arrow} {name}"), look.style),
                     ];
-                    if folded {
-                        let count = format!("  {}", fold.count);
+                    if !count.is_empty() {
                         line.push(Span::styled(
                             count,
                             look.accent(theme, theme.muted.dim()),
@@ -462,13 +443,15 @@ impl Component for FilesPane {
                         Span::styled(look.pointer, look.pointer_style),
                         Span::styled(indent, style),
                     ];
-                    if entry.status.is_some() {
+                    // The icon says the whole state: no status word, no
+                    // stage letter. The legend (`L`) spells them out.
+                    let state = entry.status.as_deref().and_then(|status| {
+                        TaskState::parse(status, entry.approved_draft)
+                    });
+                    if let Some(state) = state {
                         line.push(Span::styled(
-                            "●",
-                            look.accent(
-                                theme,
-                                status_style(theme, entry.status.as_deref()),
-                            ),
+                            state.icon().glyph,
+                            look.accent(theme, theme.task_style(state)),
                         ));
                         line.push(Span::styled(" ", style));
                     }
@@ -478,15 +461,13 @@ impl Component for FilesPane {
                             look.accent(theme, theme.muted),
                         ));
                         if !entry.label.is_empty() {
-                            let stage = stage_letter(entry.status.as_deref());
-                            // The mark stays on the row: the slug gives way.
+                            // The icon and the id stay on the row: the slug
+                            // gives way.
                             let fixed = look.pointer.chars().count()
                                 + INDENT * item.depth
-                                + 2
+                                + usize::from(state.is_some()) * 2
                                 + id.chars().count()
-                                + 1
-                                + stage.map_or(0, |_| 2)
-                                + approved_width(entry);
+                                + 1;
                             let label = ellipsize(
                                 &entry.label,
                                 row_width.saturating_sub(fixed),
@@ -497,19 +478,12 @@ impl Component for FilesPane {
                             }
                         }
                     } else {
-                        line.push(Span::styled(entry.label.clone(), style));
-                    }
-                    if entry.approved_draft {
+                        let available = row_width.saturating_sub(
+                            look.pointer.chars().count() + INDENT * item.depth,
+                        );
                         line.push(Span::styled(
-                            APPROVED,
-                            look.accent(theme, theme.checkbox_done),
-                        ));
-                    }
-                    if let Some(letter) = stage_letter(entry.status.as_deref()) {
-                        line.push(Span::styled(" ", style));
-                        line.push(Span::styled(
-                            letter.to_string(),
-                            look.accent(theme, theme.muted.dim()),
+                            ellipsize(&entry.label, available),
+                            style,
                         ));
                     }
                     rows.push(ListItem::new(Line::from(line)));
@@ -577,8 +551,10 @@ impl AppComponent<Msg, NoUserEvent> for FilesPane {
         match key.code {
             Key::Char('q') => Some(Msg::Quit),
             Key::Esc => Some(Msg::EscFiles),
-            Key::Tab => Some(Msg::SwitchPane),
+            Key::Tab | Key::BackTab => Some(Msg::SwitchScreen),
             Key::Char('?') => Some(Msg::ShowHelp),
+            Key::Char('L') => Some(Msg::ShowLegend),
+            Key::Char('b') => Some(Msg::ToggleFiles),
             Key::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Msg::ShowPalette)
             }
@@ -642,9 +618,9 @@ impl Look {
         }
     }
 
-    /// A secondary span (id, dot, stage, count): its own style off the bar;
-    /// on the bar, the bar's colors without bold or dim, so it stays
-    /// readable (muted or same-hue colors vanish on the selection color).
+    /// A secondary span (icon, id, count): its own style off the bar; on
+    /// the bar, the bar's colors without bold or dim, so it stays readable
+    /// (muted or same-hue colors vanish on the selection color).
     fn accent(&self, theme: &Theme, span: Style) -> Style {
         if self.bar {
             let bar = theme.selection_bar;
@@ -662,40 +638,6 @@ impl Look {
     }
 }
 
-fn status_style(theme: &Theme, status: Option<&str>) -> Style {
-    let status = status
-        .and_then(|status| status.split('/').next().and_then(|s| s.parse().ok()));
-    match status {
-        Some(Status::Draft) => theme.task_draft,
-        Some(Status::Ready) => theme.task_ready,
-        Some(Status::InProgress) => theme.task_in_progress,
-        Some(Status::Approval) => theme.task_approval,
-        Some(Status::Blocked) => theme.task_blocked,
-        Some(Status::Done) => theme.task_done.dim(),
-        Some(Status::Dropped) => theme.task_dropped.dim(),
-        None => theme.muted,
-    }
-}
-
-fn stage_letter(status: Option<&str>) -> Option<char> {
-    let (status, stage) = status?.split_once('/')?;
-    if status.parse::<Status>().ok()? != Status::InProgress {
-        return None;
-    }
-    let stage: Stage = stage.parse().ok()?;
-    Some(match stage {
-        Stage::Implement => 'i',
-        Stage::Verify => 'v',
-        Stage::Review => 'r',
-        Stage::Fix => 'f',
-    })
-}
-
-/// Columns the approval mark of this row takes; none without one.
-fn approved_width(entry: &Entry) -> usize {
-    usize::from(entry.approved_draft) * APPROVED.chars().count()
-}
-
 fn ellipsize(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
@@ -710,13 +652,14 @@ fn ellipsize(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::browser::Entry;
     use super::*;
     use crate::config::Palette;
     use std::path::PathBuf;
     use tuirealm::event::KeyEvent;
     use tuirealm::ratatui::Terminal;
     use tuirealm::ratatui::backend::TestBackend;
-    use tuirealm::ratatui::buffer::Buffer;
+    use tuirealm::ratatui::buffer::{Buffer, Cell};
     use tuirealm::ratatui::style::Modifier;
 
     /// A file of a group. A label with a `/` is a nested spec
@@ -785,6 +728,13 @@ mod tests {
         row[..row.find(needle).unwrap()].chars().count() as u16
     }
 
+    /// What a style paints on a cell: its foreground and its modifiers.
+    fn painted(style: Style) -> (tuirealm::ratatui::style::Color, Modifier) {
+        let mut cell = Cell::default();
+        cell.set_style(style);
+        (cell.fg, cell.modifier)
+    }
+
     /// Draw `pane` on a `width` × `height` area: the cells and the text by row.
     fn drawn(
         pane: &mut FilesPane,
@@ -835,8 +785,11 @@ mod tests {
         let cases = vec![
             (Key::Char('q'), Some(Msg::Quit)),
             (Key::Esc, Some(Msg::EscFiles)),
-            (Key::Tab, Some(Msg::SwitchPane)),
+            (Key::Tab, Some(Msg::SwitchScreen)),
+            (Key::BackTab, Some(Msg::SwitchScreen)),
             (Key::Char('?'), Some(Msg::ShowHelp)),
+            (Key::Char('L'), Some(Msg::ShowLegend)),
+            (Key::Char('b'), Some(Msg::ToggleFiles)),
             (Key::Char('t'), Some(Msg::JumpTo(Group::Tasks))),
             (Key::Char('r'), Some(Msg::JumpTo(Group::Tracks))),
             (Key::Char('s'), Some(Msg::JumpTo(Group::Specs))),
@@ -892,7 +845,7 @@ mod tests {
         let mut empty = focused_pane(Vec::new());
         assert_eq!(empty.on(&key(Key::Down)), None);
         assert_eq!(empty.on(&key(Key::PageDown)), None);
-        assert_eq!(empty.width(80), 18);
+        assert_eq!(empty.width(80), 32, "the fixed default width");
     }
 
     #[test]
@@ -1084,7 +1037,7 @@ mod tests {
         let (buffer, rows) = drawn(&mut pane, 80, 12);
         assert!(rows.join("\n").contains("── tasks"));
         let task = rows.iter().position(|r| r.contains("k7f3")).unwrap();
-        assert!(rows[task].contains("● k7f3"), "{rows:#?}");
+        assert!(rows[task].contains("▪ k7f3"), "{rows:#?}");
         assert_eq!(rows[task].matches("k7f3").count(), 1);
         let x = column(&rows[task], "k7f3");
         assert_eq!(buffer[(x, task as u16)].fg, pane.theme.muted.fg.unwrap());
@@ -1101,7 +1054,7 @@ mod tests {
         let (buffer, rows) = drawn(&mut pane, 60, 12);
         let row = rows.iter().position(|r| r.contains("k7f3")).unwrap();
         assert!(
-            rows[row].contains("● k7f3 store-export-import"),
+            rows[row].contains("▪ k7f3 store-export-import"),
             "{rows:#?}"
         );
         let id = column(&rows[row], "k7f3");
@@ -1119,12 +1072,12 @@ mod tests {
         )]);
         let (_, rows) = drawn(&mut pane, 18, 6);
         let row = rows.iter().position(|r| r.contains("k7f3")).unwrap();
-        assert!(rows[row].contains("● k7f3 store-…"), "{rows:#?}");
+        assert!(rows[row].contains("▪ k7f3 store-…"), "{rows:#?}");
         assert!(!rows[row].contains("store-export-import"), "{rows:#?}");
     }
 
     #[test]
-    fn rows_show_the_colored_dot_and_stage_of_stored_tasks() {
+    fn rows_show_the_icon_of_the_task_state() {
         // header, k7f3 (selected), k7f4
         let mut pane = focused_pane(vec![
             task_with_slug("k7f3", "show-stored-tasks", "in-progress/implement"),
@@ -1132,76 +1085,81 @@ mod tests {
         ]);
         let (buffer, rows) = drawn(&mut pane, 60, 12);
         let row = rows.iter().position(|r| r.contains("k7f4")).unwrap();
-        assert!(rows[row].contains("  ● k7f4 ready-work"), "{rows:#?}");
-        let x = column(&rows[row], "●");
+        assert!(rows[row].contains("  ▪ k7f4 ready-work"), "{rows:#?}");
+        let x = column(&rows[row], "▪");
         assert_eq!(
             buffer[(x, row as u16)].fg,
             pane.theme.task_ready.fg.unwrap()
         );
         let selected = rows
             .iter()
-            .position(|r| r.contains("▶ ● k7f3 show-stored-tasks i"))
+            .position(|r| r.contains("▶ ∆ k7f3 show-stored-tasks"))
             .unwrap();
-        // On the bar, secondary spans take the bar's text color: a dot in
+        // The stage is the icon now: nothing follows the slug.
+        let row = rows[selected].trim_matches(['┃', ' ']);
+        assert_eq!(row, "▶ ∆ k7f3 show-stored-tasks", "no stage letter");
+        // On the bar, secondary spans take the bar's text color: an icon in
         // the selection's own hue would vanish, muted gray is unreadable.
-        let dot = column(&rows[selected], "●");
+        let icon = column(&rows[selected], "∆");
         assert_eq!(
-            buffer[(dot, selected as u16)].fg,
+            buffer[(icon, selected as u16)].fg,
             pane.theme.selection_bar.fg.unwrap()
         );
         assert_eq!(
-            buffer[(dot, selected as u16)].bg,
+            buffer[(icon, selected as u16)].bg,
             pane.theme.selection_bar.bg.unwrap()
         );
-        let stage = rows[selected][..rows[selected].rfind('i').unwrap()]
-            .chars()
-            .count() as u16;
-        let cell = &buffer[(stage, selected as u16)];
-        assert_eq!(cell.fg, pane.theme.selection_bar.fg.unwrap());
-        assert!(!cell.modifier.contains(Modifier::DIM));
     }
 
     #[test]
-    fn every_status_has_its_dot_color_and_terminal_dots_are_dim() {
-        let entries = vec![
-            task_with_slug("a111", "draft", "draft"),
-            task_with_slug("b222", "ready", "ready"),
-            task_with_slug("c333", "working", "in-progress/review"),
-            task_with_slug("d444", "approval", "approval"),
-            task_with_slug("e555", "blocked", "blocked"),
-            task_with_slug("f666", "done", "done"),
-            task_with_slug("g777", "dropped", "dropped"),
-        ];
+    fn every_state_shows_its_icon_in_its_color() {
+        use super::super::theme::ICONS;
+
+        let entries: Vec<Entry> = ICONS
+            .iter()
+            .enumerate()
+            .map(|(at, icon)| {
+                let (status, approved) = match icon.state {
+                    TaskState::ApprovedDraft => ("draft".into(), true),
+                    TaskState::Stage(stage) => {
+                        (format!("in-progress/{stage}"), false)
+                    }
+                    state => (state.status().to_string(), false),
+                };
+                let mut entry = task_with_slug(
+                    &format!("e{at:03}"),
+                    &format!("slug-{at:02}"),
+                    &status,
+                );
+                entry.approved_draft = approved;
+                entry
+            })
+            .collect();
         let mut pane = unfolded(entries);
-        // Unfocused: no bar, so the cursor row shows its own dot color too.
+        // Unfocused: no bar, so every row shows its own icon color.
         pane.attr(Attribute::Focus, AttrValue::Flag(false));
-        let (buffer, rows) = drawn(&mut pane, 80, 16);
-        let cases = [
-            ("draft", pane.theme.task_draft.fg.unwrap(), false),
-            ("ready", pane.theme.task_ready.fg.unwrap(), false),
-            ("working", pane.theme.task_in_progress.fg.unwrap(), false),
-            ("approval", pane.theme.task_approval.fg.unwrap(), false),
-            ("blocked", pane.theme.task_blocked.fg.unwrap(), false),
-            ("done", pane.theme.task_done.fg.unwrap(), true),
-            ("dropped", pane.theme.task_dropped.fg.unwrap(), true),
-        ];
-        for (name, color, dim) in cases {
+        let (buffer, rows) = drawn(&mut pane, 80, 20);
+        for (at, icon) in ICONS.iter().enumerate() {
+            let slug = format!("slug-{at:02}");
             let row = rows
                 .iter()
-                .position(|row| row.contains(name) && row.contains('●'))
-                .unwrap();
-            let x = column(&rows[row], "●");
-            assert_eq!(buffer[(x, row as u16)].fg, color, "{name}");
+                .position(|row| row.contains(&slug))
+                .unwrap_or_else(|| panic!("{} not drawn: {rows:#?}", icon.legend));
+            // The icon leads the id, in the color of its state.
+            let x = column(&rows[row], &format!("{} e{at:03} ", icon.glyph));
+            let cell = &buffer[(x, row as u16)];
+            assert_eq!(cell.symbol(), icon.glyph, "{}", icon.legend);
             assert_eq!(
-                buffer[(x, row as u16)].modifier.contains(Modifier::DIM),
-                dim,
-                "{name}"
+                (cell.fg, cell.modifier),
+                painted(pane.theme.task_style(icon.state)),
+                "{}",
+                icon.legend
             );
         }
         // The done row keeps the muted look of the heading it was.
         let heading = rows
             .iter()
-            .position(|row| row.contains("done") && !row.contains('●'))
+            .position(|row| row.contains("done") && !row.contains(" e"))
             .unwrap();
         let x = column(&rows[heading], "done");
         assert_eq!(buffer[(x, heading as u16)].fg, pane.theme.muted.fg.unwrap());
@@ -1209,24 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_letters_are_compact() {
-        for (stage, letter) in [
-            (Stage::Implement, 'i'),
-            (Stage::Verify, 'v'),
-            (Stage::Review, 'r'),
-            (Stage::Fix, 'f'),
-        ] {
-            assert_eq!(
-                stage_letter(Some(&format!("in-progress/{stage}"))),
-                Some(letter)
-            );
-        }
-        assert_eq!(stage_letter(Some("ready")), None);
-        assert_eq!(stage_letter(Some("approval/review")), None);
-    }
-
-    #[test]
-    fn approved_drafts_say_so_in_their_row() {
+    fn approved_drafts_wear_their_own_icon() {
         let mut approved = task_with_slug("a101", "add-search-filters", "draft");
         approved.approved_draft = true;
         // Unfocused, so every row shows its own colors.
@@ -1237,50 +1178,38 @@ mod tests {
         pane.attr(Attribute::Focus, AttrValue::Flag(false));
         let (buffer, rows) = drawn(&mut pane, 60, 12);
         let screen = rows.join("\n");
-        assert!(
-            screen.contains("● a101 add-search-filters approved"),
-            "{screen}"
-        );
-        assert!(screen.contains("● a102 fresh-draft"), "{screen}");
-        assert_eq!(screen.matches(" approved").count(), 1, "{screen}");
+        assert!(screen.contains("◉ a101 add-search-filters"), "{screen}");
+        assert!(screen.contains("? a102 fresh-draft"), "{screen}");
+        // No word after the slug: the icon says it, in the word's green.
+        assert!(!screen.contains("approved"), "{screen}");
         let row = rows.iter().position(|r| r.contains("a101")).unwrap();
-        let x = column(&rows[row], "approved");
+        let x = column(&rows[row], "◉");
         assert_eq!(
             buffer[(x, row as u16)].fg,
             pane.theme.checkbox_done.fg.unwrap()
         );
-        // The pane grows for it: pointer, borders, a column of air, the dot,
-        // the id, and the word.
-        assert_eq!(
-            pane.width(200),
-            5 + 2
-                + "a101".len() as u16
-                + 1
-                + "add-search-filters".len() as u16
-                + APPROVED.len() as u16
-        );
+        // The pane stays at its fixed width whatever the row holds.
+        assert_eq!(pane.width(200), 32);
 
-        // Focused: on the bar, the word takes the bar's text color.
+        // Focused: on the bar, the icon takes the bar's text color.
         pane.attr(Attribute::Focus, AttrValue::Flag(true));
         let (buffer, rows) = drawn(&mut pane, 60, 12);
         let row = rows.iter().position(|r| r.contains("a101")).unwrap();
-        let x = column(&rows[row], "approved");
+        let x = column(&rows[row], "◉");
         assert_eq!(
             buffer[(x, row as u16)].fg,
             pane.theme.selection_bar.fg.unwrap()
         );
 
-        // A narrow pane keeps the word and shortens the slug instead.
-        let (_, rows) = drawn(&mut pane, 36, 12);
-        let row = rows.iter().position(|r| r.contains("a101")).unwrap();
-        assert!(
-            rows[row].contains("● a101 add-search-filt… approved"),
-            "{rows:#?}"
-        );
-        // The pane of an 80-column screen: the slug is gone, the word stays.
+        // A narrow pane keeps the icon and shortens the slug instead.
         let (_, rows) = drawn(&mut pane, 20, 12);
         let row = rows.iter().position(|r| r.contains("a101")).unwrap();
-        assert!(rows[row].contains("● a101 approved"), "{rows:#?}");
+        assert!(rows[row].contains("◉ a101 add-sear…"), "{rows:#?}");
+        // Too narrow for any of the slug: the icon and the id remain.
+        let (_, rows) = drawn(&mut pane, 11, 12);
+        let row = rows.iter().position(|r| r.contains("a101")).unwrap();
+        assert!(rows[row].contains("▶ ◉ a101"), "{rows:#?}");
+        assert!(!rows[row].contains("add"), "{rows:#?}");
     }
 
     #[test]
@@ -1505,7 +1434,7 @@ mod tests {
         // A task refresh keeps it open, and the cursor on its task.
         assert_eq!(pane.set_browser(&Browser::with_entries(entries)), None);
         assert_eq!(pane.sel, 3);
-        assert!(shows(&mut pane, "● d1 finished"));
+        assert!(shows(&mut pane, "✓ d1 finished"));
         // Closed again: the cursor on the row, a refresh keeps it closed.
         assert_eq!(pane.on(&key(Key::Up)), None);
         assert_eq!(pane.on(&key(Key::Char('l'))), None);
@@ -1575,45 +1504,55 @@ mod tests {
     }
 
     #[test]
-    fn width_counts_fold_rows_and_indentation() {
-        // A folder row at its widest: the arrow, the name, and the count.
-        let wide = 5 + "▸ a-long-folder-name  1".chars().count() as u16;
-        let mut pane =
-            focused_pane(specs(&["a-long-folder-name/some-file", "ctx"]));
-        assert_eq!(pane.width(200), wide);
-        // Opening it shows the shorter stem, indented: the pane keeps its width.
-        assert_eq!(pane.sel, 1);
-        assert_eq!(pane.on(&key(Key::Down)), None);
-        assert_eq!(pane.on(&key(Key::Enter)), None);
-        assert!(shows(&mut pane, "  some-file"));
-        assert_eq!(pane.width(200), wide);
-        // A deep file counts its indent: the longest row wins.
-        let pane = focused_pane(specs(&["ab/cd/a-very-long-file-name-here"]));
-        assert_eq!(
-            pane.width(200),
-            5 + 4 + "a-very-long-file-name-here".len() as u16
-        );
+    fn width_is_fixed_by_config_and_clamped() {
+        // A long title never widens the pane.
+        let long = "a-very-long-folder-name/another-long-file-name";
+        let pane = focused_pane(specs(&[long, "ctx"]));
+        assert_eq!(pane.width(200), FILES_WIDTH_DEFAULT);
+        assert_eq!(pane.width(64), 32, "half of a 64-column screen");
+        assert_eq!(pane.width(63), 31, "never more than half the screen");
+        assert_eq!(pane.width(40), 20, "half of 40 is the minimum");
+        // Configured width: clamped to 20–60.
+        let mut pane = FilesPane::new(pane.theme.clone());
+        pane.set_files_width(50);
+        assert_eq!(pane.width(200), 50);
+        pane.set_files_width(5);
+        assert_eq!(pane.width(200), FILES_WIDTH_MIN);
+        pane.set_files_width(200);
+        assert_eq!(pane.width(400), FILES_WIDTH_MAX);
+        assert_eq!(pane.width(100), 50, "at most half the screen");
     }
 
     #[test]
-    fn width_fits_the_longest_row_up_to_a_quarter() {
-        // The text of the row, plus pointer (2) + borders (2) + a column of air.
-        let long = "a-very-long-file-name-here";
-        let pane = focused_pane(specs(&[long, "ctx"]));
-        assert_eq!(pane.width(200), 5 + long.len() as u16);
-        assert_eq!(pane.width(80), 20, "a quarter of the screen");
-        assert_eq!(pane.width(40), 18, "but never below 18");
-        // A stored row adds "● ", the id and separator, and an optional stage.
-        let slug = "show-stored-tasks";
-        let pane = focused_pane(vec![task_with_slug(
+    fn long_rows_end_in_an_ellipsis_at_the_fixed_width() {
+        // 32 columns: 30 inside the borders.
+        let slug = "store-export-import-with-a-very-long-slug";
+        let mut pane = focused_pane(vec![task_with_slug(
             "k7f3",
             slug,
             "in-progress/implement",
         )]);
-        assert_eq!(pane.width(400), 5 + slug.len() as u16 + 9);
-        let pane = focused_pane(vec![task_with_slug("k7f3", slug, "ready")]);
-        assert_eq!(pane.width(400), 5 + slug.len() as u16 + 7);
-        // Nothing to show: the minimum.
-        assert_eq!(FilesPane::new(pane.theme.clone()).width(200), 18);
+        let (_, rows) = drawn(&mut pane, 32, 6);
+        let row = rows.iter().position(|r| r.contains("k7f3")).unwrap();
+        let expected = format!("▶ ∆ k7f3 {}", ellipsize(slug, 30 - 9));
+        assert!(rows[row].contains(&expected), "{rows:#?}");
+        assert!(rows[row].contains('…'), "{rows:#?}");
+        assert!(!rows[row].contains(slug), "{rows:#?}");
+
+        // Spec rows and folder rows truncate the same way.
+        let spec = "a-very-long-spec-file-name-that-does-not-fit";
+        let folder = "a-very-long-folder-name-here";
+        let mut pane = focused_pane(specs(&[spec, &format!("{folder}/one")]));
+        let (_, rows) = drawn(&mut pane, 32, 8);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains(&ellipsize(spec, 28)),
+            "the spec row is truncated: {rows:#?}"
+        );
+        assert!(!screen.contains(spec), "{rows:#?}");
+        assert!(
+            screen.contains(&format!("▸ {}  1", ellipsize(folder, 23))),
+            "the folder keeps its count: {rows:#?}"
+        );
     }
 }

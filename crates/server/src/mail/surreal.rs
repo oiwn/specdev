@@ -10,8 +10,8 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use specdev_api::routes::{
-    InboxThread, Message, MessageView, ORCHESTRATOR, Thread, ThreadStatus,
-    ThreadView,
+    InboxThread, Message, MessageView, ORCHESTRATOR, Thread, ThreadDetail,
+    ThreadStatus, ThreadSummary, ThreadView,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
@@ -24,7 +24,7 @@ use super::{
     Post, Posted, RandomIds, address_project, caller_address, check_message_id,
     check_name, check_new_thread, check_post, check_post_input, check_thread_id,
     hidden, inbox_entry, is_unseen, now_ms, qualify_address, sort_inbox,
-    thread_record,
+    sort_thread_summaries, thread_record,
 };
 use crate::database::{ClientError, Database, WriteError};
 use crate::project::{ProjectError, ProjectRepo, SurrealProjects};
@@ -477,6 +477,81 @@ impl SurrealMail {
         Ok(inbox)
     }
 
+    /// Every thread of a project, open and closed, with its message count.
+    /// Read-only: no cursor is consulted or moved.
+    async fn load_threads(
+        &self,
+        db: &Surreal<Any>,
+        caller: &Caller<'_>,
+    ) -> Result<Vec<ThreadSummary>, Refusal> {
+        let sql =
+            format!("SELECT {THREAD_COLUMNS} FROM thread WHERE project = $project");
+        let vars = json!({ "project": caller.project });
+        let threads = select_client(db, &sql, vars)
+            .await?
+            .into_iter()
+            .map(from_row::<Thread>)
+            .collect::<Result<Vec<Thread>, MailError>>()?;
+        if threads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<&str> =
+            threads.iter().map(|thread| thread.id.as_str()).collect();
+        let sql = "SELECT thread, count() AS count FROM message WHERE project = $project AND thread IN $threads GROUP BY thread";
+        let vars = json!({ "project": caller.project, "threads": ids });
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            Default::default();
+        for row in select_client(db, sql, vars).await? {
+            let thread = text(&row, "thread")?;
+            let count = row
+                .get("count")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| unreadable("no count per thread"))?;
+            counts.insert(thread, count as usize);
+        }
+        let mut summaries: Vec<ThreadSummary> = threads
+            .into_iter()
+            .map(|thread| ThreadSummary {
+                count: counts.get(&thread.id).copied().unwrap_or(0),
+                id: thread.id,
+                subject: thread.subject,
+                participants: thread.participants,
+                updated: thread.updated,
+                status: thread.status,
+            })
+            .collect();
+        sort_thread_summaries(&mut summaries);
+        Ok(summaries)
+    }
+
+    /// One thread of a project and its messages, oldest first. Read-only:
+    /// no cursor is consulted or moved.
+    async fn load_thread_detail(
+        &self,
+        db: &Surreal<Any>,
+        caller: &Caller<'_>,
+        id: &str,
+    ) -> Result<ThreadDetail, Refusal> {
+        let sql = format!(
+            "SELECT {THREAD_COLUMNS} FROM thread:{id} WHERE project = $project"
+        );
+        let vars = json!({ "project": caller.project });
+        let thread = match select_client(db, &sql, vars).await?.into_iter().next() {
+            Some(row) => from_row::<Thread>(row)?,
+            None => return Err(hidden("thread", id).into()),
+        };
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM message WHERE project = $project AND thread = $thread ORDER BY created ASC"
+        );
+        let vars = json!({ "project": thread.project, "thread": thread.id });
+        let messages = select_client(db, &sql, vars)
+            .await?
+            .into_iter()
+            .map(from_row)
+            .collect::<Result<Vec<Message>, MailError>>()?;
+        Ok(ThreadDetail { thread, messages })
+    }
+
     /// One attempt at moving the cursor. A concurrent first read can win
     /// the cursor's unique index, so the caller retries.
     async fn move_cursor(
@@ -673,6 +748,42 @@ impl MailRepo for SurrealMail {
                 .await;
             match result {
                 Ok(inbox) => Ok(inbox),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn list_threads<'a>(
+        &'a self,
+        caller: Caller<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ThreadSummary>, MailError>> {
+        Box::pin(async move {
+            check_name(caller.name, "the caller")?;
+            let result = self
+                .read(|db| async move { self.load_threads(&db, &caller).await })
+                .await;
+            match result {
+                Ok(threads) => Ok(threads),
+                Err(error) => Err(self.refused(error).await),
+            }
+        })
+    }
+
+    fn thread_detail<'a>(
+        &'a self,
+        caller: Caller<'a>,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<ThreadDetail, MailError>> {
+        Box::pin(async move {
+            check_thread_id(id)?;
+            check_name(caller.name, "the caller")?;
+            let result = self
+                .read(|db| async move {
+                    self.load_thread_detail(&db, &caller, id).await
+                })
+                .await;
+            match result {
+                Ok(detail) => Ok(detail),
                 Err(error) => Err(self.refused(error).await),
             }
         })

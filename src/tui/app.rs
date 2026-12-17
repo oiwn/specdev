@@ -9,13 +9,13 @@
 //! `Model::component_mut`.
 //!
 //! The two panes are always mounted and hold the focus between them. A popup
-//! (composer, confirm, help, themes, palette, stats) is mounted when it opens and
+//! (composer, confirm, help, legend, themes, palette, stats) is mounted when it opens and
 //! unmounted when it closes, which hands the focus back to the pane it
 //! covered; the pane keeps its focused look meanwhile (`AlwaysActive`, set by
 //! `draw`). The model never reads a popup's state: a popup reports by message
-//! (`Submit`, `Cancel`, `Discard`, `Confirmed`, `CloseHelp`, `KeepTheme`,
-//! `CancelTheme`, `ClosePalette`, `CloseStats`, `ShowThemes`, `ShowStats`,
-//! `QuitNow`) and
+//! (`Submit`, `Cancel`, `Discard`, `Confirmed`, `CloseHelp`, `CloseLegend`,
+//! `KeepTheme`, `CancelTheme`, `ClosePalette`, `CloseStats`, `ShowThemes`,
+//! `ShowStats`, `QuitNow`) and
 //! the model closes it. What a popup shows is pushed through attributes
 //! before it gets the focus, built by the popup itself
 //! (`ComposerPane::attributes`, `ConfirmPopup::attributes`):
@@ -26,6 +26,7 @@
 //! - `Confirm`: `Title` (" quit ", " delete remark ", " approve draft ", or
 //!   " delete task ") and `Text` (the question).
 //! - `Help`: nothing.
+//! - `Legend`: nothing; it takes the theme in use when it opens.
 //! - `Themes`: nothing; it starts on the theme already in use.
 //! - `Palette`: nothing; its static table fills it.
 //! - `Stats`: nothing; the model hands the collected snapshot to its
@@ -40,11 +41,13 @@
 #[path = "store_worker.rs"]
 mod store_worker;
 
+use std::collections::HashMap;
 use std::io::{BufWriter, Stdout};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use specdev_api::routes::{MessageKind, ThreadDetail, ThreadSummary};
 use specdev_api::task::Status;
 use tuirealm::application::Application;
 use tuirealm::component::AppComponent;
@@ -69,7 +72,8 @@ use super::composer::ComposerPane;
 use super::confirm::ConfirmPopup;
 use super::doc::{Doc, FileKind, remark_text};
 use super::files::FilesPane;
-use super::help::HelpPopup;
+use super::help::{HelpPopup, LegendPopup};
+use super::mail::{MailPane, describe_error};
 use super::palette::CommandPalette;
 use super::picker::ThemePicker;
 use super::stats::ProjectStats;
@@ -85,11 +89,18 @@ use crate::lock::{ProjectLock, write_atomic};
 use crate::md::DocKind;
 use crate::service::Client;
 use crate::task::cache::{Cache, TaskClient};
+#[cfg(test)]
+pub(crate) use store_worker::MailClient;
 pub(crate) use store_worker::StoredView;
 use store_worker::{OpenRefresh, Request, Response, StoreWorker};
 
+/// The caller name the TUI sends on its read-only mail requests.
+pub(crate) const MAIL_AGENT: &str = "tui";
+
 /// Stored tasks refresh on the reload tick, never in a tight loop.
 const TASK_REFRESH: Duration = Duration::from_secs(10);
+/// The mail screen polls the thread list about this often while the TUI runs.
+const MAIL_POLL: Duration = Duration::from_secs(5);
 /// The worker can wait for a silent server without freezing key handling.
 const TASK_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a confirmed stored write says `saved` in the status bar.
@@ -114,12 +125,21 @@ fn save_settings(settings: &Settings) -> Result<(), Error> {
 pub enum Id {
     Files,
     View,
+    Mail,
     Composer,
     Help,
+    Legend,
     Themes,
     Palette,
     Stats,
     Confirm,
+}
+
+/// The whole screen: the work screen (files and view) or the mail screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Work,
+    Mail,
 }
 
 /// What a component asks the model to do. Workers may append variants
@@ -154,14 +174,21 @@ pub enum Msg {
     Cancel(String),
     /// The confirm popup's answer.
     Confirmed(bool),
+    /// `b`: hide or show the files pane; hiding moves the focus to the view.
+    ToggleFiles,
     ShowHelp,
     CloseHelp,
+    /// `L`: show the legend of the task icons.
+    ShowLegend,
+    CloseLegend,
     /// `q`/Esc at the top: quit (confirm if configured).
     Quit,
     /// Show this text in the notice bar.
     Notice(String),
-    /// Tab: the other pane, open document or not.
-    SwitchPane,
+    /// Tab or Shift-Tab: switch between the work and mail screens.
+    SwitchScreen,
+    /// The mail screen's selected thread changed: load its messages.
+    MailSelect,
     /// `r`/`s` from either pane: the files pane takes the focus and its
     /// cursor goes to the first file of the group.
     JumpTo(Group),
@@ -241,9 +268,25 @@ pub struct Model {
     pub notice: String,
     pub confirm_delete: bool,
     pub confirm_quit: bool,
+    /// `[tui] files_width`: the files pane's fixed width before clamping.
+    files_width: u16,
+    /// `[tui] gutter`: the view's source-line gutter.
+    gutter: bool,
+    /// `b`: the files pane is hidden and the view takes the whole width.
+    files_hidden: bool,
     pub quit: bool,
     /// The pane that has the focus, or had it before a popup opened.
     pane: Id,
+    /// The screen on display; each keeps its own cursor and scroll.
+    screen: Screen,
+    /// Last mail list poll; `None` means the first poll is still due.
+    last_mail_poll: Option<Instant>,
+    /// The last mail poll failed: the mail screen shows `stale`.
+    mail_stale: bool,
+    /// Whether the first thread list has been adopted (no notices for it).
+    mail_initialized: bool,
+    /// Message counts from the last mail poll, in memory only.
+    mail_counts: HashMap<String, usize>,
     /// What the open composer is aimed at; `None` while none is open.
     target: Option<Target>,
     /// Comment text kept across composer closes, keyed by the target span.
@@ -306,7 +349,7 @@ impl Model {
         client: C,
     ) -> Result<Self, Error>
     where
-        C: crate::task::cache::StoreClient + Send + 'static,
+        C: crate::task::cache::StoreClient + MailClient + Send + 'static,
     {
         let config = Config::load(root)?;
         let cache = browser.cache().cloned().unwrap_or_else(|| {
@@ -331,6 +374,7 @@ impl Model {
         let (settings, warning) = user_settings();
         let theme =
             Theme::resolve(&themes::palette(&palette_overrides, &settings.theme))?;
+        let project_slug = crate::calllog::project(root).id;
         let mut model = Self {
             app: Self::application(&theme),
             root: root.to_path_buf(),
@@ -342,8 +386,16 @@ impl Model {
             notice: warning.unwrap_or_default(),
             confirm_delete: config.tui.confirm_delete,
             confirm_quit: config.tui.confirm_quit,
+            files_width: config.tui.files_width,
+            gutter: config.tui.gutter,
+            files_hidden: false,
             quit: false,
             pane: Id::Files,
+            screen: Screen::Work,
+            last_mail_poll: None,
+            mail_stale: false,
+            mail_initialized: false,
+            mail_counts: HashMap::new(),
             target: None,
             draft: None,
             pending: None,
@@ -355,7 +407,11 @@ impl Model {
             events_fetched: None,
             store_result: None,
         };
+        if let Some(mail) = model.mail_view_mut() {
+            mail.set_project_slug(project_slug);
+        }
         // The first file is visible without a keypress, like every later move.
+        model.apply_layout();
         model.sync_files();
         Ok(model)
     }
@@ -364,6 +420,21 @@ impl Model {
     /// `[tui.palette]` overrides first, then that theme, then the default.
     pub fn palette_for(&self, theme: &str) -> Palette {
         themes::palette(&self.palette_overrides, theme)
+    }
+
+    /// Hand the layout config to the mounted panes.
+    fn apply_layout(&mut self) {
+        let files_width = self.files_width;
+        if let Some(files) = self.files_mut() {
+            files.set_files_width(files_width);
+        }
+        let gutter = self.gutter;
+        if let Some(view) = self.view_mut() {
+            view.set_gutter(gutter);
+        }
+        if let Some(task) = self.task_view_mut() {
+            task.set_gutter(gutter);
+        }
     }
 
     /// Resolve `name` and hand it to every mounted pane and the status bar,
@@ -384,7 +455,10 @@ impl Model {
             view.set_theme(theme.clone());
         }
         if let Some(task) = self.task_view_mut() {
-            task.set_theme(theme);
+            task.set_theme(theme.clone());
+        }
+        if let Some(mail) = self.mail_view_mut() {
+            mail.set_theme(theme);
         }
     }
 
@@ -397,6 +471,8 @@ impl Model {
             .expect("a fresh view has no files pane yet");
         app.mount(Id::View, Box::new(DocView::new(theme.clone())), vec![])
             .expect("a fresh view has no document view yet");
+        app.mount(Id::Mail, Box::new(MailPane::new(theme.clone())), vec![])
+            .expect("a fresh view has no mail screen yet");
         app.active(&Id::Files).expect("the files pane is mounted");
         app
     }
@@ -442,6 +518,11 @@ impl Model {
                 self.open_popup(Id::Help, Box::new(HelpPopup::default()), []);
             }
             Msg::CloseHelp => self.close_popup(Id::Help),
+            Msg::ShowLegend => {
+                let legend = LegendPopup::new(self.theme.clone());
+                self.open_popup(Id::Legend, Box::new(legend), []);
+            }
+            Msg::CloseLegend => self.close_popup(Id::Legend),
             Msg::ShowPalette => {
                 let palette = CommandPalette::new(self.theme.clone());
                 self.open_popup(Id::Palette, Box::new(palette), []);
@@ -492,10 +573,8 @@ impl Model {
                 }
             }
             Msg::FocusFiles => self.focus_pane(Id::Files),
-            Msg::SwitchPane => self.focus_pane(match self.pane {
-                Id::View => Id::Files,
-                _ => Id::View,
-            }),
+            Msg::SwitchScreen => self.switch_screen(),
+            Msg::MailSelect => self.queue_mail_selected(),
             Msg::JumpTo(group) => {
                 self.focus_pane(Id::Files);
                 let msg = self.files_mut().and_then(|files| files.jump_to(group));
@@ -523,6 +602,12 @@ impl Model {
             Msg::Cancel(text) => self.cancel_compose(&text),
             Msg::Delete { block, item } => self.start_delete(block, item),
             Msg::Confirmed(yes) => self.confirmed(yes),
+            Msg::ToggleFiles => {
+                self.files_hidden = !self.files_hidden;
+                if self.files_hidden && self.pane == Id::Files {
+                    self.focus_pane(Id::View);
+                }
+            }
             Msg::TickCursor => self.tick_cursor(),
             Msg::ApproveTask => self.start_approve(),
             Msg::DeleteTask => self.start_delete_task(),
@@ -537,12 +622,6 @@ impl Model {
         let [main, notice_area] =
             Layout::vertical([Constraint::Min(4), Constraint::Length(1)])
                 .areas(area);
-        let files_width = self.files().map_or(18, |files| files.width(main.width));
-        let [files_area, view_area] = Layout::horizontal([
-            Constraint::Length(files_width),
-            Constraint::Min(20),
-        ])
-        .areas(main);
         // A popup covers a pane without taking its look: the pane it opened
         // over keeps the frame and the cursor of the focused pane.
         let covered = self.app.focus().is_some_and(|id| {
@@ -551,26 +630,50 @@ impl Model {
                 Id::Composer
                     | Id::Confirm
                     | Id::Help
+                    | Id::Legend
                     | Id::Themes
                     | Id::Palette
                     | Id::Stats
             )
         });
-        for pane in [Id::Files, Id::View] {
+        for pane in [Id::Files, Id::View, Id::Mail] {
+            let shown = match self.screen {
+                Screen::Work => pane == self.pane && pane != Id::Mail,
+                Screen::Mail => pane == Id::Mail,
+            };
             let _ = self.app.attr(
                 &pane,
                 Attribute::AlwaysActive,
-                AttrValue::Flag(covered && pane == self.pane),
+                AttrValue::Flag(covered && shown),
             );
         }
-        let item_mode = self.pane == Id::View && self.view_in_item_mode();
-        self.app.view(&Id::Files, frame, files_area);
-        self.app.view(&Id::View, frame, view_area);
+        let item_mode = self.screen == Screen::Work
+            && self.pane == Id::View
+            && self.view_in_item_mode();
+        if self.screen == Screen::Mail {
+            self.app.view(&Id::Mail, frame, main);
+        } else if self.files_hidden {
+            self.app.view(&Id::View, frame, main);
+        } else {
+            let files_width = self
+                .files()
+                .map_or(crate::config::FILES_WIDTH_DEFAULT, |files| {
+                    files.width(main.width)
+                });
+            let [files_area, view_area] = Layout::horizontal([
+                Constraint::Length(files_width),
+                Constraint::Min(0),
+            ])
+            .areas(main);
+            self.app.view(&Id::Files, frame, files_area);
+            self.app.view(&Id::View, frame, view_area);
+        }
         self.draw_notice(frame, notice_area, item_mode);
         for id in [
             Id::Composer,
             Id::Confirm,
             Id::Help,
+            Id::Legend,
             Id::Themes,
             Id::Palette,
             Id::Stats,
@@ -586,12 +689,14 @@ impl Model {
     fn draw_notice(&self, frame: &mut Frame, area: Rect, item_mode: bool) {
         let theme = &self.theme;
         let stored = self.stored_task_open();
+        let mail_hint = self.mail_view().map_or("", MailPane::hint);
         let hint = match (&self.target, &self.pending) {
             (Some(target), _) if target.edit.is_some() => {
                 "Enter save · Esc keeps the draft"
             }
             (Some(_), _) => "Enter add · Esc keeps the draft",
             (None, Some(pending)) => ConfirmPopup::bar(pending).1,
+            (None, None) if self.screen == Screen::Mail => mail_hint,
             (None, None) if item_mode && stored => {
                 "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a approve · ← or Esc leave list · q quit"
             }
@@ -622,37 +727,45 @@ impl Model {
             .as_ref()
             .filter(|(at, _)| at.elapsed() < STORE_RESULT)
             .map(|(_, message)| message.as_str());
-        let notice = if !self.notice.is_empty() {
-            self.notice.as_str()
-        } else if !self.store_error.is_empty() {
-            self.store_error.as_str()
-        } else {
-            saved.unwrap_or_default()
+        let notice = match (self.notice.is_empty(), self.store_error.is_empty()) {
+            (false, false) => format!("{} · {}", self.store_error, self.notice),
+            (false, true) => self.notice.clone(),
+            (true, false) => self.store_error.clone(),
+            (true, true) => saved.unwrap_or_default().to_string(),
         };
         let pending = self.store.pending_count();
-        let offline = stored && self.browser.tasks_stale();
-        let mut spans = Vec::new();
+        let offline = match self.screen {
+            Screen::Work => stored && self.browser.tasks_stale(),
+            Screen::Mail => self.mail_stale,
+        };
+        let screen = match self.screen {
+            Screen::Work => "work · Tab: mail",
+            Screen::Mail => "mail · Tab: work",
+        };
+        let mut rest = Vec::new();
         if pending > 0 || offline {
             let status = match (pending, offline) {
                 (0, true) => "stale".to_string(),
                 (count, true) => format!("saving {count}… · stale"),
                 (_, false) => format!("saving {pending}…"),
             };
-            spans.push(Span::styled(status, theme.heading));
+            rest.push(Span::styled(status, theme.heading));
         } else if let Some(saved) = saved
-            && saved != notice
+            && saved != notice.as_str()
         {
-            spans.push(Span::styled(saved, theme.heading));
+            rest.push(Span::styled(saved, theme.heading));
         }
         if !notice.is_empty() {
-            if !spans.is_empty() {
-                spans.push(Span::raw(" · "));
+            if !rest.is_empty() {
+                rest.push(Span::raw(" · "));
             }
-            spans.push(Span::styled(notice, theme.heading));
+            rest.push(Span::styled(notice.as_str(), theme.heading));
         }
-        if spans.is_empty() {
+        let mut spans = vec![Span::styled(format!("{screen} · "), theme.muted)];
+        if rest.is_empty() {
             spans.push(Span::styled(hint, theme.muted));
         } else {
+            spans.extend(rest);
             spans.push(Span::styled(format!("  — {hint}"), theme.muted));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -682,6 +795,14 @@ impl Model {
 
     pub fn view(&self) -> Option<&DocView> {
         self.component(Id::View)
+    }
+
+    pub fn mail_view(&self) -> Option<&MailPane> {
+        self.component(Id::Mail)
+    }
+
+    fn mail_view_mut(&mut self) -> Option<&mut MailPane> {
+        self.component_mut(Id::Mail)
     }
 
     pub(crate) fn task_view(&self) -> Option<&StoredTaskView> {
@@ -728,6 +849,11 @@ impl Model {
     #[cfg(test)]
     pub(crate) fn store_error(&self) -> &str {
         &self.store_error
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_mail_poll(&mut self) {
+        self.last_mail_poll = None;
     }
 
     #[cfg(test)]
@@ -880,9 +1006,184 @@ impl Model {
     }
 
     /// Give the focus to a pane. Panes are always mounted, so this cannot miss.
+    /// Focusing the files pane shows it again if `b` hid it.
     fn focus_pane(&mut self, id: Id) {
+        if id == Id::Files {
+            self.files_hidden = false;
+        }
         self.pane = id;
         let _ = self.app.active(&id);
+    }
+
+    /// Tab / Shift-Tab: switch between the work screen and the mail screen.
+    /// Each screen keeps its own cursor, scroll, and folds because both stay
+    /// mounted; the work screen returns to the pane it had.
+    fn switch_screen(&mut self) {
+        self.screen = match self.screen {
+            Screen::Work => Screen::Mail,
+            Screen::Mail => Screen::Work,
+        };
+        match self.screen {
+            Screen::Work => self.focus_pane(self.pane),
+            Screen::Mail => {
+                let _ = self.app.active(&Id::Mail);
+            }
+        }
+    }
+
+    fn queue_mail_selected(&mut self) {
+        let Some(id) = self
+            .mail_view()
+            .and_then(MailPane::cursor_thread_id)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let _ = self.store.send(Request::MailThread {
+            id,
+            watch: false,
+            from_count: 0,
+        });
+    }
+
+    fn mail_poll_due(&self) -> bool {
+        self.last_mail_poll
+            .is_none_or(|at| at.elapsed() >= MAIL_POLL)
+    }
+
+    fn queue_mail_list(&mut self) -> bool {
+        if !self.mail_poll_due() || self.store.mail_listing() {
+            return false;
+        }
+        self.last_mail_poll = Some(Instant::now());
+        match self.store.send(Request::MailList) {
+            Ok(_) => false,
+            Err(message) => self.mail_failed(&message),
+        }
+    }
+
+    /// Record a failed mail poll: the pane and the notice bar say why in
+    /// plain words, and `stale` keeps the last threads.
+    fn mail_failed(&mut self, message: &str) -> bool {
+        let text = format!("mail: {}", describe_error(message));
+        let changed = self.notice != text || !self.mail_stale;
+        self.mail_stale = true;
+        self.notice = text.clone();
+        if let Some(mail) = self.mail_view_mut() {
+            mail.set_stale(true);
+            mail.set_error(Some(text));
+        }
+        changed || self.screen == Screen::Mail
+    }
+
+    fn clear_mail_error(&mut self) {
+        let shown = self
+            .mail_view()
+            .and_then(MailPane::error)
+            .map(str::to_string);
+        if let Some(error) = shown
+            && self.notice == error
+        {
+            self.notice.clear();
+        }
+        if let Some(mail) = self.mail_view_mut() {
+            mail.set_error(None);
+        }
+    }
+
+    /// Adopt one thread-list poll: compare counts with the last poll, queue a
+    /// detail fetch for threads that grew, and push the shown list.
+    fn adopt_mail_list(
+        &mut self,
+        result: Result<Vec<ThreadSummary>, String>,
+    ) -> bool {
+        let threads = match result {
+            Ok(threads) => threads,
+            Err(message) => return self.mail_failed(&message),
+        };
+        let initialized = self.mail_initialized;
+        let mut watches = Vec::new();
+        if initialized {
+            for summary in &threads {
+                match self.mail_counts.get(&summary.id) {
+                    Some(&previous) if summary.count > previous => {
+                        watches.push((summary.id.clone(), previous));
+                    }
+                    None => watches.push((summary.id.clone(), 0)),
+                    _ => {}
+                }
+            }
+        }
+        self.mail_counts = threads
+            .iter()
+            .map(|summary| (summary.id.clone(), summary.count))
+            .collect();
+        self.mail_initialized = true;
+        self.mail_stale = false;
+        self.clear_mail_error();
+        if let Some(mail) = self.mail_view_mut() {
+            mail.set_stale(false);
+        }
+        let msg = self
+            .mail_view_mut()
+            .and_then(|mail| mail.set_threads(threads));
+        self.apply(msg);
+        for (id, from_count) in watches {
+            let _ = self.store.send(Request::MailThread {
+                id,
+                watch: true,
+                from_count,
+            });
+        }
+        self.screen == Screen::Mail
+    }
+
+    /// Adopt one fetched thread. A watched fetch reports the new report or
+    /// question in the status-bar notice; the detail is shown only if it is
+    /// still the selected thread.
+    fn adopt_mail_thread(
+        &mut self,
+        id: String,
+        watch: bool,
+        from_count: usize,
+        result: Result<ThreadDetail, String>,
+    ) -> bool {
+        let detail = match result {
+            Ok(detail) => detail,
+            Err(message) => return self.mail_failed(&message),
+        };
+        self.clear_mail_error();
+        let mut changed = false;
+        if watch {
+            let subject = detail.thread.subject.clone();
+            let mut notice = None;
+            if detail.messages.len() > from_count {
+                for message in &detail.messages[from_count..] {
+                    if matches!(
+                        message.kind,
+                        MessageKind::Report | MessageKind::Question
+                    ) {
+                        notice = Some(format!(
+                            "mail: {} from {}: {}",
+                            message.kind.as_str(),
+                            message.from,
+                            subject
+                        ));
+                    }
+                }
+            }
+            if let Some(text) = notice {
+                self.notice = text;
+                changed = true;
+            }
+        }
+        if let Some(mail) = self.mail_view_mut()
+            && mail.receive_detail(&id, detail)
+            && self.screen == Screen::Mail
+        {
+            changed = true;
+        }
+        changed
     }
 
     /// Mount a fresh popup with what it shows, and give it the focus.
@@ -951,6 +1252,10 @@ impl Model {
             Box::new(DocView::new(self.theme.clone())),
             vec![],
         );
+        let gutter = self.gutter;
+        if let Some(view) = self.view_mut() {
+            view.set_gutter(gutter);
+        }
         if self.pane == Id::View {
             let _ = self.app.active(&Id::View);
         }
@@ -1011,6 +1316,10 @@ impl Model {
                 Box::new(StoredTaskView::new(self.theme.clone())),
                 vec![],
             );
+            let gutter = self.gutter;
+            if let Some(view) = self.task_view_mut() {
+                view.set_gutter(gutter);
+            }
             if self.pane == Id::View {
                 let _ = self.app.active(&Id::View);
             }
@@ -1688,6 +1997,9 @@ impl Model {
                 None => self.queue_task_refresh(),
             };
         }
+        if self.mail_poll_due() && !self.store.mail_listing() {
+            changed |= self.queue_mail_list();
+        }
         changed
     }
 
@@ -1749,6 +2061,23 @@ impl Model {
             changed = true;
         }
         while let Some(response) = self.store.poll() {
+            let response = match response {
+                Response::MailList { result } => {
+                    changed |= self.adopt_mail_list(result);
+                    continue;
+                }
+                Response::MailThread {
+                    id,
+                    watch,
+                    from_count,
+                    result,
+                } => {
+                    changed |=
+                        self.adopt_mail_thread(id, watch, from_count, result);
+                    continue;
+                }
+                response => response,
+            };
             changed = true;
             match response {
                 Response::Refreshed {
@@ -1843,6 +2172,9 @@ impl Model {
                         self.store_error = message;
                     }
                     self.rebuild_stored_prediction();
+                }
+                Response::MailList { .. } | Response::MailThread { .. } => {
+                    unreachable!("mail responses are handled before the match")
                 }
             }
         }
@@ -2050,6 +2382,7 @@ impl Model {
     pub fn event_loop(&mut self, terminal: &mut Term) -> Result<(), Error> {
         let mut dirty = true;
         self.queue_task_refresh();
+        self.queue_mail_list();
         loop {
             if dirty {
                 draw_frame(terminal, |f| self.draw(f))?;
@@ -2222,14 +2555,24 @@ mod tests {
     use tuirealm::state::{State, StateValue};
 
     /// The notice bar's hints, one per state of the panes.
-    const FILES_HINT: &str =
-        "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
-    const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit";
-    const ITEM_HINT: &str = "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit";
+    const WORK_PREFIX: &str = "work · Tab: mail · ";
+    const FILES_HINT: &str = "work · Tab: mail · ↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
+    const BLOCK_HINT: &str = "work · Tab: mail · ↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit";
+    const ITEM_HINT: &str = "work · Tab: mail · ↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit";
+
+    /// A hint without the screen label in front of it.
+    fn hint(text: &str) -> &str {
+        text.strip_prefix(WORK_PREFIX).unwrap_or(text)
+    }
+
+    /// What a notice bar with a notice and a hint shows.
+    fn notice_bar(notice: &str, hint_text: &str) -> String {
+        format!("{WORK_PREFIX}{notice}  — {}", hint(hint_text))
+    }
 
     /// Wide enough for every hint behind a notice, tall enough for a page.
-    const WIDTH: u16 = 200;
-    /// Tall enough for a page, and for the help box (24 rows) to leave the
+    const WIDTH: u16 = 240;
+    /// Tall enough for a page, and for the help box (29 rows) to leave the
     /// notice bar visible.
     const HEIGHT: u16 = 30;
     /// Rows visible in each pane: the screen minus the notice bar and the
@@ -2481,6 +2824,7 @@ mod tests {
         for popup in [
             Id::Composer,
             Id::Help,
+            Id::Legend,
             Id::Themes,
             Id::Palette,
             Id::Stats,
@@ -2498,7 +2842,7 @@ mod tests {
     }
 
     #[test]
-    fn arrows_and_tab_walk_between_the_panes() {
+    fn arrows_walk_between_the_panes() {
         let (_project, mut model) = on("para\n\n- one\n");
         key(&mut model, KeyCode::Left);
         assert_eq!(
@@ -2517,13 +2861,9 @@ mod tests {
             key(&mut model, KeyCode::Left);
             assert_eq!(focus(&model), Some(Id::Files), "← in the view goes back");
         }
-        key(&mut model, KeyCode::Tab);
-        assert_eq!(focus(&model), Some(Id::View));
-        key(&mut model, KeyCode::Tab);
-        assert_eq!(focus(&model), Some(Id::Files));
 
-        // A file that cannot be read opens nothing: → has nowhere to go,
-        // while Tab still switches, onto an empty view.
+        // A file that cannot be read opens nothing: → has nowhere to go;
+        // Esc on the files pane asks to quit.
         let project = Project::new(&[]);
         std::fs::write(project.path("specs/bad.md"), [0xff, 0xfe]).unwrap();
         let mut model = model_on(&project);
@@ -2535,10 +2875,6 @@ mod tests {
         );
         key(&mut model, KeyCode::Right);
         assert_eq!(focus(&model), Some(Id::Files));
-        key(&mut model, KeyCode::Tab);
-        assert_eq!(focus(&model), Some(Id::View));
-        assert!(screen(&mut model).contains("select a file in the files pane"));
-        // Esc on the empty view has nowhere left to go but the quit prompt.
         key(&mut model, KeyCode::Esc);
         assert_eq!(focus(&model), Some(Id::Confirm));
     }
@@ -2556,7 +2892,7 @@ mod tests {
         key(&mut model, KeyCode::Char('s'));
         assert_eq!(pointed(&mut model), "ctx");
         // From the view: the jump lands back in the files pane.
-        key(&mut model, KeyCode::Tab);
+        key(&mut model, KeyCode::Right);
         assert_eq!(bar(&mut model), BLOCK_HINT);
         key(&mut model, KeyCode::Char('r'));
         assert_eq!(pointed(&mut model), "alpha");
@@ -2577,7 +2913,7 @@ mod tests {
         // No such group: a notice, and the cursor keeps its file.
         let (_project, mut model) = on("para\n");
         key(&mut model, KeyCode::Char('r'));
-        assert_eq!(bar(&mut model), format!("no tracks files  — {FILES_HINT}"));
+        assert_eq!(bar(&mut model), notice_bar("no tracks files", FILES_HINT));
         assert_eq!(pointed(&mut model), "ctx");
     }
 
@@ -2587,22 +2923,22 @@ mod tests {
         key(&mut model, KeyCode::Right);
         key(&mut model, KeyCode::Char('>'));
         assert_eq!(bar(&mut model), ITEM_HINT);
-        // The item cursor outlives a pane switch: Esc in the files pane
-        // only leaves the list.
-        key(&mut model, KeyCode::Tab);
+        // The first Esc leaves the list, the second goes back to files, and
+        // only the third asks.
         key(&mut model, KeyCode::Esc);
         assert!(!model.view().unwrap().in_item_mode());
         assert!(!model.app.mounted(&Id::Confirm));
-        assert_eq!(focus(&model), Some(Id::Files));
-        // In the view, Esc goes back to the files; only there does it ask.
-        key(&mut model, KeyCode::Tab);
+        assert_eq!(focus(&model), Some(Id::View));
         assert_eq!(bar(&mut model), BLOCK_HINT);
         key(&mut model, KeyCode::Esc);
         assert_eq!(focus(&model), Some(Id::Files));
         assert!(!model.app.mounted(&Id::Confirm));
         key(&mut model, KeyCode::Esc);
         assert_eq!(focus(&model), Some(Id::Confirm));
-        assert_eq!(bar(&mut model), "quit? y / n  — y quit · n or Esc stays");
+        assert_eq!(
+            bar(&mut model),
+            "work · Tab: mail · quit? y / n  — y quit · n or Esc stays"
+        );
         // While the box is open only its keys count.
         key(&mut model, KeyCode::Char('j'));
         assert_eq!(focus(&model), Some(Id::Confirm));
@@ -2665,7 +3001,10 @@ mod tests {
         assert!(text.contains("┏ comment "), "{text}");
         assert!(text.contains("│ para one"), "the quote: {text}");
         assert_eq!(typed(&mut model), "");
-        assert_eq!(bar(&mut model), "Enter add · Esc keeps the draft");
+        assert_eq!(
+            bar(&mut model),
+            "work · Tab: mail · Enter add · Esc keeps the draft"
+        );
         type_text(&mut model, "check this");
         assert_eq!(typed(&mut model), "check this");
         // Esc closes the composer and writes nothing.
@@ -2675,7 +3014,7 @@ mod tests {
         assert_eq!(project.read("specs/ctx.md"), "para one\n\npara two\n");
         assert_eq!(
             bar(&mut model),
-            format!("comment kept as draft — c reopens it  — {BLOCK_HINT}")
+            notice_bar("comment kept as draft — c reopens it", BLOCK_HINT)
         );
         // Away and back: `c` on the same block restores the text.
         key(&mut model, KeyCode::Down);
@@ -2691,10 +3030,7 @@ mod tests {
         key(&mut model, KeyCode::Enter);
         assert!(!model.app.mounted(&Id::Composer));
         assert_eq!(focus(&model), Some(Id::View));
-        assert_eq!(
-            bar(&mut model),
-            format!("comment cancelled  — {BLOCK_HINT}")
-        );
+        assert_eq!(bar(&mut model), notice_bar("comment cancelled", BLOCK_HINT));
         assert_eq!(project.read("specs/ctx.md"), "para one\n\npara two\n");
         key(&mut model, KeyCode::Up);
         key(&mut model, KeyCode::Char('c'));
@@ -2710,7 +3046,7 @@ mod tests {
         assert_eq!(focus(&model), Some(Id::View));
         assert_eq!(
             bar(&mut model),
-            format!("remark added: note  — {BLOCK_HINT}")
+            notice_bar("remark added: note", BLOCK_HINT)
         );
         assert_eq!(framed(&mut model), "para one", "the cursor keeps its block");
 
@@ -2724,7 +3060,7 @@ mod tests {
         assert!(!model.app.mounted(&Id::Composer));
         assert_eq!(
             bar(&mut model),
-            format!("frontmatter is specdev-owned  — {BLOCK_HINT}")
+            notice_bar("frontmatter is specdev-owned", BLOCK_HINT)
         );
     }
 
@@ -2736,7 +3072,10 @@ mod tests {
         assert_eq!(focus(&model), Some(Id::Composer));
         assert!(screen(&mut model).contains("┏ edit remark "));
         assert_eq!(typed(&mut model), "old note");
-        assert_eq!(bar(&mut model), "Enter save · Esc keeps the draft");
+        assert_eq!(
+            bar(&mut model),
+            "work · Tab: mail · Enter save · Esc keeps the draft"
+        );
         type_text(&mut model, " plus");
         key(&mut model, KeyCode::Enter);
         assert_eq!(
@@ -2745,7 +3084,7 @@ mod tests {
         );
         assert_eq!(
             bar(&mut model),
-            format!("remark updated: old note plus  — {BLOCK_HINT}")
+            notice_bar("remark updated: old note plus", BLOCK_HINT)
         );
         assert_eq!(framed(&mut model), "para");
         // On the remark block itself, Enter edits it, quoting the block above.
@@ -2790,7 +3129,7 @@ mod tests {
         assert!(screen(&mut model).contains("╭ delete remark "));
         assert_eq!(
             bar(&mut model),
-            "delete \"^^^ second\"?  — y delete · n or Esc keeps it"
+            notice_bar("delete \"^^^ second\"?", "y delete · n or Esc keeps it")
         );
         // While the box is open only its keys count: the cursor under it
         // stays put, framed as it was.
@@ -2798,16 +3137,16 @@ mod tests {
         key(&mut model, KeyCode::Char('j'));
         assert!(model.app.mounted(&Id::Confirm));
         key(&mut model, KeyCode::Char('n'));
-        assert_eq!(bar(&mut model), format!("kept  — {ITEM_HINT}"));
+        assert_eq!(bar(&mut model), notice_bar("kept", ITEM_HINT));
         key(&mut model, KeyCode::Char('d'));
         key(&mut model, KeyCode::Esc);
-        assert_eq!(bar(&mut model), format!("kept  — {ITEM_HINT}"));
+        assert_eq!(bar(&mut model), notice_bar("kept", ITEM_HINT));
         assert_eq!(project.read("specs/ctx.md"), original);
         // `y` deletes the last remark; again, the next one.
         key(&mut model, KeyCode::Char('d'));
         key(&mut model, KeyCode::Char('y'));
         assert_eq!(project.read("specs/ctx.md"), "- one\n  ^^^ first\n- two\n");
-        assert_eq!(bar(&mut model), format!("remark deleted  — {ITEM_HINT}"));
+        assert_eq!(bar(&mut model), notice_bar("remark deleted", ITEM_HINT));
         assert_eq!(framed(&mut model), "- one\n^^^ first");
         key(&mut model, KeyCode::Char('d'));
         key(&mut model, KeyCode::Char('y'));
@@ -2816,7 +3155,7 @@ mod tests {
         assert!(!model.app.mounted(&Id::Confirm));
         assert_eq!(
             bar(&mut model),
-            format!("no ^^^ remark here to delete  — {ITEM_HINT}")
+            notice_bar("no ^^^ remark here to delete", ITEM_HINT)
         );
 
         // Off by configuration: deleted at once, with no box.
@@ -2828,7 +3167,7 @@ mod tests {
         key(&mut model, KeyCode::Char('d'));
         assert_eq!(project.read("specs/ctx.md"), "para\n\nnext\n");
         assert!(!model.app.mounted(&Id::Confirm));
-        assert_eq!(bar(&mut model), format!("remark deleted  — {BLOCK_HINT}"));
+        assert_eq!(bar(&mut model), notice_bar("remark deleted", BLOCK_HINT));
 
         // Refused before any prompt: an answered remark stays.
         let answered = "para\n\n^^^ asked\n&&& answered\n\nnext\n";
@@ -2849,7 +3188,7 @@ mod tests {
         assert!(!model.app.mounted(&Id::Confirm));
         assert_eq!(
             bar(&mut model),
-            format!("pick an item with → to delete its remark  — {BLOCK_HINT}")
+            notice_bar("pick an item with → to delete its remark", BLOCK_HINT)
         );
     }
 
@@ -2878,6 +3217,44 @@ mod tests {
         key(&mut model, KeyCode::Esc);
         assert!(!model.app.mounted(&Id::Help));
         assert!(!model.quit);
+        assert!(!model.app.mounted(&Id::Confirm));
+        assert_eq!(focus(&model), Some(Id::View));
+        assert_eq!(framed(&mut model), "- one");
+    }
+
+    #[test]
+    fn the_legend_opens_over_the_panes_and_any_key_closes_it() {
+        let (_project, mut model) = on("para\n\n- one\n");
+        // `L` is the legend; the plain `l` still goes to the view.
+        key(&mut model, KeyCode::Char('L'));
+        assert_eq!(focus(&model), Some(Id::Legend));
+        let text = screen(&mut model);
+        assert!(text.contains("┏ legend "), "{text}");
+        assert!(text.contains("task icons"), "{text}");
+        assert_eq!(
+            bar(&mut model),
+            FILES_HINT,
+            "the pane's hint stays under the box"
+        );
+        // Any key closes it, and does only that.
+        key(&mut model, KeyCode::Char('c'));
+        assert!(!model.app.mounted(&Id::Legend));
+        assert!(!model.app.mounted(&Id::Composer));
+        assert_eq!(focus(&model), Some(Id::Files));
+        assert!(!model.quit);
+        // From the view, in item mode: it closes back onto the same state.
+        key(&mut model, KeyCode::Right);
+        key(&mut model, KeyCode::Down);
+        key(&mut model, KeyCode::Char('>'));
+        key(&mut model, KeyCode::Char('L'));
+        assert_eq!(focus(&model), Some(Id::Legend));
+        assert_eq!(bar(&mut model), ITEM_HINT);
+        key(&mut model, KeyCode::Char('q'));
+        assert!(!model.app.mounted(&Id::Legend));
+        assert!(
+            !model.quit,
+            "`q` on the legend closes it, and quits nothing"
+        );
         assert!(!model.app.mounted(&Id::Confirm));
         assert_eq!(focus(&model), Some(Id::View));
         assert_eq!(framed(&mut model), "- one");
@@ -3013,13 +3390,13 @@ mod tests {
         assert!(model.notice.is_empty(), "{}", model.notice);
 
         // From the view's block mode.
-        key(&mut model, KeyCode::Tab);
+        key(&mut model, KeyCode::Right);
         assert_eq!(focus(&model), Some(Id::View));
         key(&mut model, KeyCode::Char('t'));
         assert_eq!(focus(&model), Some(Id::Files));
 
         // And from item mode.
-        key(&mut model, KeyCode::Tab);
+        key(&mut model, KeyCode::Right);
         key(&mut model, KeyCode::Down);
         key(&mut model, KeyCode::Char('>'));
         assert!(bar(&mut model).contains("↑↓ item"), "{}", bar(&mut model));
@@ -3046,17 +3423,20 @@ mod tests {
         assert_eq!(framed(&mut model), "- one\n- two");
         // Under the quit box, from the files pane: the other way round.
         key(&mut model, KeyCode::Esc);
-        key(&mut model, KeyCode::Tab);
+        key(&mut model, KeyCode::Left);
         key(&mut model, KeyCode::Char('q'));
         let buffer = draw(&mut model);
         assert!(cursors(&model, &buffer).is_empty());
         assert!(rows(&buffer)[0].starts_with("┏ files "));
-        assert_eq!(bar(&mut model), "quit? y / n  — y quit · n or Esc stays");
+        assert_eq!(
+            bar(&mut model),
+            "work · Tab: mail · quit? y / n  — y quit · n or Esc stays"
+        );
         key(&mut model, KeyCode::Char('n'));
-        assert_eq!(bar(&mut model), format!("staying  — {FILES_HINT}"));
+        assert_eq!(bar(&mut model), notice_bar("staying", FILES_HINT));
         // A notice goes in front of the pane's hint.
         model.update(Msg::Notice("something".to_string()));
-        assert_eq!(bar(&mut model), format!("something  — {FILES_HINT}"));
+        assert_eq!(bar(&mut model), notice_bar("something", FILES_HINT));
     }
 
     #[test]
@@ -3098,7 +3478,7 @@ mod tests {
         assert_eq!(focus(&model), Some(Id::View));
         assert_eq!(
             bar(&mut model),
-            format!("file disappeared — closed  — {BLOCK_HINT}")
+            notice_bar("file disappeared — closed", BLOCK_HINT)
         );
     }
 
@@ -3115,7 +3495,10 @@ mod tests {
         model.tick();
         assert!(model.app.mounted(&Id::Composer));
         assert_eq!(focus(&model), Some(Id::Composer));
-        assert_eq!(bar(&mut model), "Enter add · Esc keeps the draft");
+        assert_eq!(
+            bar(&mut model),
+            "work · Tab: mail · Enter add · Esc keeps the draft"
+        );
         // The target's own lines are gone (it merged with the block below):
         // cancelled rather than misplaced. The old app then reports the
         // reload over its own cancellation notice, and so does this one.
@@ -3176,11 +3559,11 @@ mod tests {
     fn the_browser_follows_the_disk_and_view_d_only_deletes_remarks() {
         let (project, mut model) = start(&[("specs/ctx.md", "para\n")]);
         // In the view, `d` targets a remark, not a browser group.
-        key(&mut model, KeyCode::Tab);
+        key(&mut model, KeyCode::Right);
         key(&mut model, KeyCode::Char('d'));
         assert_eq!(
             bar(&mut model),
-            format!("no ^^^ remark here to delete  — {BLOCK_HINT}")
+            notice_bar("no ^^^ remark here to delete", BLOCK_HINT)
         );
         // A file an agent adds is listed on the next look, and the cursor
         // keeps its file.
@@ -3280,6 +3663,7 @@ mod tests {
             KeyCode::Tab,
             XtermKeyModifiers::NONE,
         ))));
-        assert_eq!(focus(&model), Some(Id::View));
+        assert_eq!(focus(&model), Some(Id::Mail));
+        assert!(bar(&mut model).contains("mail · Tab: work"));
     }
 }

@@ -5,6 +5,8 @@ mod config;
 mod down;
 mod progress;
 mod status;
+#[cfg(test)]
+mod test_herdr;
 mod up;
 
 use std::path::Path;
@@ -28,7 +30,7 @@ pub enum WsCommands {
         #[arg(long)]
         no_attach: bool,
     },
-    /// Close the workspace: every pane and its processes, agents included
+    /// Stop the crew, close the workspace, and quit herdr when it holds nothing else
     Down,
     /// The workspace in .ws.ron next to what the herdr session holds
     Status,

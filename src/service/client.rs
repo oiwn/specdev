@@ -28,6 +28,7 @@ fn is_busy(status: u16, body: &[u8]) -> bool {
             .is_ok_and(|ErrorBody { error }| error.code == code::BUSY)
 }
 
+#[derive(Clone)]
 pub struct Client {
     socket: PathBuf,
     root: PathBuf,
@@ -252,5 +253,31 @@ mod tests {
         assert!(!is_busy(503, model));
         assert!(!is_busy(500, busy));
         assert!(!is_busy(503, b"not json"));
+    }
+
+    #[test]
+    fn a_client_with_an_agent_sends_the_agent_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("server.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let read = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..read]).to_string();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .unwrap();
+            request
+        });
+        let client = Client {
+            socket,
+            root: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            agent: Some("tui".into()),
+        };
+        let _: serde_json::Value = client.get("/mail/threads").unwrap();
+        let request = server.join().unwrap();
+        assert!(request.contains("\r\nspecdev-agent: tui\r\n"), "{request}");
     }
 }

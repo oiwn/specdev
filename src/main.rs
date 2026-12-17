@@ -215,6 +215,11 @@ enum ServiceCommands {
     Start,
     /// Stop the running specdev-server
     Stop,
+    /// Stop the running specdev-server, then start it
+    ///
+    /// Run it after installing a new specdev-server: a running server keeps
+    /// the old code until it restarts, and `service status` says so.
+    Restart,
     /// Server version, decider state, queue, and this directory's project
     Status,
     /// Check the server and its remote store
@@ -351,6 +356,7 @@ fn main() {
         Commands::Service { command } => match command {
             ServiceCommands::Start => service::start(format),
             ServiceCommands::Stop => service::stop(format),
+            ServiceCommands::Restart => service::restart(format),
             ServiceCommands::Status => service::status(format),
             ServiceCommands::Health => service::health(format),
             ServiceCommands::Export {

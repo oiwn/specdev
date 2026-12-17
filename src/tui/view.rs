@@ -48,6 +48,9 @@ pub struct DocView {
     tops: Vec<u16>,
     /// One-based source lines shown by an unconfirmed stored-task prediction.
     muted: Vec<usize>,
+    /// `[tui] gutter`: show source line numbers beside blocks when the view
+    /// is wide enough.
+    gutter: bool,
 }
 
 impl DocView {
@@ -63,6 +66,7 @@ impl DocView {
             rows: 0,
             tops: Vec::new(),
             muted: Vec::new(),
+            gutter: true,
         }
     }
 
@@ -70,6 +74,11 @@ impl DocView {
     /// and scroll stay as they are.
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    /// Turn the source-line gutter on or off (`[tui] gutter`).
+    pub fn set_gutter(&mut self, gutter: bool) {
+        self.gutter = gutter;
     }
 
     /// Gray predicted source lines until the store confirms their write.
@@ -378,6 +387,25 @@ impl DocView {
     }
 }
 
+/// Markdown laid out as plain lines, with the same wrapping and styles as
+/// the document view, for the mail screen's message bodies.
+pub(super) fn markdown_lines(
+    doc: &Doc,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let view = DocView::new(theme.clone());
+    let mut lines = Vec::new();
+    for (i, _) in doc.blocks.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::default());
+        }
+        let block = view.block_view(doc, i, width.saturating_add(2));
+        lines.extend(block.lines);
+    }
+    lines
+}
+
 impl Component for DocView {
     fn view(&mut self, f: &mut Frame, area: Rect) {
         let theme = &self.theme;
@@ -404,8 +432,22 @@ impl Component for DocView {
         // Soft wrapping makes heights depend on the width, so the whole document
         // is laid out on a canvas first and the window is copied out of it —
         // a block half scrolled off the top still clips cleanly.
+        //
+        // The left gutter takes its columns out of the block width; it is
+        // hidden on a narrow view or when `[tui] gutter = false`.
+        let widest = doc
+            .blocks
+            .iter()
+            .map(|block| *block.md.lines.start())
+            .max()
+            .unwrap_or(0);
+        let digits = widest.to_string().len();
+        let show_gutter =
+            self.gutter && !doc.blocks.is_empty() && area.width >= GUTTER_MIN_WIDTH;
+        let gutter_cols = if show_gutter { digits as u16 + 1 } else { 0 };
+        let content_width = inner.width.saturating_sub(gutter_cols);
         let views: Vec<BlockView> = (0..doc.blocks.len())
-            .map(|i| self.block_view(doc, i, inner.width))
+            .map(|i| self.block_view(doc, i, content_width))
             .collect();
         let total: u16 = views.iter().map(|v| v.height() + 1).sum(); // +1 spacing
         let mut canvas = Buffer::empty(Rect::new(0, 0, inner.width, total.max(1)));
@@ -414,8 +456,20 @@ impl Component for DocView {
         let mut tops = Vec::with_capacity(views.len());
         for (i, view) in views.iter().enumerate() {
             tops.push(top);
-            let area = Rect::new(0, top, inner.width, view.height());
+            let area = Rect::new(gutter_cols, top, content_width, view.height());
             let picked = draw_view(&mut canvas, area, theme, view);
+            if show_gutter {
+                let line = *doc.blocks[i].md.lines.start();
+                let style = if self.active() && i == self.sel {
+                    theme.selection
+                } else {
+                    theme.muted.dim()
+                };
+                let number = format!("{line:>digits$}");
+                // Beside the first content line, past the frame when framed.
+                let row = top + u16::from(!matches!(view.border, Border::None));
+                canvas.set_string(0, row, &number, style);
+            }
             if i == self.sel {
                 // In item mode, follow the item, not the whole list.
                 cursor =
@@ -501,8 +555,10 @@ impl AppComponent<Msg, NoUserEvent> for DocView {
         }
         match key.code {
             Key::Char('q') => Some(Msg::Quit),
-            Key::Tab => Some(Msg::SwitchPane),
+            Key::Tab | Key::BackTab => Some(Msg::SwitchScreen),
             Key::Char('?') => Some(Msg::ShowHelp),
+            Key::Char('L') => Some(Msg::ShowLegend),
+            Key::Char('b') => Some(Msg::ToggleFiles),
             Key::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(Msg::ShowPalette)
             }
@@ -591,6 +647,8 @@ impl BlockView {
 }
 
 const SCROLL_MARGIN: u16 = 2;
+/// The source-line gutter hides when the view pane is narrower than this.
+const GUTTER_MIN_WIDTH: u16 = 60;
 
 /// The picked item's frame in document rows, inclusive of both borders.
 fn item_rows(view: &BlockView, top: u16, item: usize) -> Option<(u16, u16)> {
@@ -816,8 +874,11 @@ mod tests {
         view.sel = 1;
         let cases: Vec<(Key, Option<Msg>)> = vec![
             (Key::Char('q'), Some(Msg::Quit)),
-            (Key::Tab, Some(Msg::SwitchPane)),
+            (Key::Tab, Some(Msg::SwitchScreen)),
+            (Key::BackTab, Some(Msg::SwitchScreen)),
             (Key::Char('?'), Some(Msg::ShowHelp)),
+            (Key::Char('L'), Some(Msg::ShowLegend)),
+            (Key::Char('b'), Some(Msg::ToggleFiles)),
             (Key::Char('t'), Some(Msg::JumpTo(Group::Tasks))),
             (
                 Key::Char('d'),
@@ -1318,6 +1379,81 @@ mod tests {
         let last = lines.last().unwrap();
         let words = last.spans.iter().filter(|s| !s.content.is_empty());
         assert!(words.into_iter().all(|s| s.style.fg == theme.code.fg));
+    }
+
+    #[test]
+    fn gutter_numbers_match_the_first_source_line_of_each_block() {
+        let content =
+            "# Title\n\npara\n\n- one\n- two\n\n```rust\nlet a = 1;\n```\n\ntail\n";
+        let mut view = doc_view(content);
+        let (_, rows) = drawn(&mut view, 80, 30);
+        // The widest number is 12: two digit columns, then a space.
+        let gutter = |rows: &[String], needle: &str| {
+            let row = rows
+                .iter()
+                .find(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not drawn: {rows:#?}"));
+            row.chars().skip(1).take(3).collect::<String>()
+        };
+        assert_eq!(gutter(&rows, "Title"), " 1 ", "{rows:#?}");
+        assert_eq!(gutter(&rows, "para"), " 3 ", "{rows:#?}");
+        assert_eq!(gutter(&rows, "one"), " 5 ", "{rows:#?}");
+        assert_eq!(gutter(&rows, "```rust"), " 8 ", "{rows:#?}");
+        assert_eq!(gutter(&rows, "tail"), "12 ", "{rows:#?}");
+    }
+
+    #[test]
+    fn the_cursor_blocks_gutter_number_is_highlighted() {
+        let mut view = doc_view("a\n\nb\n");
+        let (buffer, rows) = drawn(&mut view, 80, 12);
+        let y_a = rows.iter().position(|r| r.contains("a")).unwrap();
+        let y_b = rows.iter().position(|r| r.contains("b")).unwrap();
+        // One digit column and a separating space, starting at the pane's
+        // inner left edge.
+        assert_eq!(buffer[(1, y_a as u16)].symbol(), "1");
+        assert_eq!(buffer[(1, y_b as u16)].symbol(), "3");
+        assert_eq!(buffer[(1, y_a as u16)].fg, view.theme.selection.fg.unwrap());
+        assert_eq!(buffer[(1, y_b as u16)].fg, view.theme.muted.fg.unwrap());
+        assert!(
+            buffer[(1, y_b as u16)].modifier.contains(Modifier::DIM),
+            "other numbers stay dim"
+        );
+    }
+
+    #[test]
+    fn gutter_is_hidden_when_narrow_or_off() {
+        let mut view = doc_view("para\n");
+        let row_at_para =
+            |rows: &[String]| rows.iter().position(|r| r.contains("para")).unwrap();
+        // Wide: the selected block's border sits past the number `1`.
+        let (_, rows) = drawn(&mut view, 80, 10);
+        let row = &rows[row_at_para(&rows)];
+        assert_eq!(row.chars().nth(1), Some('1'), "{rows:#?}");
+        assert_eq!(row.chars().nth(3), Some('┃'), "{rows:#?}");
+        // Narrower than 60 columns: no gutter.
+        let (_, rows) = drawn(&mut view, 59, 10);
+        let row = &rows[row_at_para(&rows)];
+        assert_eq!(row.chars().nth(1), Some('┃'), "{rows:#?}");
+        // Off by configuration, even on a wide view.
+        view.set_gutter(false);
+        let (_, rows) = drawn(&mut view, 80, 10);
+        let row = &rows[row_at_para(&rows)];
+        assert_eq!(row.chars().nth(1), Some('┃'), "{rows:#?}");
+    }
+
+    #[test]
+    fn gutter_keeps_block_and_item_targets() {
+        let mut view = doc_view("# Head\n\n- one\n- two\n");
+        drawn(&mut view, 80, 12);
+        view.on(&key(Key::Down));
+        view.on(&key(Key::Char('>')));
+        view.on(&key(Key::Down));
+        assert_eq!(view.target(), Some((1, Some(1))));
+        let doc = view.doc.as_ref().unwrap();
+        assert_eq!(doc.target_span(1, Some(1)), 4..=4);
+        assert_eq!(doc.target_quote(1, Some(1)), "two");
+        let out = doc.insert_remark(1, Some(1), "note").unwrap();
+        assert_eq!(out, "# Head\n\n- one\n- two\n  ^^^ note\n");
     }
 
     #[test]

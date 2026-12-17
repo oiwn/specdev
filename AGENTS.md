@@ -14,14 +14,14 @@ does not load the specdev skill.
 ## Project
 
 - specdev is a Rust CLI plus a bundled agent skill for managing human-readable, human-editable spec and context files and keeping them sorted.
-- Architecture, pipeline rules, dependencies, and gotchas: `specs/overview.md`. Current task: `specs/ctx.md`. What's next: `specs/roadmap.md`. Multi-stage task pipeline design ("Dark Factory"): `specs/factory.md`.
+- The core idea, a map of the specs, the code map, dependencies and gotchas: `specs/overview.md`. Current task: `specs/ctx.md`. What's next: `specs/roadmap.md`. The task lifecycle: `specs/tasks.md`. Protocols: `specs/protocols/`.
 - This repo dogfoods its own `specs/`; follow the specdev skill when editing them.
 
 ## Design principles
 
 - **A tool for agents, not an orchestrator.** specdev never launches agents, never creates branches, commits, or PRs, and never generates text with a model: `specdev decide` asks the hosted Jev decision model through specdev-server, which alone holds the API key, and returns probabilities only. No local inference. Git is only ever read, by calling the `git` CLI — no `git2`/`gix` bindings.
 - **Agent-agnostic.** No code or docs may assume a specific agent, harness, or CI.
-- **Exception: the herdr workspace.** Behind the `herdr` cargo feature (on by default), `specdev ws up` starts the project's herdr session and the agents listed in `.ws.ron`, and `ws down` closes them. That feature is the one place specdev launches agents and assumes a harness (herdr); the core stays agent-agnostic. Design: `specs/herdr.md`, `specs/swarm.md`.
+- **Exception: the herdr workspace.** Behind the `herdr` cargo feature (on by default), `specdev ws up` starts the project's herdr session and the agents listed in `.ws.ron`, and `ws down` closes them. That feature is the one place specdev launches agents and assumes a harness (herdr); the core stays agent-agnostic. Design: `specs/protocols/herdr.md`, `specs/crew.md`.
 - **specdev sets up the workspace; it doesn't drive it.** `specdev ws` only builds, checks, and closes the workspace. Never add commands that wrap herdr's agent operations (prompt, wait, read, send keys, reset): agents call `herdr` directly, and the `orchestrator` skill teaches how.
 - **Runs no project commands.** specdev never executes tests, lints, or builds; the agent does and records the result (ticked Acceptance boxes).
 - **Platforms: macOS first, then Linux.** No Windows support; don't add Windows-specific code paths.

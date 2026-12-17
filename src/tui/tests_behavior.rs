@@ -18,27 +18,31 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use specdev_api::routes::{
+    Message, MessageKind, Thread, ThreadDetail, ThreadList, ThreadStatus,
+    ThreadSummary,
+};
 use specdev_api::task::{
     ApproveRequest, DeleteReply, DeleteRequest, EventKind, Kind, Priority, Risk,
     SetRequest, Stage, Status, Task, TaskEvent, TaskEvents, TaskList, TaskView,
 };
 
-use super::app::{Model, to_event};
+use super::app::{MailClient, Model, to_event};
 use super::browser::Browser;
 use crate::task::cache::{Cache, StoreClient, TaskClient};
 
 /// The notice bar's hints, one per focus: what the operator reads to know
 /// where the cursor is.
-const FILES_HINT: &str =
-    "↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
-const BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit";
-const ITEM_HINT: &str = "↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit";
-const TASK_BLOCK_HINT: &str = "↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a approve · q quit";
-const TASK_ITEM_HINT: &str = "↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a approve · ← or Esc leave list · q quit";
+const WORK_PREFIX: &str = "work · Tab: mail · ";
+const FILES_HINT: &str = "work · Tab: mail · ↑↓ file · PgUp/PgDn page · → view · [ ] group · r/s · q quit · ? help";
+const BLOCK_HINT: &str = "work · Tab: mail · ↑↓ block · PgUp/PgDn page · → list items · ← files · Enter/e thread · c comment · d delete remark · q quit";
+const ITEM_HINT: &str = "work · Tab: mail · ↑↓ item · Enter/e thread · c comment item · d delete remark · ← or Esc leave list · q quit";
+const TASK_BLOCK_HINT: &str = "work · Tab: mail · ↑↓ block · PgUp/PgDn page · → list items · ← files · space tick · Enter/e thread · c ^^^ · d delete · a approve · q quit";
+const TASK_ITEM_HINT: &str = "work · Tab: mail · ↑↓ item · space tick · Enter/e thread · c ^^^ · d delete · a approve · ← or Esc leave list · q quit";
 
 /// The terminal the tests draw on: wide enough for every hint behind a
 /// notice, tall enough for a page of blocks and the whole composer.
-const WIDTH: u16 = 200;
+const WIDTH: u16 = 240;
 const HEIGHT: u16 = 30;
 
 /// Rows visible in each pane: the screen minus the notice bar and the
@@ -86,6 +90,12 @@ impl TaskClient for DownClient {
     }
 }
 
+impl MailClient for DownClient {
+    fn mail_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        StoreClient::get(self, path)
+    }
+}
+
 impl StoreClient for DownClient {
     fn get<T: DeserializeOwned>(&self, _path: &str) -> Result<T, String> {
         thread::sleep(Duration::from_millis(50));
@@ -113,7 +123,10 @@ struct MemoryState {
     events: Vec<TaskEvent>,
     posts: Vec<(String, Value)>,
     fail: bool,
+    error: Option<String>,
     delay: Duration,
+    mail_threads: Vec<ThreadSummary>,
+    mail_details: Vec<ThreadDetail>,
 }
 
 impl MemoryStore {
@@ -125,9 +138,41 @@ impl MemoryStore {
                 events: Vec::new(),
                 posts: Vec::new(),
                 fail: false,
+                error: None,
                 delay: Duration::ZERO,
+                mail_threads: Vec::new(),
+                mail_details: Vec::new(),
             })),
         }
+    }
+
+    fn set_mail(&self, threads: Vec<ThreadSummary>, details: Vec<ThreadDetail>) {
+        let mut state = self.state.lock().unwrap();
+        state.mail_threads = threads;
+        state.mail_details = details;
+    }
+
+    fn add_mail_message(&self, thread: &ThreadDetail) -> ThreadSummary {
+        let mut state = self.state.lock().unwrap();
+        let summary = {
+            let summary = state
+                .mail_threads
+                .iter_mut()
+                .find(|summary| summary.id == thread.thread.id)
+                .expect("the thread is listed");
+            summary.count = thread.messages.len();
+            summary.updated = thread.thread.updated;
+            summary.clone()
+        };
+        match state
+            .mail_details
+            .iter_mut()
+            .find(|detail| detail.thread.id == thread.thread.id)
+        {
+            Some(detail) => *detail = thread.clone(),
+            None => state.mail_details.push(thread.clone()),
+        }
+        summary
     }
 
     fn set_delay(&self, delay: Duration) {
@@ -136,6 +181,10 @@ impl MemoryStore {
 
     fn set_fail(&self, fail: bool) {
         self.state.lock().unwrap().fail = fail;
+    }
+
+    fn set_error(&self, error: Option<&str>) {
+        self.state.lock().unwrap().error = error.map(str::to_string);
     }
 
     fn body(&self) -> String {
@@ -160,6 +209,12 @@ impl TaskClient for MemoryStore {
     }
 }
 
+impl MailClient for MemoryStore {
+    fn mail_get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        StoreClient::get(self, path)
+    }
+}
+
 impl StoreClient for MemoryStore {
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let delay = self.state.lock().unwrap().delay;
@@ -170,12 +225,28 @@ impl StoreClient for MemoryStore {
         if state.fail {
             return Err("server unavailable".into());
         }
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
         let reply = if path.split('?').next() == Some(specdev_api::routes::TASKS) {
             let tasks: Vec<_> = (!state.deleted)
                 .then_some(&state.task)
                 .into_iter()
                 .collect();
             json!({ "tasks": tasks })
+        } else if path == specdev_api::routes::MAIL_THREADS {
+            json!(ThreadList {
+                threads: state.mail_threads.clone(),
+            })
+        } else if let Some(id) = path.strip_prefix("/mail/threads/") {
+            match state
+                .mail_details
+                .iter()
+                .find(|detail| detail.thread.id == id)
+            {
+                Some(detail) => json!(detail),
+                None => return Err(format!("thread {id} not found")),
+            }
         } else if state.deleted {
             return Err("task not found".into());
         } else if path == specdev_api::routes::TASK.replace("{id}", &state.task.id)
@@ -210,6 +281,9 @@ impl StoreClient for MemoryStore {
         state.posts.push((path.to_string(), body.clone()));
         if state.fail {
             return Err("server unavailable".into());
+        }
+        if let Some(error) = &state.error {
+            return Err(error.clone());
         }
         let reply = if path
             == specdev_api::routes::TASK_SET.replace("{id}", &state.task.id)
@@ -409,7 +483,7 @@ impl Harness {
 
     fn start_with_store<C>(project: Project, browser: Browser, store: C) -> Self
     where
-        C: StoreClient + Send + 'static,
+        C: StoreClient + MailClient + Send + 'static,
     {
         let model = Model::with_store(project.dir.path(), browser, store)
             .expect("a specs project");
@@ -423,12 +497,13 @@ impl Harness {
 
     fn settle_store(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while self.model.store_busy() {
+        loop {
             self.model.tick();
-            assert!(Instant::now() < deadline, "stored-task worker timed out");
-            if self.model.store_busy() {
-                thread::sleep(Duration::from_millis(5));
+            if !self.model.store_busy() {
+                break;
             }
+            assert!(Instant::now() < deadline, "stored-task worker timed out");
+            thread::sleep(Duration::from_millis(5));
         }
         self.model.tick();
     }
@@ -516,9 +591,18 @@ impl Harness {
     /// question, or its key line.
     fn has_line(&mut self, line: &str) -> bool {
         const BORDERS: [char; 4] = ['│', '┃', '╭', '╮'];
-        self.rows()
-            .iter()
-            .any(|row| row.split(BORDERS).any(|part| part.trim() == line))
+        self.rows().iter().any(|row| {
+            row.split(BORDERS).any(|part| {
+                let text = part.trim();
+                text == line
+                    // A view block's row may start with its gutter number.
+                    || text.split_once(' ').is_some_and(|(number, rest)| {
+                        !number.is_empty()
+                            && number.chars().all(|c| c.is_ascii_digit())
+                            && rest.trim() == line
+                    })
+            })
+        })
     }
 
     /// The files row under the cursor, without its `▶` pointer.
@@ -626,9 +710,14 @@ fn grouped() -> Project {
     ])
 }
 
-/// What the notice bar shows: the notice, then the hint behind it.
+/// A hint without the screen label in front of it.
+fn hint(text: &str) -> &str {
+    text.strip_prefix(WORK_PREFIX).unwrap_or(text)
+}
+
+/// What the notice bar shows: the screen label, the notice, then the hint.
 fn bar(notice: &str, hint: &str) -> String {
-    format!("{notice}  — {hint}")
+    format!("{WORK_PREFIX}{notice}  — {}", self::hint(hint))
 }
 
 #[test]
@@ -752,7 +841,7 @@ fn nested_specs_fold_under_folder_rows_and_reload_when_a_file_is_added() {
 fn cached_tasks_sit_between_tracks_and_specs() {
     let mut h = Harness::cached(grouped());
     let screen = h.screen();
-    for text in ["── tracks", "── tasks (stale)", "● k7f3 i", "── specs"]
+    for text in ["── tracks", "── tasks (stale)", "∆ k7f3", "── specs"]
     {
         assert!(screen.contains(text), "`{text}` missing: {screen}");
     }
@@ -764,7 +853,7 @@ fn cached_tasks_sit_between_tracks_and_specs() {
     );
 
     h.ch(']');
-    assert_eq!(h.pointed(), "● k7f3 i");
+    assert_eq!(h.pointed(), "∆ k7f3");
     h.ch(']');
     assert_eq!(h.pointed(), "ctx");
     h.ch('r');
@@ -772,7 +861,7 @@ fn cached_tasks_sit_between_tracks_and_specs() {
 }
 
 #[test]
-fn task_rows_show_slugs_status_dots_and_ids_without_slugs() {
+fn task_rows_show_slugs_icons_and_ids_without_slugs() {
     let project = grouped();
     let tasks = vec![
         task_with("b222", None, Status::Draft, None, 10),
@@ -789,18 +878,23 @@ fn task_rows_show_slugs_status_dots_and_ids_without_slugs() {
     let mut h = Harness::start_with_browser(project, browser);
     let screen = h.screen();
 
-    assert!(screen.contains("● k7f3 sync-pi-store v"), "{screen}");
-    assert!(screen.contains("● m333 ready-work"), "{screen}");
-    assert!(screen.contains("● b222"), "{screen}");
+    // One icon per state: no status word, no stage letter after the slug.
+    assert!(screen.contains("? b222"), "{screen}");
+    assert!(screen.contains("⊤ k7f3 sync-pi-store"), "{screen}");
+    assert!(screen.contains("▪ m333 ready-work"), "{screen}");
     assert!(!screen.contains("Long title for k7f3"), "{screen}");
     assert!(!screen.contains("(in-progress"), "{screen}");
     assert_eq!(
-        h.fg_of("● k7f3 sync-pi-store"),
+        h.fg_of("⊤ k7f3 sync-pi-store"),
         Some(h.model.theme.task_in_progress.fg.unwrap())
     );
     assert_eq!(
-        h.fg_of("● m333 ready-work"),
+        h.fg_of("▪ m333 ready-work"),
         Some(h.model.theme.task_ready.fg.unwrap())
+    );
+    assert_eq!(
+        h.fg_of("? b222"),
+        Some(h.model.theme.task_draft.fg.unwrap())
     );
 }
 
@@ -838,14 +932,14 @@ fn tasks_are_ordered_by_status_and_recency_with_done_last() {
     let screen = h.screen();
     let ordered = [
         "── tasks (stale)",
-        "● g222 verify-new v",
-        "● a222 implement-old i",
-        "● b222 approval",
-        "● h222 ready-new",
-        "● c222 ready-old",
-        "● d222 blocked",
-        "● j222 draft-new",
-        "● e222 draft-old",
+        "⊤ g222 verify-new",
+        "∆ a222 implement-old",
+        "! b222 approval",
+        "▪ h222 ready-new",
+        "▪ c222 ready-old",
+        "⊘ d222 blocked",
+        "? j222 draft-new",
+        "? e222 draft-old",
         "▸ done  4",
     ];
     let positions: Vec<_> = ordered
@@ -861,14 +955,14 @@ fn tasks_are_ordered_by_status_and_recency_with_done_last() {
         "{positions:?}\n{screen}"
     );
     assert!(!screen.contains("done-old"), "folded away:\n{screen}");
-    assert_eq!(h.pointed(), "● g222 verify-new v");
+    assert_eq!(h.pointed(), "⊤ g222 verify-new");
 
     // The done row is a fold the cursor stops on: Enter shows the finished
     // tasks, newest first.
     for _ in 0..7 {
         h.key(KeyCode::Down);
     }
-    assert_eq!(h.pointed(), "● e222 draft-old");
+    assert_eq!(h.pointed(), "? e222 draft-old");
     h.key(KeyCode::Down);
     assert_eq!(h.pointed(), "▸ done  4");
     assert!(
@@ -879,10 +973,10 @@ fn tasks_are_ordered_by_status_and_recency_with_done_last() {
     assert_eq!(h.pointed(), "▾ done");
     let screen = h.screen();
     let finished = [
-        "● l222 dropped-new",
-        "● k222 done-new",
-        "● m222 dropped-old",
-        "● f222 done-old",
+        "⊗ l222 dropped-new",
+        "✓ k222 done-new",
+        "⊗ m222 dropped-old",
+        "✓ f222 done-old",
     ];
     let positions: Vec<_> = finished
         .iter()
@@ -897,7 +991,7 @@ fn tasks_are_ordered_by_status_and_recency_with_done_last() {
         "{positions:?}\n{screen}"
     );
     h.key(KeyCode::Down);
-    assert_eq!(h.pointed(), "● l222 dropped-new");
+    assert_eq!(h.pointed(), "⊗ l222 dropped-new");
     h.key(KeyCode::Up);
     assert_eq!(h.pointed(), "▾ done");
     // `←` on the open row folds it again.
@@ -930,7 +1024,7 @@ fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
     let screen = h.screen();
     for text in [
         "── tasks (stale)",
-        "● a111 working i",
+        "∆ a111 working",
         "▸ done  2",
         "── specs",
         "ctx",
@@ -942,7 +1036,7 @@ fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
         !screen.contains("latency") && !screen.contains("finished"),
         "folded away: {screen}"
     );
-    assert_eq!(h.pointed(), "● a111 working i");
+    assert_eq!(h.pointed(), "∆ a111 working");
 
     // The cursor stops on the done row without a preview; Enter opens it.
     h.key(KeyCode::Down);
@@ -955,7 +1049,7 @@ fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
     assert_eq!(h.pointed(), "▾ done");
     let screen = h.screen();
     assert!(
-        screen.contains("● d222 shelved") && screen.contains("● d111 finished"),
+        screen.contains("⊗ d222 shelved") && screen.contains("✓ d111 finished"),
         "{screen}"
     );
 
@@ -991,7 +1085,8 @@ fn folders_and_done_tasks_start_folded_and_enter_opens_them() {
 
 #[test]
 fn stored_task_header_says_what_the_task_waits_for() {
-    // (status, stage, blocked reason, approved, wait line, status in the header)
+    // (status, stage, blocked reason, approved, wait line, status in the
+    // header, the icon that leads both the header and the list row)
     let cases = [
         (
             Status::Draft,
@@ -1000,6 +1095,7 @@ fn stored_task_header_says_what_the_task_waits_for() {
             false,
             "waits for your approval (a)",
             "draft",
+            "?",
         ),
         (
             Status::Draft,
@@ -1008,8 +1104,17 @@ fn stored_task_header_says_what_the_task_waits_for() {
             true,
             "approved: waits for the agent",
             "draft · approved",
+            "◉",
         ),
-        (Status::Ready, None, None, false, "waits to start", "ready"),
+        (
+            Status::Ready,
+            None,
+            None,
+            false,
+            "waits to start",
+            "ready",
+            "▪",
+        ),
         (
             Status::InProgress,
             Some(Stage::Verify),
@@ -1017,6 +1122,7 @@ fn stored_task_header_says_what_the_task_waits_for() {
             false,
             "in progress (verify)",
             "in-progress/verify",
+            "⊤",
         ),
         (
             Status::Approval,
@@ -1025,6 +1131,7 @@ fn stored_task_header_says_what_the_task_waits_for() {
             false,
             "waits for your acceptance",
             "approval",
+            "!",
         ),
         (
             Status::Blocked,
@@ -1033,9 +1140,10 @@ fn stored_task_header_says_what_the_task_waits_for() {
             false,
             "blocked: waiting for api",
             "blocked",
+            "⊘",
         ),
     ];
-    for (status, stage, reason, approved, expected, shown) in cases {
+    for (status, stage, reason, approved, expected, shown, icon) in cases {
         let project = Project::new(&[]);
         let mut task = task_with("k7f3", Some("wait-task"), status, stage, 2);
         task.blocked_reason = reason.map(str::to_string);
@@ -1048,8 +1156,14 @@ fn stored_task_header_says_what_the_task_waits_for() {
         let screen = h.screen();
         assert!(screen.contains(expected), "`{expected}` missing:\n{screen}");
         assert_eq!(h.fg_of(expected), Some(h.model.theme.muted.fg.unwrap()));
-        let header = format!("k7f3 · wait-task · {shown} · feature · p1 · v3");
+        // The header keeps the words and leads them with the row's icon.
+        let header =
+            format!("{icon} k7f3 · wait-task · {shown} · feature · p1 · v3");
         assert!(screen.contains(&header), "`{header}` missing:\n{screen}");
+        assert!(
+            screen.contains(&format!("{icon} k7f3 wait-task")),
+            "{screen}"
+        );
     }
 }
 
@@ -1069,7 +1183,7 @@ fn a_failed_task_refresh_keeps_the_rows_and_only_marks_the_group_stale() {
     assert_eq!(down.calls.get(), 1);
     let screen = h.screen();
     assert!(screen.contains("── tasks (stale)"), "{screen}");
-    assert!(screen.contains("● k7f3 i"), "{screen}");
+    assert!(screen.contains("∆ k7f3"), "{screen}");
     assert_eq!(h.bar(), FILES_HINT, "no error dialog or notice");
     assert!(!h.shows_box("comment"));
     assert!(!h.shows_box("help"));
@@ -1105,7 +1219,7 @@ fn a_stored_write_reports_pending_then_its_refusal_without_blocking_keys() {
     assert_eq!(h.model.store_error(), "server unavailable");
     let screen = h.screen();
     assert!(screen.contains("── tasks (stale)"), "{screen}");
-    assert!(screen.contains("● k7f3 i"), "{screen}");
+    assert!(screen.contains("∆ k7f3"), "{screen}");
     assert!(h.bar().contains("server unavailable"), "{}", h.bar());
 }
 
@@ -1131,7 +1245,7 @@ fn opening_a_stored_task_shows_its_view_and_refreshes_from_the_worker() {
     let screen = h.screen();
     for text in [
         "k7f3 · Show stored tasks",
-        "k7f3 · show-stored-tasks · in-progress/implement · feature · p1 · v3",
+        "∆ k7f3 · show-stored-tasks · in-progress/implement · feature · p1 · v3",
         "in progress (implement)",
         "owner: worker-2",
         "labels: api, task-store",
@@ -1569,22 +1683,90 @@ fn approved_drafts_are_marked_in_the_tasks_list() {
     let browser = browser_with_cached_tasks(&project, tasks);
     let mut h = Harness::start_with_browser(project, browser);
     let screen = h.screen();
-    assert!(
-        screen.contains("● b222 add-search-filters approved"),
-        "{screen}"
-    );
-    assert!(screen.contains("● a444 fresh-draft"), "{screen}");
-    assert!(screen.contains("● c333 retry-uploads i"), "{screen}");
-    assert_eq!(screen.matches(" approved").count(), 1, "{screen}");
-    // The dot keeps the draft color: the word, not the color, says approved.
+    // The icon says it: no `approved` word after the slug, and no stage letter.
+    assert!(screen.contains("◉ b222 add-search-filters"), "{screen}");
+    assert!(screen.contains("? a444 fresh-draft"), "{screen}");
+    assert!(screen.contains("∆ c333 retry-uploads"), "{screen}");
+    assert!(!screen.contains(" approved"), "{screen}");
+    // An approved draft wears the green of the old word; a draft keeps gray.
     assert_eq!(
-        h.fg_of("● b222"),
+        h.fg_of("◉ b222"),
+        Some(h.model.theme.checkbox_done.fg.unwrap())
+    );
+    assert_eq!(
+        h.fg_of("? a444"),
         Some(h.model.theme.task_draft.fg.unwrap())
     );
     assert_eq!(
-        h.fg_of("● a444"),
+        h.fg_of("∆ c333"),
+        Some(h.model.theme.task_in_progress.fg.unwrap())
+    );
+}
+
+#[test]
+fn upper_l_shows_the_legend_of_task_icons_from_the_files_pane_and_the_view() {
+    let mut h = Harness::cached(grouped());
+    // The plain `l` is vim-right: it moves to the view, not to the legend.
+    h.ch('l');
+    assert!(!h.shows_box("legend"), "lowercase l is no legend");
+    h.key(KeyCode::Left);
+
+    h.ch('L');
+    assert!(h.shows_box("legend"));
+    assert!(h.has_line("task icons"));
+    // Every icon of the table, in its list color, with its meaning.
+    for line in [
+        "?  draft · waits for your approval",
+        "◉  approved draft · waits for the agent",
+        "▪  ready · waits to start",
+        "∆  in progress · implement: the agent builds it",
+        "⊤  in progress · verify: the agent runs the checks",
+        "◊  in progress · review: findings are checked",
+        "↩  in progress · fix: the agent reworks it",
+        "!  approval · waits for your acceptance",
+        "⊘  blocked · stuck until the blocker is gone",
+        "✓  done · closed, its summary in the changelog",
+        "⊗  dropped · not wanted",
+    ] {
+        assert!(h.has_line(line), "`{line}` missing");
+    }
+    assert_eq!(
+        h.fg_of("?  draft"),
         Some(h.model.theme.task_draft.fg.unwrap())
     );
+    assert_eq!(
+        h.fg_of("◉  approved draft"),
+        Some(h.model.theme.checkbox_done.fg.unwrap())
+    );
+    assert_eq!(
+        h.fg_of("!  approval"),
+        Some(h.model.theme.task_approval.fg.unwrap())
+    );
+    assert_eq!(h.bar(), FILES_HINT, "the pane's hint stays under the box");
+
+    // Any key closes it, and does only that: no composer, no quit.
+    h.ch('c');
+    assert!(!h.shows_box("legend"), "closed");
+    assert!(!h.composing(), "`c` on the legend comments nothing");
+    assert!(!h.quit());
+    h.ch('L');
+    h.key(KeyCode::Esc);
+    assert!(!h.shows_box("legend"));
+    assert!(!h.quit());
+
+    // From the view, over the open stored task; `q` closes the legend only.
+    // The cache is stale here, so the bar says so in front of the hint.
+    h.ch('t');
+    h.key(KeyCode::Right);
+    assert!(h.bar().ends_with(hint(TASK_BLOCK_HINT)));
+    h.ch('L');
+    assert!(h.shows_box("legend"));
+    assert!(h.bar().ends_with(hint(TASK_BLOCK_HINT)));
+    h.ch('q');
+    assert!(!h.shows_box("legend"));
+    assert!(!h.quit());
+    assert!(!h.shows_box("quit"));
+    assert!(h.bar().ends_with(hint(TASK_BLOCK_HINT)));
 }
 
 fn stored_draft() -> Task {
@@ -1607,7 +1789,7 @@ fn a_approves_a_draft_after_a_yes() {
     let screen = h.screen();
     assert!(screen.contains("waits for your approval (a)"), "{screen}");
     assert!(
-        screen.contains("k7f3 · approve-draft · draft · feature · p1 · v3"),
+        screen.contains("? k7f3 · approve-draft · draft · feature · p1 · v3"),
         "{screen}"
     );
     assert!(!screen.contains("approved"), "{screen}");
@@ -1657,7 +1839,8 @@ fn a_approves_a_draft_after_a_yes() {
     );
     assert_eq!(posts[0].1, json!({ "version": 3 }));
     assert!(h.model.stored_view().unwrap().task.approved);
-    // The approval shows: a notice, the header, and the task's row.
+    // The approval shows: a notice, the header, and the task's row. The
+    // header keeps the words; the row's icon changes, gray to green.
     assert_eq!(
         h.bar(),
         bar("k7f3 approved: the agent can now start it", TASK_BLOCK_HINT)
@@ -1665,12 +1848,16 @@ fn a_approves_a_draft_after_a_yes() {
     let screen = h.screen();
     assert!(
         screen.contains(
-            "k7f3 · approve-draft · draft · approved · feature · p1 · v4"
+            "◉ k7f3 · approve-draft · draft · approved · feature · p1 · v4"
         ),
         "{screen}"
     );
     assert!(screen.contains("approved: waits for the agent"), "{screen}");
-    assert!(screen.contains("● k7f3 approve-draft approved"), "{screen}");
+    assert!(screen.contains("◉ k7f3 approve-draft"), "{screen}");
+    assert_eq!(
+        h.fg_of("◉ k7f3 approve-draft"),
+        Some(h.model.theme.checkbox_done.fg.unwrap())
+    );
 
     // Again: refused, and nothing more is sent.
     h.ch('a');
@@ -1913,7 +2100,7 @@ fn offline_stored_tasks_show_stale_and_block_every_edit() {
     assert!(store.posts().is_empty());
     assert_eq!(store.body(), stored_task().body);
     assert_eq!(h.model.stored_view().unwrap().task.body, stored_task().body);
-    assert!(h.bar().contains(TASK_ITEM_HINT));
+    assert!(h.bar().contains(hint(TASK_ITEM_HINT)));
 }
 
 #[test]
@@ -1924,7 +2111,7 @@ fn r_s_and_brackets_jump_between_groups_of_files() {
     h.ch('r');
     assert_eq!(h.pointed(), "alpha");
     // From the view too: the jump lands back in the files pane.
-    h.key(KeyCode::Tab);
+    h.key(KeyCode::Right);
     assert_eq!(h.bar(), BLOCK_HINT);
     h.ch('s');
     assert_eq!(h.pointed(), "ctx");
@@ -1936,7 +2123,7 @@ fn r_s_and_brackets_jump_between_groups_of_files() {
     assert_eq!(h.pointed(), "alpha");
     h.ch(']');
     assert_eq!(h.pointed(), "ctx");
-    h.key(KeyCode::Tab);
+    h.key(KeyCode::Right);
     h.ch('[');
     assert_eq!(h.pointed(), "alpha");
     assert_eq!(h.bar(), FILES_HINT);
@@ -1955,21 +2142,17 @@ fn a_jump_to_an_empty_group_says_so() {
 }
 
 #[test]
-fn tab_enter_and_the_arrows_switch_between_the_panes() {
+fn enter_and_the_arrows_switch_between_the_panes() {
     let mut h = Harness::on(MIX);
     // Left in the files pane goes nowhere.
     h.key(KeyCode::Left);
     assert_eq!(h.bar(), FILES_HINT);
     assert_eq!(h.framed(), "", "nothing in the view is framed");
-    // →, Tab, Enter and `g` focus the view, on its first block.
+    // →, Enter and `g` focus the view, on its first block; ← returns.
     h.key(KeyCode::Right);
     assert_eq!(h.bar(), BLOCK_HINT);
     assert_eq!(h.framed(), "Current Task Context: x");
     h.key(KeyCode::Left);
-    assert_eq!(h.bar(), FILES_HINT);
-    h.key(KeyCode::Tab);
-    assert_eq!(h.bar(), BLOCK_HINT);
-    h.key(KeyCode::Tab);
     assert_eq!(h.bar(), FILES_HINT);
     h.key(KeyCode::Enter);
     assert_eq!(h.bar(), BLOCK_HINT);
@@ -2150,7 +2333,10 @@ fn compose_on_a_block_writes_a_remark_below_it() {
     h.ch('c');
     assert!(h.shows_box("comment"));
     assert_eq!(h.typed(), "");
-    assert_eq!(h.bar(), "Enter add · Esc keeps the draft");
+    assert_eq!(
+        h.bar(),
+        "work · Tab: mail · Enter add · Esc keeps the draft"
+    );
     let screen = h.screen();
     assert!(screen.contains("│ # Current Task Context: x"), "{screen}");
     assert!(
@@ -2258,7 +2444,10 @@ fn enter_and_e_reword_a_remark_in_place() {
     h.key(KeyCode::Enter);
     assert!(h.shows_box("edit remark"));
     assert_eq!(h.typed(), "old note");
-    assert_eq!(h.bar(), "Enter save · Esc keeps the draft");
+    assert_eq!(
+        h.bar(),
+        "work · Tab: mail · Enter save · Esc keeps the draft"
+    );
     let screen = h.screen();
     assert!(screen.contains("│ para"), "{screen}");
     assert!(screen.contains("Enter saves · Esc keeps draft"), "{screen}");
@@ -2437,7 +2626,10 @@ fn enter_on_an_answer_follows_up_after_it() {
     assert!(h.shows_box("comment"));
     assert!(h.screen().contains("│ para"));
     assert_eq!(h.typed(), "");
-    assert_eq!(h.bar(), "Enter add · Esc keeps the draft");
+    assert_eq!(
+        h.bar(),
+        "work · Tab: mail · Enter add · Esc keeps the draft"
+    );
     h.type_text("follow-up");
     h.key(KeyCode::Enter);
     // Below the answer, the last line of the dialogue.
@@ -2551,7 +2743,8 @@ fn help_opens_on_question_and_any_key_closes_it() {
     let screen = h.screen();
     for line in [
         "specdev tui",
-        "  Tab        switch files / view pane",
+        "  Tab        switch work / mail screen (Shift-Tab too)",
+        "  b          hide / show the files pane (view gets the width)",
         "  ↑↓ or j/k  move (files: entry, view: block or item)",
         "  PgUp/PgDn  page the files or the view",
         "  → or l     files → view → list items (> also steps in)",
@@ -2703,4 +2896,383 @@ fn read_only_targets_refuse_with_a_notice_and_stay_unwritten() {
     h.ch('c');
     assert!(!h.composing());
     assert_eq!(h.bar(), bar("specdev-written section", BLOCK_HINT));
+}
+
+#[test]
+fn the_files_pane_has_a_fixed_width_and_b_hides_and_shows_it() {
+    let mut h = Harness::on(MIX);
+    let top = h.rows()[0].clone();
+    // Default `[tui] files_width = 32`: files pane cols 0..31, view from 32.
+    assert_eq!(top.chars().position(|c| c == '┓'), Some(31), "{top:?}");
+    assert_eq!(top.chars().position(|c| c == '┌'), Some(32), "{top:?}");
+    // `b` hides the pane and moves the focus to the view, full width.
+    h.ch('b');
+    let top = h.rows()[0].clone();
+    assert_eq!(
+        top.chars().position(|c| c == '┓'),
+        Some(usize::from(WIDTH - 1)),
+        "{top:?}"
+    );
+    assert_eq!(h.bar(), BLOCK_HINT, "the focus moved to the view");
+    // `b` again brings the pane back without taking the focus.
+    h.ch('b');
+    let top = h.rows()[0].clone();
+    assert_eq!(top.chars().position(|c| c == '┐'), Some(31), "{top:?}");
+    assert_eq!(top.chars().position(|c| c == '┏'), Some(32), "{top:?}");
+    assert_eq!(h.bar(), BLOCK_HINT);
+    // A focus request from the view shows a hidden pane again.
+    h.ch('b');
+    h.ch('s');
+    assert_eq!(h.bar(), FILES_HINT);
+    let top = h.rows()[0].clone();
+    assert_eq!(top.chars().position(|c| c == '┓'), Some(31), "{top:?}");
+}
+
+#[test]
+fn the_view_shows_the_gutter_unless_disabled_or_narrow() {
+    let mut h = Harness::on(MIX);
+    let rows = h.rows();
+    let row = rows.iter().find(|r| r.contains("para one")).unwrap();
+    // Files 32 columns + the view's left border; two digit columns and a
+    // space of gutter before the block.
+    let gutter: String = row.chars().skip(33).take(3).collect();
+    assert_eq!(gutter, " 3 ", "{row:?}");
+
+    // `[tui] gutter = false` removes it; `files_width` sets the pane width.
+    let mut h = Harness::start(Project::new(&[
+        ("specdev.toml", "[tui]\nfiles_width = 44\ngutter = false\n"),
+        ("specs/ctx.md", MIX),
+    ]));
+    let top = h.rows()[0].clone();
+    assert_eq!(top.chars().position(|c| c == '┓'), Some(43), "{top:?}");
+    let rows = h.rows();
+    let row = rows.iter().find(|r| r.contains("para one")).unwrap();
+    // View inner starts at column 44; no line number sits there.
+    let before: String = row.chars().skip(45).take(3).collect();
+    assert_ne!(before, " 3 ", "{row:?}");
+}
+
+fn mail_message(
+    id: &str,
+    thread: &str,
+    from: &str,
+    to: &str,
+    kind: MessageKind,
+    body: &str,
+    created: i64,
+) -> Message {
+    Message {
+        id: id.into(),
+        project: "alpha".into(),
+        thread: thread.into(),
+        from: from.into(),
+        to: to.into(),
+        kind,
+        body: body.into(),
+        reply_to: None,
+        created,
+    }
+}
+
+fn mail_detail(
+    id: &str,
+    subject: &str,
+    participants: &[&str],
+    status: ThreadStatus,
+    updated: i64,
+    messages: Vec<Message>,
+) -> ThreadDetail {
+    ThreadDetail {
+        thread: Thread {
+            id: id.into(),
+            project: "alpha".into(),
+            subject: subject.into(),
+            task: None,
+            participants: participants.iter().map(|p| p.to_string()).collect(),
+            status,
+            created_by: "orch".into(),
+            created: updated - 100,
+            updated,
+        },
+        messages,
+    }
+}
+
+fn mail_summary(detail: &ThreadDetail) -> ThreadSummary {
+    ThreadSummary {
+        id: detail.thread.id.clone(),
+        subject: detail.thread.subject.clone(),
+        participants: detail.thread.participants.clone(),
+        count: detail.messages.len(),
+        updated: detail.thread.updated,
+        status: detail.thread.status,
+    }
+}
+
+fn mail_fixture() -> (Vec<ThreadSummary>, Vec<ThreadDetail>) {
+    let newest = mail_detail(
+        "tbbbbb",
+        "nbx4 done",
+        &["orch", "worker-2"],
+        ThreadStatus::Open,
+        200,
+        vec![mail_message(
+            "mbbbbb",
+            "tbbbbb",
+            "orch",
+            "worker-2",
+            MessageKind::Prompt,
+            "Ship it.",
+            150,
+        )],
+    );
+    let older = mail_detail(
+        "taaaaa",
+        "qnon fix",
+        &["orch", "worker-1"],
+        ThreadStatus::Open,
+        100,
+        vec![mail_message(
+            "maaaaa",
+            "taaaaa",
+            "worker-1",
+            "orch",
+            MessageKind::Report,
+            "## Done\n\nFixed the parser.",
+            100,
+        )],
+    );
+    let closed = mail_detail(
+        "tccccc",
+        "closed one",
+        &["orch", "worker-2"],
+        ThreadStatus::Closed,
+        50,
+        vec![mail_message(
+            "mccccc",
+            "tccccc",
+            "worker-2",
+            "orch",
+            MessageKind::Report,
+            "Closed already.",
+            50,
+        )],
+    );
+    let details = vec![older.clone(), newest.clone(), closed.clone()];
+    let summaries = details.iter().map(mail_summary).collect();
+    (summaries, details)
+}
+
+fn mail_project() -> (Project, Browser, MemoryStore) {
+    let project = Project::new(&[
+        ("specs/ctx.md", "one\n\ntwo\n"),
+        ("specs/overview.md", "three\n"),
+    ]);
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let (threads, details) = mail_fixture();
+    store.set_mail(threads, details);
+    (project, browser, store)
+}
+
+#[test]
+fn tab_switches_screens_and_keeps_each_screens_cursor() {
+    let (project, browser, store) = mail_project();
+    let mut h = Harness::start_with_store(project, browser, store);
+    h.settle_store();
+    // Work screen: select ctx, move into the view and down one block.
+    h.ch('s');
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Down);
+    assert_eq!(h.framed(), "two");
+    assert!(h.bar().starts_with(WORK_PREFIX), "{}", h.bar());
+
+    // Tab: the mail screen, newest thread first, its detail on the right.
+    h.key(KeyCode::Tab);
+    assert!(h.bar().starts_with("mail · Tab: work · "), "{}", h.bar());
+    let screen = h.screen();
+    assert!(screen.contains("┏ mail"), "{screen}");
+    assert!(screen.contains("worker-2  nbx4 done"), "{screen}");
+    assert!(screen.contains("▸ closed  1"), "{screen}");
+    assert!(screen.contains("orch · prompt ·"), "{screen}");
+    h.settle_store();
+    // Move the mail cursor to the older thread.
+    h.key(KeyCode::Down);
+    h.settle_store();
+    assert!(
+        h.pointed().ends_with("worker-1  qnon fix"),
+        "{}",
+        h.pointed()
+    );
+    assert!(h.screen().contains("worker-1 · report ·"));
+
+    // Back to work: the view cursor is still on the second block.
+    h.key(KeyCode::Tab);
+    assert!(h.bar().starts_with(WORK_PREFIX), "{}", h.bar());
+    assert_eq!(h.framed(), "two");
+    h.key(KeyCode::Left);
+    assert_eq!(h.pointed(), "ctx");
+    // Shift-Tab goes to mail too, and its cursor is still on the older thread.
+    h.key(KeyCode::BackTab);
+    assert!(h.bar().starts_with("mail · Tab: work · "), "{}", h.bar());
+    assert!(
+        h.pointed().ends_with("worker-1  qnon fix"),
+        "{}",
+        h.pointed()
+    );
+    // And back again to the work screen.
+    h.key(KeyCode::BackTab);
+    assert_eq!(h.bar(), FILES_HINT);
+}
+
+#[test]
+fn tab_keeps_its_meaning_inside_the_composer() {
+    let mut h = Harness::on("para\n");
+    h.ch('c');
+    h.type_text("a");
+    h.key(KeyCode::Tab);
+    assert!(h.composing(), "Tab stayed in the composer");
+    assert!(!h.screen().contains("┏ mail"), "the screen did not switch");
+    assert!(h.bar().starts_with(WORK_PREFIX), "{}", h.bar());
+    h.type_text("b");
+    h.key(KeyCode::Enter);
+    let text = h.read("specs/ctx.md");
+    assert!(text.starts_with("para\n\n^^^ a"), "{text}");
+    assert!(text.contains('b'), "{text}");
+}
+
+#[test]
+fn a_new_report_and_question_show_a_notice_on_either_screen() {
+    let (project, browser, store) = mail_project();
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.settle_store();
+    assert!(!h.bar().contains("mail:"), "{}", h.bar());
+
+    let mut detail = mail_fixture()
+        .1
+        .into_iter()
+        .find(|detail| detail.thread.id == "tbbbbb")
+        .unwrap();
+    detail.messages.push(mail_message(
+        "mbbbb2",
+        "tbbbbb",
+        "worker-2",
+        "orch",
+        MessageKind::Report,
+        "nbx4 done",
+        300,
+    ));
+    detail.thread.updated = 300;
+    store.add_mail_message(&detail);
+    h.model.force_mail_poll();
+    h.settle_store();
+    assert!(
+        h.bar().contains("mail: report from worker-2: nbx4 done"),
+        "{}",
+        h.bar()
+    );
+    // The notice is still there on the mail screen.
+    h.key(KeyCode::Tab);
+    assert!(
+        h.bar().contains("mail: report from worker-2: nbx4 done"),
+        "{}",
+        h.bar()
+    );
+    assert!(h.screen().contains("nbx4 done"), "{}", h.screen());
+    assert!(h.screen().contains("worker-2 · report ·"));
+
+    detail.messages.push(mail_message(
+        "mbbbb3",
+        "tbbbbb",
+        "worker-2",
+        "orch",
+        MessageKind::Question,
+        "Need a decision.",
+        400,
+    ));
+    detail.thread.updated = 400;
+    store.add_mail_message(&detail);
+    h.model.force_mail_poll();
+    h.settle_store();
+    assert!(
+        h.bar().contains("mail: question from worker-2: nbx4 done"),
+        "{}",
+        h.bar()
+    );
+}
+
+#[test]
+fn mail_screen_shows_the_stats_line() {
+    let (project, browser, store) = mail_project();
+    let mut h = Harness::start_with_store(project, browser, store);
+    h.settle_store();
+    h.key(KeyCode::Tab);
+    let top = h.rows().into_iter().next().unwrap();
+    assert!(
+        top.contains("3 threads · 2 open · 1 closed · 3 messages · last "),
+        "{top:?}"
+    );
+    assert!(top.ends_with(" ago"), "{top:?}");
+}
+
+#[test]
+fn mail_screen_says_no_mail_yet_when_there_are_no_threads() {
+    let project = Project::new(&[("specs/ctx.md", "one\n")]);
+    let browser = online_browser(&project, stored_task());
+    let store = MemoryStore::new(stored_task());
+    let mut h = Harness::start_with_store(project, browser, store);
+    h.settle_store();
+    h.key(KeyCode::Tab);
+    let screen = h.screen();
+    assert!(h.screen().contains("no mail yet"), "{screen}");
+}
+
+#[test]
+fn mail_screen_shows_plain_errors_on_the_screen_and_as_a_notice() {
+    for (raw, expected) in [
+        (
+            "specdev-server: missing specdev-agent header; call the server through the specdev CLI with --as <name> or SPECDEV_AGENT (bad_request)",
+            "mail: server refused: missing specdev-agent header",
+        ),
+        ("server unavailable", "mail: server is unreachable"),
+        (
+            "specdev-server: no such route; the CLI and specdev-server versions may not match (not_found)",
+            "mail: server is too old (no such route)",
+        ),
+    ] {
+        let (project, browser, store) = mail_project();
+        let mut h = Harness::start_with_store(project, browser, store.clone());
+        h.settle_store();
+        store.set_error(Some(raw));
+        h.model.force_mail_poll();
+        h.settle_store();
+        h.key(KeyCode::Tab);
+        let screen = h.screen();
+        assert!(screen.contains(expected), "{raw}: {screen}");
+        assert!(h.bar().contains(expected), "{raw}: {}", h.bar());
+        assert!(screen.contains("mail (stale)"), "{raw}: {screen}");
+    }
+}
+
+#[test]
+fn mail_screen_shows_stale_when_the_store_is_down() {
+    let (project, browser, store) = mail_project();
+    let mut h = Harness::start_with_store(project, browser, store.clone());
+    h.settle_store();
+    h.key(KeyCode::Tab);
+    assert!(h.screen().contains("┏ mail "), "{}", h.screen());
+    assert!(!h.bar().contains("stale"), "{}", h.bar());
+    assert!(h.screen().contains("nbx4 done"));
+
+    store.set_fail(true);
+    h.model.force_mail_poll();
+    h.settle_store();
+    let screen = h.screen();
+    assert!(screen.contains("mail (stale)"), "{screen}");
+    assert!(h.bar().contains("mail · Tab: work"), "{}", h.bar());
+    assert!(h.bar().contains("stale"), "{}", h.bar());
+    assert!(
+        screen.contains("nbx4 done"),
+        "the last threads stay: {screen}"
+    );
 }

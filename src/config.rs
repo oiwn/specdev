@@ -66,6 +66,8 @@ length_warn = 60
 # [tui]
 # confirm_delete = true        # ask y/n before `d` deletes a ^^^ remark
 # confirm_quit = true          # ask y/n before `q` or Esc quits
+# files_width = 32             # files pane columns (clamped 20-60 and to half the screen)
+# gutter = true                # source line numbers in the view (hidden under 60 columns)
 
 # [tui.palette]
 # Colors for `specdev tui`: names (yellow, light red, dark gray, ...) or
@@ -106,6 +108,13 @@ pub struct Config {
     pub legacy: Vec<String>,
 }
 
+/// Default width of the files pane in columns (`[tui] files_width`).
+pub const FILES_WIDTH_DEFAULT: u16 = 32;
+/// Narrowest the files pane gets, whatever `[tui] files_width` says.
+pub const FILES_WIDTH_MIN: u16 = 20;
+/// Widest the files pane gets, whatever `[tui] files_width` says.
+pub const FILES_WIDTH_MAX: u16 = 60;
+
 /// `[tui]`: the `specdev tui` viewer. Colors are names (`yellow`) or
 /// `#rrggbb`; unknown keys and colors fail loudly at startup.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -118,6 +127,11 @@ pub struct Tui {
     pub confirm_delete: bool,
     /// Ask y/n before `q` or Esc quits.
     pub confirm_quit: bool,
+    /// Files pane width in columns, clamped to 20–60 and at most half the
+    /// terminal.
+    pub files_width: u16,
+    /// Show the source-line gutter in the view when it is wide enough.
+    pub gutter: bool,
 }
 
 impl Default for Tui {
@@ -164,6 +178,8 @@ struct RawTui {
     palette: RawPalette,
     confirm_delete: Option<bool>,
     confirm_quit: Option<bool>,
+    files_width: Option<u16>,
+    gutter: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -195,6 +211,8 @@ impl From<RawTui> for Tui {
             palette: raw.palette,
             confirm_delete: raw.confirm_delete.unwrap_or(true),
             confirm_quit: raw.confirm_quit.unwrap_or(true),
+            files_width: raw.files_width.unwrap_or(FILES_WIDTH_DEFAULT),
+            gutter: raw.gutter.unwrap_or(true),
         }
     }
 }
@@ -651,6 +669,21 @@ mod tests {
                 .tui
                 .confirm_quit
         );
+    }
+
+    #[test]
+    fn tui_layout_defaults_and_reads_both_keys() {
+        let tui = Config::default().tui;
+        assert_eq!(tui.files_width, 32);
+        assert!(tui.gutter);
+        let c = Config::parse("[tui]\nfiles_width = 40\ngutter = false\n").unwrap();
+        assert_eq!(c.tui.files_width, 40);
+        assert!(!c.tui.gutter);
+        assert!(c.tui.confirm_delete, "the other keys keep their defaults");
+        // Wrong types or unknown values fail loudly like the rest of [tui].
+        assert!(Config::parse("[tui]\nfiles_width = \"wide\"\n").is_err());
+        assert!(Config::parse("[tui]\nfiles_width = -1\n").is_err());
+        assert!(Config::parse("[tui]\ngutter = \"yes\"\n").is_err());
     }
 
     #[test]

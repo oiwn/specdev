@@ -23,9 +23,9 @@ pub struct Entry {
     pub folders: Vec<String>,
     /// `in-progress/verify` style, for stored tasks.
     pub status: Option<String>,
-    /// A draft the operator approved: the one task whose row shows the word.
-    /// Every task past draft was approved to get there, so the mark would
-    /// otherwise sit on every row.
+    /// A draft the operator approved: the one task whose row wears the
+    /// approved icon (`theme::ICONS`). Every task past draft was approved to
+    /// get there, so the mark would otherwise sit on every row.
     pub approved_draft: bool,
     pub read_only: bool,
 }

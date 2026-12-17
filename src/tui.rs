@@ -21,6 +21,7 @@ pub mod doc;
 mod files;
 mod help;
 pub mod input;
+mod mail;
 mod palette;
 mod picker;
 mod stats;

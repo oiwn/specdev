@@ -16,7 +16,12 @@ struct Server {
 }
 
 fn command(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_specdev-server"));
+    configured(Command::new(env!("CARGO_BIN_EXE_specdev-server")), home)
+}
+
+/// The environment and working directory of every test server, for a
+/// binary at any path.
+fn configured(mut command: Command, home: &Path) -> Command {
     command
         .env("SPECDEV_HOME", home)
         // An embedded build would otherwise give every test server a store
@@ -50,7 +55,14 @@ impl Server {
     }
 
     /// Start `command` on `home/specdev-server.sock`, once it listens.
-    fn launch(home: &Path, mut command: Command) -> Self {
+    fn launch(home: &Path, command: Command) -> Self {
+        Self::launch_within(home, command, Duration::from_secs(5))
+    }
+
+    /// The same, waiting up to `timeout`. A binary never run before is
+    /// assessed by macOS at its first launch, which for a large debug build
+    /// takes seconds of waiting before `main` even runs.
+    fn launch_within(home: &Path, mut command: Command, timeout: Duration) -> Self {
         let log = home.join("server.log");
         let child = command
             .stdout(Stdio::null())
@@ -62,7 +74,7 @@ impl Server {
             socket: home.join("specdev-server.sock"),
             log,
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
         while UnixStream::connect(&server.socket).is_err() {
             assert!(
                 server.child.as_mut().unwrap().try_wait().unwrap().is_none(),
@@ -83,8 +95,10 @@ impl Server {
         body: &str,
     ) -> (u16, String, Value) {
         let mut stream = UnixStream::connect(&self.socket).unwrap();
+        // Several embedded stores starting in parallel can hold a first
+        // request for a few seconds while the engine opens.
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         write!(
             stream,
@@ -211,6 +225,60 @@ fn health_without_store_settings_is_unconfigured() {
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert!(body["uptime_s"].is_u64());
     assert_eq!(body["store"]["state"], "unconfigured");
+}
+
+/// A server that runs from a copy of the binary says so once that file is
+/// replaced the way an install does (a new build renamed over the old one)
+/// or removed. This needs no store. The copy is a file macOS has never run,
+/// so its first launch is given time (see `launch_within`).
+#[test]
+fn health_and_status_report_a_binary_replaced_since_startup() {
+    let home = tempfile::TempDir::new().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let installed = bin.join("specdev-server");
+    let install = || {
+        let incoming = bin.join(".incoming");
+        std::fs::copy(env!("CARGO_BIN_EXE_specdev-server"), &incoming).unwrap();
+        std::fs::rename(&incoming, &installed).unwrap();
+    };
+
+    install();
+    let server = Server::launch_within(
+        home.path(),
+        configured(Command::new(&installed), home.path()),
+        Duration::from_secs(60),
+    );
+    for path in ["/health", "/status"] {
+        let (status, body) = server.get(path, "");
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.get("stale").is_none(),
+            "{path}: not stale, so left out"
+        );
+    }
+
+    // A reinstall while the server runs: the old build keeps serving.
+    install();
+    for path in ["/health", "/status"] {
+        let (status, body) = server.get(path, "");
+        assert_eq!(
+            (status, body["stale"].clone()),
+            (200, json!(true)),
+            "{path}"
+        );
+    }
+
+    // The binary gone counts the same way.
+    std::fs::remove_file(&installed).unwrap();
+    for path in ["/health", "/status"] {
+        let (status, body) = server.get(path, "");
+        assert_eq!(
+            (status, body["stale"].clone()),
+            (200, json!(true)),
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -878,6 +946,16 @@ fn mail_routes_check_the_caller_and_name_a_missing_store() {
     // An id that is no mail id is not found without a store.
     let (status, reply) = server.get("/mail/thread/nope", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), (404, "not_found"));
+    let (status, reply) = server.get("/mail/threads/nope", &agent(&root, "orch"));
+    assert_eq!((status, error_code(&reply)), (404, "not_found"));
+
+    // The read-only watch routes need the agent and trusted root too.
+    for path in ["/mail/threads", "/mail/threads/tabcde"] {
+        let (status, reply) = server.get(path, &for_root(&root));
+        assert_eq!((status, error_code(&reply)), (400, "bad_request"), "{path}");
+        let (status, reply) = server.get(path, &agent(&other, "orch"));
+        assert_eq!((status, error_code(&reply)), (403, "untrusted"), "{path}");
+    }
 
     // With everything in place, each route says the store is missing.
     let missing = (503, "store_unconfigured");
@@ -903,10 +981,210 @@ fn mail_routes_check_the_caller_and_name_a_missing_store() {
         r#"{"thread":"tabcde"}"#,
     );
     assert_eq!((status, error_code(&reply)), missing, "close");
+    let (status, reply) = server.get("/mail/threads", &agent(&root, "operator"));
+    assert_eq!((status, error_code(&reply)), missing, "threads");
+    let (status, reply) =
+        server.get("/mail/threads/tabcde", &agent(&root, "operator"));
+    assert_eq!((status, error_code(&reply)), missing, "thread detail");
 
-    // Only the five mail routes exist.
+    // Only those mail routes exist.
     let (status, reply) = server.get("/mail/nope", &agent(&root, "orch"));
     assert_eq!((status, error_code(&reply)), (404, "not_found"));
+}
+
+/// The read-only mail watch routes on the embedded store: list every thread
+/// of the caller's project (open and closed, newest first, with counts),
+/// read one thread with its messages, leave `orch`'s inbox unchanged, and
+/// never show another project's threads.
+#[cfg(feature = "embedded")]
+#[test]
+fn mail_watch_routes_list_and_read_threads_without_marking_them_seen() {
+    let home = tempfile::TempDir::new().unwrap();
+    let data = tempfile::TempDir::new().unwrap();
+    let roots = trusted_projects(home.path(), &["alpha", "beta"]);
+    let (alpha, beta) = (&roots[0], &roots[1]);
+    let server = embedded(home.path(), data.path());
+    let headers = |root: &Path, agent: &str| {
+        format!(
+            "specdev-root: {}\r\nspecdev-agent: {agent}\r\n",
+            root.display()
+        )
+    };
+    let send = |root: &Path, agent: &str, body: Value| -> Value {
+        let (status, _, sent) = server.call(
+            "POST",
+            "/mail/send",
+            &headers(root, agent),
+            &body.to_string(),
+        );
+        assert_eq!(status, 200, "{sent}");
+        sent
+    };
+
+    // Alpha: an open thread with a reply from coder, and a closed thread.
+    let first = send(
+        alpha,
+        "orch",
+        json!({"to": "coder", "subject": "Unit 2", "body": "implement unit 2"}),
+    );
+    let first_thread = first["thread"].as_str().unwrap().to_string();
+    let second = send(
+        alpha,
+        "orch",
+        json!({"to": "coder", "subject": "Closed", "body": "finished"}),
+    );
+    let second_thread = second["thread"].as_str().unwrap().to_string();
+    let (status, _, closed) = server.call(
+        "POST",
+        "/mail/close",
+        &headers(alpha, "orch"),
+        &json!({"thread": &second_thread}).to_string(),
+    );
+    assert_eq!(status, 200, "{closed}");
+    assert_eq!(closed["status"], "closed");
+    let reply = send(
+        alpha,
+        "coder",
+        json!({
+            "to": "orch", "thread": &first_thread,
+            "kind": "report", "body": "done",
+        }),
+    );
+    // Beta: a thread of another project, which must never appear in alpha.
+    let beta_sent = send(
+        beta,
+        "orch",
+        json!({"to": "coder", "subject": "Elsewhere", "body": "other"}),
+    );
+    let beta_thread = beta_sent["thread"].as_str().unwrap().to_string();
+
+    let orch = headers(alpha, "orch");
+    let operator = headers(alpha, "operator");
+    let (status, inbox_before) = server.get("/mail/inbox", &orch);
+    assert_eq!(status, 200, "{inbox_before}");
+    assert_eq!(
+        inbox_before["threads"].as_array().unwrap().len(),
+        1,
+        "{inbox_before}"
+    );
+    assert_eq!(
+        inbox_before["threads"][0]["thread"]["id"],
+        first_thread.as_str()
+    );
+    assert_eq!(inbox_before["threads"][0]["unseen"], 1);
+    assert_eq!(inbox_before["threads"][0]["latest"], reply["id"]);
+
+    // Any caller of the project sees every thread, newest activity first.
+    let (status, listed) = server.get("/mail/threads", &operator);
+    assert_eq!(status, 200, "{listed}");
+    let threads = listed["threads"].as_array().unwrap();
+    assert_eq!(
+        threads
+            .iter()
+            .map(|thread| thread["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [first_thread.as_str(), second_thread.as_str()],
+        "newest activity first, open and closed"
+    );
+    assert_eq!(threads[0]["subject"], "Unit 2");
+    assert_eq!(
+        threads[0]["participants"],
+        json!(["orch@alpha", "coder@alpha"])
+    );
+    assert_eq!(threads[0]["count"], 2);
+    assert_eq!(threads[0]["status"], "open");
+    assert_eq!(threads[1]["subject"], "Closed");
+    assert_eq!(threads[1]["count"], 1);
+    assert_eq!(threads[1]["status"], "closed");
+    assert!(
+        threads[0]["updated"].as_i64().unwrap()
+            > threads[1]["updated"].as_i64().unwrap()
+    );
+
+    // One thread with all its messages, oldest first.
+    let (status, detail) =
+        server.get(&format!("/mail/threads/{first_thread}"), &operator);
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["thread"]["id"], first_thread.as_str());
+    assert_eq!(detail["thread"]["status"], "open");
+    assert_eq!(detail["thread"]["updated"], threads[0]["updated"]);
+    let messages = detail["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [first["id"].as_str().unwrap(), reply["id"].as_str().unwrap()],
+        "oldest first"
+    );
+    assert_eq!(messages[0]["body"], "implement unit 2");
+    assert_eq!(messages[1]["kind"], "report");
+    let (status, closed_detail) =
+        server.get(&format!("/mail/threads/{second_thread}"), &operator);
+    assert_eq!(status, 200, "{closed_detail}");
+    assert_eq!(closed_detail["thread"]["status"], "closed");
+    assert_eq!(closed_detail["messages"].as_array().unwrap().len(), 1);
+
+    // Reading as `orch` through both routes leaves its inbox unchanged.
+    let (status, orch_listed) = server.get("/mail/threads", &orch);
+    assert_eq!((status, orch_listed), (200, listed.clone()));
+    let (status, orch_detail) =
+        server.get(&format!("/mail/threads/{first_thread}"), &orch);
+    assert_eq!((status, orch_detail), (200, detail.clone()));
+    let (status, inbox_after) = server.get("/mail/inbox", &orch);
+    assert_eq!(
+        (status, inbox_after),
+        (200, inbox_before.clone()),
+        "reading through the watch routes does not mark anything seen"
+    );
+
+    // The TUI's caller name `tui` reads both routes too, and leaves no
+    // cursor or inbox state for anyone, `tui` included.
+    let tui = headers(alpha, "tui");
+    let for_alpha = format!("specdev-root: {}\r\n", alpha.display());
+    let (status, exported_before) = server.get("/export?project=alpha", &for_alpha);
+    assert_eq!(status, 200, "{exported_before}");
+    assert!(
+        exported_before["projects"][0]["cursors"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{exported_before}"
+    );
+    let (status, tui_listed) = server.get("/mail/threads", &tui);
+    assert_eq!((status, tui_listed), (200, listed.clone()));
+    let (status, tui_detail) =
+        server.get(&format!("/mail/threads/{first_thread}"), &tui);
+    assert_eq!((status, tui_detail), (200, detail.clone()));
+    let (status, inbox_after_tui) = server.get("/mail/inbox", &orch);
+    assert_eq!(
+        (status, inbox_after_tui),
+        (200, inbox_before.clone()),
+        "tui reading leaves orch's unseen inbox unchanged"
+    );
+    let (status, exported_after) = server.get("/export?project=alpha", &for_alpha);
+    assert_eq!(
+        (status, exported_after),
+        (200, exported_before),
+        "tui reading moves no cursor and creates no inbox state"
+    );
+
+    // Another project's thread is hidden from alpha, and beta sees its own.
+    let (status, hidden) =
+        server.get(&format!("/mail/threads/{beta_thread}"), &orch);
+    assert_eq!((status, error_code(&hidden)), (404, "not_found"));
+    let (status, beta_listed) =
+        server.get("/mail/threads", &headers(beta, "operator"));
+    assert_eq!(status, 200, "{beta_listed}");
+    assert_eq!(
+        beta_listed["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|thread| thread["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [beta_thread.as_str()]
+    );
 }
 
 /// The task routes trust the same root as mail, default a missing actor to
